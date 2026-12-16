@@ -654,6 +654,151 @@ class JobFlow(unittest.TestCase):
         self.assertEqual((prepared, cuts), (src, {}))
         self.assertEqual((info["rotated"], info["split"]), (0, 0))
 
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_pages_with_text_uses_single_call_and_falls_back_on_embedded_form_feed(self):
+        raw = self._two_page_pdf()
+        _, searchable_out = self._run_pdf(raw, "ARQUIVO_PWT_01")
+        searchable, rawp, mixed = (os.path.join(self.tmp, n) for n in ("pwt_s.pdf", "pwt_r.pdf", "pwt_m.pdf"))
+        shutil.copy(searchable_out, searchable)
+        with open(rawp, "wb") as f:
+            f.write(raw)
+        # 3-page PDF: page 1 has text, page 2 is image-only, page 3 has text
+        subprocess.run(["qpdf", "--empty", "--pages", searchable, "1", rawp, "2", searchable, "2", "--", mixed], check=True)
+
+        orig_run = S.run
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append(list(cmd))
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            self.assertEqual(S.pages_with_text(mixed, 3), {1, 3})
+        finally:
+            S.run = orig_run
+        self.assertEqual([c[0] for c in calls], ["pdftotext"])  # single full-PDF call
+
+        # Embedded form-feed in batch output triggers per-page fallback and still detects {1, 3}
+        calls.clear()
+
+        def spy_ff(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[0] == "pdftotext" and "-f" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "alpha\x0cbeta\x0c\x0cgamma\x0c", "")
+            return orig_run(cmd, **kw)
+
+        S.run = spy_ff
+        try:
+            self.assertEqual(S.pages_with_text(mixed, 3), {1, 3})
+        finally:
+            S.run = orig_run
+        self.assertEqual(len(calls), 4)  # 1 batch call + 3 per-page fallback calls
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_prepare_pdf_batches_gutter_rendering_and_cleans_pgms(self):
+        spread = self._spread_pdf(shadow=True, name="batched_spread.pdf")
+        one, four = (os.path.join(self.tmp, n) for n in ("gs1.pdf", "gs4.pdf"))
+        with open(one, "wb") as f:
+            f.write(spread)
+        subprocess.run(["qpdf", "--empty", "--pages", *([one, "1"] * 4), "--", four], check=True)
+        work = tempfile.mkdtemp(dir=self.tmp)
+        orig_run, orig_batch = S.run, S.GUTTER_BATCH_SIZE
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append(list(cmd))
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        S.GUTTER_BATCH_SIZE = 2
+        try:
+            _, cuts = S.prepare_pdf(four, work, 4, {})
+        finally:
+            S.run = orig_run
+            S.GUTTER_BATCH_SIZE = orig_batch
+        gutter_calls = [c for c in calls if c[0] == "pdftoppm" and "-r" in c and c[c.index("-r") + 1] == "60"]
+        self.assertEqual(len(gutter_calls), 2)  # 4 landscape pages in chunks of 2
+        self.assertEqual(sorted(cuts), [0, 1, 2, 3])
+        self.assertEqual([f for f in os.listdir(work) if f.endswith(".pgm")], [])
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_multipage_replace_and_flatten_batch_subprocesses(self):
+        raw2 = self._two_page_pdf()
+        p2, p6 = (os.path.join(self.tmp, n) for n in ("b2.pdf", "b6.pdf"))
+        with open(p2, "wb") as f:
+            f.write(raw2)
+        subprocess.run(["qpdf", "--empty", "--pages", p2, "1-2", p2, "1-2", p2, "1-2", "--", p6], check=True)
+        with open(p6, "rb") as f:
+            data6 = f.read()
+
+        orig_run, orig_batch = S.run, S.OCR_BATCH_SIZE
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append((list(cmd), kw.get("env")))
+            return orig_run(cmd, **kw)
+
+        # 1) replace on 6 pages with OCR_BATCH_SIZE=4 -> 1 pdftotext, 2 OCR pdftoppm, 2 OCR tesseract, 1 pdfunite
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 4
+        try:
+            st, out = self._run_pdf(data6, "ARQUIVO_BATCH_REP")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st["mode"], st["pages"], st["skipped"]), ("overlay", 6, 0))
+        pdftotext_calls = [c for c, _ in calls if c[0] == "pdftotext"]
+        ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
+        ocr_tess = [(c, e) for c, e in calls if c[0] == "tesseract" and "--psm" in c and c[c.index("--psm") + 1] != "0"]
+        pdfunite_calls = [c for c, _ in calls if c[0] == "pdfunite"]
+        self.assertEqual(len(pdftotext_calls), 1)
+        self.assertEqual(len(ocr_pdftoppm), 2)
+        self.assertEqual(len(ocr_tess), 2)
+        self.assertEqual(len(pdfunite_calls), 1)
+        self.assertTrue(all(e and e.get("OMP_THREAD_LIMIT") == "1" for _, e in ocr_tess))
+        out_text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout
+        self.assertIn("laranja", out_text)
+        self.assertIn("banana", out_text)
+
+        # 2) flatten on 6 pages with OCR_BATCH_SIZE=6 -> 0 pdftotext, 1 pdftoppm, 1 tesseract, 0 pdfunite (skipped)
+        calls.clear()
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 6
+        try:
+            st_f, _ = self._run_pdf(data6, "ARQUIVO_BATCH_FLT", action="flatten")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st_f["mode"], st_f["pages"], st_f["skipped"]), ("full", 6, 0))
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 0)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftoppm"), 1)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "tesseract"), 1)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdfunite"), 0)
+
+        # 3) partial-text 5-page PDF (page 3 searchable, pages 1-2 and 4-5 missing) -> 2 contiguous chunks
+        searchable = os.path.join(self.tmp, "b_search.pdf")
+        shutil.copy(out, searchable)
+        partial = os.path.join(self.tmp, "b_partial.pdf")
+        subprocess.run(["qpdf", "--empty", "--pages", p2, "1-2", searchable, "1", p2, "1-2", "--", partial], check=True)
+        with open(partial, "rb") as f:
+            partial_data = f.read()
+        calls.clear()
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 8
+        try:
+            st_p, out_p = self._run_pdf(partial_data, "ARQUIVO_BATCH_PART")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st_p["mode"], st_p["pages"], st_p["skipped"]), ("overlay", 5, 1))
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 1)
+        ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
+        self.assertEqual(len(ocr_pdftoppm), 2)  # contiguous runs [1-2] and [4-5]
+        page_text = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out_p, "-"], capture_output=True, text=True).stdout
+        self.assertIn("laranja", page_text(1))
+        self.assertIn("banana", page_text(5))
+
     def _png_text(self):
         png = os.path.join(self.tmp, "upright.png")
         para = ("The committee reviewed the annual report and approved the budget for the next fiscal year. "
