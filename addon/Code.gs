@@ -63,6 +63,16 @@ function onHomepage() {
     .build()];
 }
 
+/** Escapes HTML special characters for CardService.TextParagraph widgets. */
+function escapeHtml_(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /** True when the file is the result of an OCR by this add-on and has not been edited since. */
 function isOurResult_(id) {
   try {
@@ -117,7 +127,7 @@ function onDriveItemsSelected(e) {
   }
   var card = CardService.newCardBuilder().setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION));
   var section = CardService.newCardSection();
-  started.forEach(function (m) { section.addWidget(CardService.newTextParagraph().setText(m)); });
+  started.forEach(function (m) { section.addWidget(CardService.newTextParagraph().setText(escapeHtml_(m))); });
   var toStart = 0, toRevert = 0, pdfs = 0;
   items.forEach(function (it) {
     var note;
@@ -128,7 +138,7 @@ function onDriveItemsSelected(e) {
       else if (isOurResult_(it.id)) { note = 'OCR done, can be reverted'; toRevert++; }
       else { note = 'ready'; toStart++; }
     }
-    section.addWidget(CardService.newTextParagraph().setText(it.title + ': ' + note));
+    section.addWidget(CardService.newTextParagraph().setText(escapeHtml_(it.title) + ': ' + note));
   });
   if (toStart) {
     section.addWidget(CardService.newTextButton().setText('Start OCR')
@@ -200,7 +210,7 @@ function buildStatusCard_() {
     }
     if (st.pages) line += ', ' + st.pages + (st.pages === 1 ? ' page' : ' pages');
     if (st.run_s !== undefined) line += ', ' + st.run_s + ' s';
-    section.addWidget(CardService.newTextParagraph().setText(line));
+    section.addWidget(CardService.newTextParagraph().setText(escapeHtml_(line)));
     if (st.result_id && st.status === 'done') {
       section.addWidget(CardService.newTextButton().setText('Open file')
         .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + st.result_id + '/view')));
