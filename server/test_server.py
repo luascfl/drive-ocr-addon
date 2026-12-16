@@ -2,7 +2,9 @@
 
 Run: python3 -m unittest server.test_server -v   (needs tesseract, poppler-utils and ImageMagick `convert`)
 """
+import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -182,6 +184,8 @@ class JobFlow(unittest.TestCase):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
         S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
         S.USER_JOBS.clear()
         S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
         self.logs.clear()
@@ -771,6 +775,286 @@ class JobFlow(unittest.TestCase):
         FakeGoogle.gate.set()
         for jid, t in ids:
             self.assertEqual(self.wait(jid, t, 120)["status"], "done")
+
+
+class SlowTokenInfo(BaseHTTPRequestHandler):
+    delay = 0.0
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    tokeninfo_calls = 0
+    fail_mode = None  # None, "503"
+
+    def log_message(self, *a):
+        pass
+
+    def _reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/tokeninfo":
+            with SlowTokenInfo.lock:
+                SlowTokenInfo.tokeninfo_calls += 1
+                SlowTokenInfo.in_flight += 1
+                if SlowTokenInfo.in_flight > SlowTokenInfo.peak_in_flight:
+                    SlowTokenInfo.peak_in_flight = SlowTokenInfo.in_flight
+            try:
+                if SlowTokenInfo.delay:
+                    time.sleep(SlowTokenInfo.delay)
+                if SlowTokenInfo.fail_mode == "503":
+                    return self._reply(200, b"not-json")  # triggers ValueError -> 503
+                d = FakeGoogle._decode(parse_qs(u.query).get("access_token", [""])[0])
+                if not d:
+                    return self._reply(400, b'{"error":"invalid_token"}')
+                return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999",
+                                                    "expires_in": "3500", "access_type": "online"}).encode())
+            finally:
+                with SlowTokenInfo.lock:
+                    SlowTokenInfo.in_flight -= 1
+        d = FakeGoogle._decode((self.headers.get("Authorization") or "")[7:])
+        if not d:
+            return self._reply(401, b"{}")
+        if u.path == "/drive/v3/about":
+            return self._reply(200, json.dumps({"user": {"permissionId": "perm_" + d[0]}}).encode())
+        return self._reply(404, b"{}")
+
+
+class ConcurrencyAndRateLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.orig_state = (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        )
+        cls.mock_google = ThreadingHTTPServer(("127.0.0.1", 0), SlowTokenInfo)
+        threading.Thread(target=cls.mock_google.serve_forever, daemon=True).start()
+        gport = cls.mock_google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{gport}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{gport}/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=10.0)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.port = cls.srv.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.mock_google.shutdown()
+        cls.mock_google.server_close()
+        (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        ) = cls.orig_state
+
+    def setUp(self):
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.delay = 0.0
+            SlowTokenInfo.in_flight = 0
+            SlowTokenInfo.peak_in_flight = 0
+            SlowTokenInfo.tokeninfo_calls = 0
+            SlowTokenInfo.fail_mode = None
+        S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.JOBS.clear()
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IDENT_CACHE_MAX = 1024
+        S.IDENT_NEG_CACHE_MAX = 1024
+        S.IDENT_NEG_TTL = 30
+        S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
+        self.logs.clear()
+
+    def _request(self, method, path, headers=None, timeout=10.0):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), json.loads(raw or b"{}")
+        finally:
+            conn.close()
+
+    def test_extract_client_ip_trusts_xff_only_from_loopback(self):
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, 203.0.113.5"), "203.0.113.5")
+        self.assertEqual(S.extract_client_ip("::1", "198.51.100.1, 203.0.113.9, 127.0.0.1"), "203.0.113.9")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, not-an-ip"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "127.0.0.1, ::1"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", ""), "127.0.0.1")
+        # Non-loopback peer must ignore X-Forwarded-For to prevent spoofing
+        self.assertEqual(S.extract_client_ip("203.0.113.7", "198.51.100.1"), "203.0.113.7")
+
+    def test_ip_rate_limiter_enforces_burst_refill_and_cap(self):
+        limiter = S.IPRateLimiter(burst=3, rate=10.0, max_entries=5)
+        for _ in range(3):
+            ok, retry = limiter.allow("203.0.113.1")
+            self.assertTrue(ok)
+            self.assertEqual(retry, 0)
+        ok, retry = limiter.allow("203.0.113.1")
+        self.assertFalse(ok)
+        self.assertGreaterEqual(retry, 1)
+        # Different IP has its own bucket
+        self.assertTrue(limiter.allow("203.0.113.2")[0])
+        # Wait for refill
+        time.sleep(0.15)
+        self.assertTrue(limiter.allow("203.0.113.1")[0])
+        # Bounded table size under high-cardinality IPs
+        for i in range(20):
+            limiter.allow(f"198.51.100.{i}")
+        self.assertLessEqual(len(limiter), 5)
+
+    def test_negative_cache_avoids_repeated_tokeninfo_and_skips_503(self):
+        bad_token = "invalid-token-repeat-0001"
+        code1, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        code2, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        self.assertEqual((code1, code2), (401, 401))
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+
+        # Transient 503 must not be negatively cached
+        SlowTokenInfo.fail_mode = "503"
+        transient_token = "invalid-token-repeat-0002"
+        code3, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code3, 503)
+        SlowTokenInfo.fail_mode = None
+        code4, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code4, 401)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 3)
+
+    def test_ident_and_negative_cache_size_caps(self):
+        S.IDENT_CACHE_MAX = 4
+        S.IDENT_NEG_CACHE_MAX = 4
+        now = time.time()
+        for i in range(10):
+            S._ident_cache_put(f"pos_{i}", f"user_{i}", now + 300, now)
+            S._neg_cache_put(f"neg_{i}", now)
+        self.assertLessEqual(len(S.IDENT_CACHE), 4)
+        self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
+
+    def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
+        # Prime a valid cached user and job before the burst
+        valid_token = tok("legit")
+        user_key = S.identify(valid_token)
+        S.JOBS["validjob01"] = {"id": "validjob01", "status": "queued", "created": time.time(), "_user": user_key}
+
+        SlowTokenInfo.delay = 1.5
+        SlowTokenInfo.tokeninfo_calls = 0
+        SlowTokenInfo.peak_in_flight = 0
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IP_LIMITER = S.IPRateLimiter(burst=8, rate=0.5, max_entries=1024)
+
+        def send_invalid(idx):
+            token = f"invalid-token-canary-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            futs = [pool.submit(send_invalid, i) for i in range(1, 21)]
+            # Wait briefly so the semaphore is saturated, then verify /health and cached valid-token responsiveness
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            h_code, _, h_body = self._request("GET", "/health", timeout=2.0)
+            j_code, _, j_body = self._request("GET", "/jobs/validjob01", {"Authorization": f"Bearer {valid_token}"}, timeout=2.0)
+            elapsed = time.monotonic() - t0
+            results = [f.result() for f in futs]
+
+        self.assertEqual(h_code, 200)
+        self.assertTrue(h_body.get("ok"))
+        self.assertEqual(j_code, 200)
+        self.assertEqual(j_body.get("status"), "queued")
+        self.assertLess(elapsed, 1.0)
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 4)
+        self.assertIn(429, codes)
+        self.assertIn(503, codes)
+        for code, headers, _ in results:
+            if code in (429, 503):
+                self.assertIn("Retry-After", headers)
+        # Privacy: no raw tokens or client IPs in logs
+        dumped = json.dumps(self.logs)
+        self.assertNotIn("invalid-token-canary-", dumped)
+        self.assertNotIn("127.0.0.1", dumped)
+
+    def test_distinct_xff_ips_trigger_tokeninfo_semaphore_503(self):
+        SlowTokenInfo.delay = 1.0
+        S.TOKENINFO_SEM = threading.Semaphore(3)
+        S.TOKENINFO_WAIT = 0.2
+
+        def send_from_ip(idx):
+            token = f"invalid-token-unique-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {
+                "Authorization": f"Bearer {token}",
+                "X-Forwarded-For": f"203.0.113.{idx}",
+            }, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send_from_ip, range(1, 11)))
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 3)
+        self.assertGreaterEqual(codes.count(503), 1)
+        for code, headers, _ in results:
+            if code == 503:
+                self.assertIn("Retry-After", headers)
+
+    def test_bounded_http_server_caps_workers_and_sets_socket_timeout(self):
+        seen_timeouts = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        class ProbeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                nonlocal active, peak
+                with lock:
+                    seen_timeouts.append(self.connection.gettimeout())
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.15)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                finally:
+                    with lock:
+                        active -= 1
+
+        srv = S.BoundedHTTPServer(("127.0.0.1", 0), ProbeHandler, max_workers=3, socket_timeout=7.5)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def hit(_):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5.0)
+                try:
+                    conn.request("GET", "/")
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+                statuses = list(pool.map(hit, range(9)))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(statuses, [200] * 9)
+        self.assertLessEqual(peak, 3)
+        self.assertTrue(all(t == 7.5 for t in seen_timeouts))
 
 
 if __name__ == "__main__":
