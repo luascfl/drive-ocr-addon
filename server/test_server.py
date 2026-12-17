@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
 from server import ocr_server as S
@@ -32,8 +33,8 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 
 
 class FakeGoogle(BaseHTTPRequestHandler):
-    files = {}      # id -> {meta, data}
-    uploads = []    # (token, metadata, bytes)
+    files: ClassVar[dict] = {}      # id -> {meta, data}
+    uploads: ClassVar[list] = []    # (token, metadata, bytes)
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
 
@@ -113,7 +114,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
         f["data"] = pdf
         f["meta"]["size"] = str(len(pdf))
-        f["head"] = "rev%d" % (len(f["revisions"]) + 1)
+        f["head"] = f"rev{len(f['revisions']) + 1}"
         f["revisions"][f["head"]] = pdf
         for k, v in props.items():
             if v is None:
@@ -222,7 +223,7 @@ class JobFlow(unittest.TestCase):
         out = os.path.join(self.tmp, "out.pdf")
         with open(out, "wb") as f:
             f.write(pdf)
-        self.assertIn("sintetico", subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout)
+        self.assertIn("sintetico", subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout)
         self.assertEqual((st["result_id"], st["action"]), ("ARQUIVO_0001", "replace"))
 
     def test_replace_does_not_need_parents_but_flatten_does(self):
@@ -240,7 +241,7 @@ class JobFlow(unittest.TestCase):
         t = tok("ana")
         st = self.wait(self.submit(t, "ARQUIVO_0011", action="flatten")[1]["jobId"], t, 90)
         self.assertEqual((st["status"], st["action"], st["mode"]), ("done", "flatten", "full"), st)
-        auth, meta, pdf = FakeGoogle.uploads[-1]
+        _auth, meta, _pdf = FakeGoogle.uploads[-1]
         self.assertEqual(meta["name"], "Relatorio (flatten).pdf")
         self.assertEqual(meta["parents"], ["PASTA_ORIGINAL_1"])
         self.assertEqual(FakeGoogle.files["ARQUIVO_0011"]["data"], self.pdf_bytes)  # the original is untouched
@@ -378,15 +379,15 @@ class JobFlow(unittest.TestCase):
         src = os.path.join(self.tmp, "src.pdf")
         with open(src, "wb") as f:
             f.write(data)
-        dims = lambda p: [l.split()[3:5] for l in subprocess.run(["pdfimages", "-list", p], capture_output=True, text=True).stdout.splitlines()[2:]]
+        dims = lambda p: [l.split()[3:5] for l in subprocess.run(["pdfimages", "-list", p], capture_output=True, text=True, check=True).stdout.splitlines()[2:]]
         self.assertEqual(dims(kept), dims(src))  # the same images, not resampled
-        text = subprocess.run(["pdftotext", kept, "-"], capture_output=True, text=True).stdout
+        text = subprocess.run(["pdftotext", kept, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("laranja", text)
         self.assertIn("banana", text)  # the page 2 text layer (different size) also stayed in place
-        self.assertRegex(subprocess.run(["pdfinfo", kept], capture_output=True, text=True).stdout, r"Pages:\s+2\b")
+        self.assertRegex(subprocess.run(["pdfinfo", kept], capture_output=True, text=True, check=True).stdout, r"Pages:\s+2\b")
 
     def _words(self, pdf):
-        html = subprocess.run(["pdftotext", "-bbox", pdf, "-"], capture_output=True, text=True).stdout
+        html = subprocess.run(["pdftotext", "-bbox", pdf, "-"], capture_output=True, text=True, check=True).stdout
         return [(m.group(5), *map(float, m.groups()[:4])) for m in re.finditer(
             r'xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', html)]
 
@@ -424,13 +425,13 @@ class JobFlow(unittest.TestCase):
         src, qdf, cropped = (os.path.join(self.tmp, n) for n in ("c_src.pdf", "c.qdf", "c_crop.pdf"))
         with open(src, "wb") as f:
             f.write(self._single_page_pdf(0))
-        text = subprocess.run(["qpdf", "--qdf", "--object-streams=disable", src, "-"], capture_output=True).stdout
+        text = subprocess.run(["qpdf", "--qdf", "--object-streams=disable", src, "-"], capture_output=True, check=False).stdout
         box = rb"/CropBox [ 10 10 400 130 ]"
         text = re.sub(rb"/CropBox \[[^\]]*\]", box, text) if b"/CropBox" in text else re.sub(rb"(/MediaBox \[[^\]]*\])", rb"\1\n  " + box, text)
         with open(qdf, "wb") as f:
             f.write(text)
         subprocess.run(["qpdf", qdf, cropped], check=False, capture_output=True)  # xref warnings from the edited QDF are expected
-        info = subprocess.run(["pdfinfo", "-box", cropped], capture_output=True, text=True).stdout
+        info = subprocess.run(["pdfinfo", "-box", cropped], capture_output=True, text=True, check=True).stdout
         self.assertRegex(info, r"CropBox:\s+10\.00\s+10\.00\s+400\.00\s+130\.00")  # precondition: the CropBox was really applied (the page is 432 pt)
         with open(cropped, "rb") as f:
             data = f.read()
@@ -483,11 +484,11 @@ class JobFlow(unittest.TestCase):
         with open(mixed, "rb") as f:
             st, out2 = self._run_pdf(f.read(), "ARQUIVO_0009")
         self.assertEqual((st["mode"], st["skipped"], st["pages"]), ("overlay", 1, 2))
-        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out2, "-"], capture_output=True, text=True).stdout
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out2, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("banana", page(2))  # the page without text was OCR'd and the layer landed on the right page
         # pdftotext hides identical overlapping layers (tested: 1 and 2 layers give the same output), so the layers are
         # counted through the `Do` operator in the content, whose per-layer count comes from the server itself in this environment.
-        dos = lambda p: len(re.findall(rb" Do\r?\n", subprocess.run(["qpdf", "--qdf", "--object-streams=disable", "--stream-data=uncompress", p, "-"], capture_output=True).stdout))
+        dos = lambda p: len(re.findall(rb" Do\r?\n", subprocess.run(["qpdf", "--qdf", "--object-streams=disable", "--stream-data=uncompress", p, "-"], capture_output=True, check=False).stdout))
         per_layer, rest = divmod(dos(searchable) - dos(rawp), 2)  # searchable has 2 layers over raw
         self.assertEqual(rest, 0)
         self.assertGreater(per_layer, 0)
@@ -585,19 +586,19 @@ class JobFlow(unittest.TestCase):
         spread = self._spread_pdf()
         st, out = self._run_pdf(spread, "ARQUIVO_SPLIT_01")
         self.assertEqual((st["split"], st["pages"], st["rotated"]), (1, 2, 0), st)
-        info = subprocess.run(["pdfinfo", "-f", "1", "-l", "2", "-box", out], capture_output=True, text=True).stdout
+        info = subprocess.run(["pdfinfo", "-f", "1", "-l", "2", "-box", out], capture_output=True, text=True, check=True).stdout
         sizes = re.findall(r"Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", info)
         self.assertEqual(len(sizes), 2)
         for w, h in sizes:
             self.assertAlmostEqual(float(h), 1000 * 72 / 150, delta=1)  # same height as the spread
         self.assertAlmostEqual(sum(float(w) for w, _ in sizes), 2000 * 72 / 150, delta=2)  # the two halves cover the spread
         self.assertRegex(info, r"Page\s+2 MediaBox:\s+0\.00\s+0\.00")  # every output page has its own normalized origin
-        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True).stdout
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("alpha", page(1))
         self.assertNotIn("juliet", page(1))
         self.assertIn("juliet", page(2))
         self.assertNotIn("alpha", page(2))
-        imgs = subprocess.run(["pdfimages", "-list", out], capture_output=True, text=True).stdout.splitlines()[2:]
+        imgs = subprocess.run(["pdfimages", "-list", out], capture_output=True, text=True, check=True).stdout.splitlines()[2:]
         self.assertEqual({l.split()[3] for l in imgs}, {"2000"})  # the original image, not re-rasterized
         self.assertLess(len(FakeGoogle.uploads[-1][2]) - len(spread), 2 * 4000)  # one spread text layer and cloned page dictionaries; the image remains shared
 
@@ -640,7 +641,7 @@ class JobFlow(unittest.TestCase):
     def test_replace_turns_a_sideways_scan_upright_before_ocr(self):
         st, out = self._run_pdf(self._sideways_pdf(), "ARQUIVO_ROT_01")
         self.assertEqual((st["rotated"], st["split"]), (270, 0), st)  # the image was turned 90 degrees clockwise
-        text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout
+        text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("committee", text)  # OCR only reads this if the page was upright
         self.assertIn("infrastructure", text)
 

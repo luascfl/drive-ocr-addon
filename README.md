@@ -54,9 +54,30 @@ The server tests run against a fake Google (token info, Drive and upload endpoin
 ```bash
 sudo apt-get install tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-osd poppler-utils qpdf python3-pypdf imagemagick
 python3 -m unittest server.test_server -v
+bun test web/
+./deploy/test_update.sh
 ```
 
 Tests that depend on `qpdf` or `pypdf` are skipped when they are missing. Without `qpdf` the server cannot add a text layer to the original, so Start OCR is refused (`overlay_unavailable`) and only Flatten works; without `pypdf` double-page spreads are not split.
+
+### Pre-commit hook and static checks
+
+Enable the tracked Git pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook (and CI) runs the following strict static checks:
+
+```bash
+ruff check .
+python3 -m py_compile server/*.py scripts/*.py
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+for f in web/*.mjs; do node --check "$f"; done
+```
+
+You can also run all static checks at once with `./.githooks/pre-commit`. `addon/Code.gs` is excluded from `node --check` because Node rejects the `.gs` file extension.
 
 ## Setting up a server
 

@@ -3,7 +3,14 @@
 Usage: bench_variants.py file.pdf reference.txt [--pages 1-1] [--variants a,b,c] [--dpi 300]
 Metrics: CER (character error rate), WER (word error rate), difflib agreement and mean time per page.
 Does not persist extracted text. Temporary images live in --work-dir and are removed at the end."""
-import argparse, difflib, os, re, shutil, subprocess, tempfile, time
+import argparse
+import difflib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 # name -> (ImageMagick preprocessing or None, tesseract args, uses tessdata_best)
