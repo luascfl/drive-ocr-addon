@@ -416,6 +416,18 @@ def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
         raise JobError("drive_unreachable")
 
 
+def _drive_multipart(url, token, method, metadata, path):
+    boundary = secrets.token_hex(16)
+    meta = json.dumps(metadata).encode()
+    with open(path, "rb") as f:
+        pdf = f.read()
+    b = boundary.encode()
+    body = (b"--" + b + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + b
+            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + b + b"--")
+    with _drive(url, token, method=method, data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
+        return json.loads(r.read()), len(pdf)
+
+
 def drive_meta(file_id, token):
     url = f"{DRIVE_API}/files/{quote(file_id)}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
     with _drive(url, token) as r:
@@ -439,29 +451,15 @@ def drive_download(file_id, token, dest, revision=None):
 
 
 def drive_upload(name, parents, path, token):
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"name": name, "parents": parents, "mimeType": "application/pdf"}).encode()
-    with open(path, "rb") as f:
-        pdf = f.read()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files?uploadType=multipart&fields=id,parents&supportsAllDrives=true"
-    with _drive(url, token, method="POST", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "POST", {"name": name, "parents": parents, "mimeType": "application/pdf"}, path)
 
 
 def drive_replace(file_id, path, token, app_properties):
     """Replaces the content of an existing file (same id, name and parents) and sets its appProperties (None deletes
     a key). One multipart call, so content and properties change together."""
-    with open(path, "rb") as f:
-        pdf = f.read()
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"appProperties": app_properties}).encode()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files/{quote(file_id)}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
-    with _drive(url, token, method="PATCH", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "PATCH", {"appProperties": app_properties}, path)
 
 
 def drive_revision_pin(file_id, revision, token, keep):
