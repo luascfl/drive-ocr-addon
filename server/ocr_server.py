@@ -184,7 +184,7 @@ def find_gutter(w, h, px):
     # moving average a few columns wide so that one stray speck does not split the gap in two.
     k = max(3, int(w * 0.01)) | 1
     smooth = [sum(ink[max(0, x - k // 2):x + k // 2 + 1]) / len(ink[max(0, x - k // 2):x + k // 2 + 1]) for x in range(w)]
-    body = sorted(v for v in smooth[int(w * 0.05):int(w * 0.95)] if v >= 0.04)
+    body = sorted(v for v in smooth[int(w * 0.05):int(w * 0.95)] if v >= 0.035)
     if not body:
         return None
     quiet = max(0.002, min(0.06, 0.3 * body[len(body) // 2]))
