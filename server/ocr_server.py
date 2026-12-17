@@ -158,10 +158,10 @@ def find_gutter(w, h, px):
     ink = [px[x::w][:h].translate(PGM_DARK).count(1) / h for x in range(w)]
     lo, hi = int(w * 0.35), int(w * 0.65)
 
-    def runs(pred, min_run):
+    def runs(seq, pred, min_run):
         out, start = [], None
         for x in range(w + 1):
-            ok = x < w and pred(ink[x])
+            ok = x < w and pred(seq[x])
             if ok and start is None:
                 start = x
             elif not ok and start is not None:
@@ -174,7 +174,7 @@ def find_gutter(w, h, px):
 
     # 1) dark shadow band (at least 1% wide, 50%+ ink along the whole height): this is the real binding, so it wins
     flank = max(3, int(w * 0.03))
-    for a, b in sorted(runs(lambda v: v >= 0.5, max(2, int(w * 0.01))), key=lambda r: r[0] - r[1]):
+    for a, b in sorted(runs(ink, lambda v: v >= 0.5, max(2, int(w * 0.01))), key=lambda r: r[0] - r[1]):
         if a > flank and b + flank < w and side_ink(a - flank, a) < 0.3 and side_ink(b, b + flank) < 0.3 \
                 and side_ink(0, a) >= 0.004 and side_ink(b, w) >= 0.004:
             return (a + b) / 2 / w
@@ -188,17 +188,8 @@ def find_gutter(w, h, px):
     if not body:
         return None
     quiet = max(0.002, min(0.06, 0.3 * body[len(body) // 2]))
-    gaps = []
-    start = None
-    for x in range(w + 1):
-        ok = x < w and smooth[x] <= quiet
-        if ok and start is None:
-            start = x
-        elif not ok and start is not None:
-            gaps.append((start, x))
-            start = None
-    gaps = [r for r in gaps if r[1] - r[0] >= max(3, int(w * 0.03)) and r[0] <= hi and r[1] >= lo and r[0] > 0 and r[1] < w
-            and side_ink(0, r[0]) >= 0.004 and side_ink(r[1], w) >= 0.004]
+    gaps = [r for r in runs(smooth, lambda v: v <= quiet, max(3, int(w * 0.03)))
+            if r[0] > 0 and r[1] < w and side_ink(0, r[0]) >= 0.004 and side_ink(r[1], w) >= 0.004]
     if gaps:
         a, b = max(gaps, key=lambda r: r[1] - r[0])
         return (a + b) / 2 / w
