@@ -3,29 +3,98 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGE_RECORD="$TMP/stage_dir"
+cleanup() {
+  if [ -f "$STAGE_RECORD" ]; then
+    while IFS= read -r d; do
+      [ -n "$d" ] && rm -rf "$d"
+    done < "$STAGE_RECORD"
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 BIN="$TMP/bin"
-mkdir -p "$BIN" "$TMP/cache"
+REMOTE_BIN="$TMP/remote_bin"
+mkdir -p "$BIN" "$REMOTE_BIN" "$TMP/cache"
 
 cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$MOCK_LOG"
 cat "$MOCK_HEALTH"
 EOF
+
 cat > "$BIN/scp" <<'EOF'
 #!/usr/bin/env bash
 printf 'scp %s\n' "$*" >> "$MOCK_LOG"
-cp "${@: -2:1}" "$MOCK_UPLOADED"
+src="${@: -2:1}"
+dest="${@: -1}"
+dest_path="${dest#*:}"
+cp "$src" "$MOCK_UPLOADED"
+if [ "${MOCK_CORRUPT_UPLOAD:-0}" = "1" ]; then
+  printf 'corrupted payload\n' > "$dest_path"
+else
+  cp "$src" "$dest_path"
+fi
 EOF
+
+cat > "$REMOTE_BIN/sudo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  cp)
+    # sudo cp /usr/local/bin/ocr_server.py <backup>
+    cp "$MOCK_INSTALLED" "$3"
+    ;;
+  install)
+    # sudo install -m 755 <src> /usr/local/bin/ocr_server.py
+    cp "$4" "$MOCK_INSTALLED"
+    ;;
+  systemctl)
+    if [ "${MOCK_RESTART_FAIL:-0}" = "1" ] && [ "${2:-}" = "restart" ]; then
+      exit 1
+    fi
+    ;;
+  rm)
+    shift
+    /bin/rm "$@"
+    ;;
+  *)
+    echo "unexpected sudo call: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+cat > "$REMOTE_BIN/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_RESTART_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
+exit 0
+EOF
+
 cat > "$BIN/ssh" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 printf 'ssh %s\n' "$*" >> "$MOCK_LOG"
-case "$*" in
-  *'sudo rm -f'*) ;;
-  *) echo 'update command must remove the root-owned backup with sudo' >&2; exit 1 ;;
+remote_cmd="${@: -1}"
+case "$remote_cmd" in
+  'mktemp -d /tmp/ocr-update.XXXXXX')
+    stage="$(mktemp -d /tmp/ocr-update.XXXXXX)"
+    printf '%s\n' "$stage" >> "$MOCK_STAGE_RECORD"
+    printf '%s\n' "$stage"
+    ;;
+  *)
+    case "$remote_cmd" in
+      *'sudo rm -rf'*) ;;
+      *) echo 'update command must remove the root-owned staging directory with sudo' >&2; exit 1 ;;
+    esac
+    PATH="$MOCK_REMOTE_BIN:$PATH" bash -c "$remote_cmd"
+    printf '%s\n' '{"ok":true,"version":"0.1.3","busy":false,"queued":0}' > "$MOCK_HEALTH"
+    ;;
 esac
-printf '%s\n' '{"ok":true,"version":"0.1.3","busy":false,"queued":0}' > "$MOCK_HEALTH"
 EOF
-chmod +x "$BIN"/*
+chmod +x "$BIN"/* "$REMOTE_BIN"/*
 
 # A local miniature release, so testing never uses the real cached host, key or source tree.
 MINI="$TMP/release"
@@ -38,6 +107,7 @@ printf '127.0.0.1\n' > "$TMP/cache/ip"
 printf 'ocr.example.test\n' > "$TMP/cache/host"
 printf 'private key placeholder\n' > "$TMP/key"
 chmod 600 "$TMP/key"
+printf 'VERSION = "0.1.2"\n' > "$TMP/installed.py"
 printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
 : > "$TMP/log"
 
@@ -45,30 +115,120 @@ run() {
   PATH="$BIN:$PATH" \
   OCR_IP_FILE="$TMP/cache/ip" OCR_HOST_FILE="$TMP/cache/host" OCR_SSH_KEY="$TMP/key" OCR_REMOTE_USER="test" \
   MOCK_HEALTH="$TMP/health" MOCK_LOG="$TMP/log" MOCK_UPLOADED="$TMP/uploaded" \
+  MOCK_INSTALLED="$TMP/installed.py" MOCK_REMOTE_BIN="$REMOTE_BIN" MOCK_STAGE_RECORD="$STAGE_RECORD" \
   "$MINI/deploy/update.sh" "$@"
 }
 
-bash -n "$ROOT/deploy/update.sh"
+bash -n "$ROOT/deploy/update.sh" "$ROOT/deploy/setup.sh"
+
+# 1. Dry run and --check
 OUTPUT="$(run --dry-run)"
 grep -Fq 'Dry run: local release 0.1.3 is consistent.' <<< "$OUTPUT"
 [ ! -s "$TMP/log" ]  # dry run does not talk to the fakes
+
 OUTPUT="$(run --check)"
 grep -Fq 'Server is idle (currently 0.1.2); no changes (--check).' <<< "$OUTPUT"
-[ ! -s "$TMP/log" ]  # check makes no SSH or SCP call
+! grep -qE '^(scp|ssh) ' "$TMP/log"  # check makes no SSH or SCP call
+
+# 2. Normal deploy with mktemp staging and SHA-256 verification
+: > "$TMP/log"
+: > "$STAGE_RECORD"
 OUTPUT="$(run)"
 grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
-grep -q '^scp ' "$TMP/log"
-grep -q '^ssh ' "$TMP/log"
+grep -q '^ssh .*mktemp -d /tmp/ocr-update\.XXXXXX' "$TMP/log"
+STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
+[ -n "$STAGE_DIR" ]
+grep -Fq "$STAGE_DIR/ocr_server.py" "$TMP/log"
+[ ! -e "$STAGE_DIR" ]  # staging directory cleaned up on exit
 cmp "$MINI/server/ocr_server.py" "$TMP/uploaded"
+cmp "$MINI/server/ocr_server.py" "$TMP/installed.py"
 
+# 3. Remote SHA-256 mismatch aborts before touching /usr/local/bin/ocr_server.py
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf 'VERSION = "0.1.2"\n' > "$TMP/installed.py"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+if ERR="$(MOCK_CORRUPT_UPLOAD=1 run 2>&1)"; then
+  echo 'corrupted upload should have failed SHA-256 verification' >&2
+  exit 1
+fi
+grep -Fq 'SHA-256 mismatch' <<< "$ERR"
+grep -Fq 'VERSION = "0.1.2"' "$TMP/installed.py"  # installed server untouched
+STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
+[ -n "$STAGE_DIR" ]
+[ ! -e "$STAGE_DIR" ]  # staging directory cleaned up on failure
+
+# 3b. Restart failure restores previous server from mktemp staging backup and cleans up
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf 'VERSION = "0.1.2"\n' > "$TMP/installed.py"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+if ERR="$(MOCK_RESTART_FAIL=1 run 2>&1)"; then
+  echo 'failed restart should have triggered rollback and exited non-zero' >&2
+  exit 1
+fi
+grep -Fq 'restoring previous server' <<< "$ERR"
+grep -Fq 'VERSION = "0.1.2"' "$TMP/installed.py"  # previous server restored
+STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
+[ -n "$STAGE_DIR" ]
+[ ! -e "$STAGE_DIR" ]  # staging directory cleaned up after rollback
+
+# 4. Clean git repo deploys; dirty git repo refuses before SSH/SCP; --allow-dirty warns and proceeds
+git -C "$MINI" init -q
+git -C "$MINI" config user.email "test@example.test"
+git -C "$MINI" config user.name "Test"
+git -C "$MINI" add .
+git -C "$MINI" commit -q -m "initial"
+
+: > "$TMP/log"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+OUTPUT="$(run)"
+grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
+
+# Tracked modification causes clean-tree refusal before any network/SSH/SCP call
+: > "$TMP/log"
+printf '# dirty edit\n' >> "$MINI/server/ocr_server.py"
+if ERR="$(run 2>&1)"; then
+  echo 'dirty git tree (tracked edit) should have refused deployment' >&2
+  exit 1
+fi
+grep -Fq 'git working tree is dirty' <<< "$ERR"
+[ ! -s "$TMP/log" ]  # refusal happens before curl, SCP, or SSH
+
+# --allow-dirty bypasses refusal with a warning and still enforces mktemp + SHA-256
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+OUTPUT="$(run --allow-dirty 2>"$TMP/warn.err")"
+grep -Fq 'Warning: deploying from a dirty git working tree (--allow-dirty).' "$TMP/warn.err"
+grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
+STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
+[ -n "$STAGE_DIR" ]
+[ ! -e "$STAGE_DIR" ]
+cmp "$MINI/server/ocr_server.py" "$TMP/installed.py"
+
+# Untracked file also triggers clean-tree refusal
+git -C "$MINI" checkout -- server/ocr_server.py
+: > "$TMP/log"
+printf 'scratch\n' > "$MINI/untracked.tmp"
+if ERR="$(run 2>&1)"; then
+  echo 'dirty git tree (untracked file) should have refused deployment' >&2
+  exit 1
+fi
+grep -Fq 'git working tree is dirty' <<< "$ERR"
+[ ! -s "$TMP/log" ]
+rm -f "$MINI/untracked.tmp"
+
+# 5. Busy server refusal
 : > "$TMP/log"
 printf '%s\n' '{"ok":true,"version":"0.1.3","busy":true,"queued":1}' > "$TMP/health"
 if run >/dev/null 2>&1; then
   echo 'busy server should have refused deployment' >&2
   exit 1
 fi
-[ ! -s "$TMP/log" ]  # refusal happens before SCP or SSH
+! grep -qE '^(scp|ssh) ' "$TMP/log"  # refusal happens before SCP or SSH
 
+# 6. Mismatched add-on version refusal
 : > "$TMP/log"
 printf "var OCR_VERSION = '0.1.2';\n" > "$MINI/addon/Code.gs"
 if run --dry-run >/dev/null 2>&1; then
@@ -76,4 +236,5 @@ if run --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 [ ! -s "$TMP/log" ]  # version validation happens before any network action
-printf 'update.sh contract: dry run, check, deploy, busy refusal and version guard passed\n'
+
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal and version guard passed\n'
