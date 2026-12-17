@@ -27,6 +27,8 @@ var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var MAX_JOBS = 10;
 var PENDING_TTL_MS = 5 * 60 * 1000;
+var JOB_TTL_MS = 60 * 60 * 1000;
+var MAX_TITLE_LEN = 120;
 var PDF = 'application/pdf';
 
 var OCR_ERRORS = {
@@ -51,7 +53,49 @@ var OCR_ERRORS = {
 };
 
 var OCR_STATUS = { queued: 'waiting in the queue', running: 'processing', done: 'done', error: 'failed' };
+var OCR_STAGES = {
+  downloading: 'Downloading PDF',
+  preparing: 'Preparing pages',
+  ocr: 'Running OCR',
+  uploading: 'Saving result',
+  reverting: 'Reverting file'
+};
 var OCR_DONE = { replace: 'done, file replaced', flatten: 'done, new copy created', revert: 'done, original restored' };
+
+function isTerminalStatus_(status) {
+  return status === 'done' || status === 'error' || status === 'expired';
+}
+
+function loadJobs_() {
+  return JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
+}
+
+function saveJobs_(jobs) {
+  PropertiesService.getUserProperties().setProperty(PROP_JOBS, JSON.stringify(jobs.slice(-MAX_JOBS)));
+}
+
+function activeFileIds_(jobs) {
+  var active = {};
+  var now = Date.now();
+  jobs.forEach(function (j) {
+    if (j.fileId && !isTerminalStatus_(j.status) && (!j.startedAt || now - j.startedAt < JOB_TTL_MS)) {
+      active[j.fileId] = true;
+    }
+  });
+  return active;
+}
+
+function escapeHtml_(text) {
+  return String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatDuration_(seconds) {
+  var total = Math.max(0, Math.round(seconds));
+  if (total < 60) return total + ' s';
+  var mins = Math.floor(total / 60);
+  var rem = total % 60;
+  return mins + ' min ' + rem + ' s';
+}
 
 function onHomepage() {
   return [CardService.newCardBuilder()
@@ -92,10 +136,15 @@ function startJob_(item, action) {
   if (code === 429) throw new Error('usage limit reached, try again later');
   if (code === 503) throw new Error('the server queue is full, try again in a minute');
   if (code !== 202) throw new Error('server error (HTTP ' + code + ')');
-  var props = PropertiesService.getUserProperties();
-  var jobs = JSON.parse(props.getProperty(PROP_JOBS) || '[]');
-  jobs.push({ jobId: JSON.parse(res.getContentText()).jobId, title: item.title, action: action, startedAt: Date.now() });
-  props.setProperty(PROP_JOBS, JSON.stringify(jobs.slice(-MAX_JOBS)));
+  var jobs = loadJobs_();
+  jobs.push({
+    jobId: JSON.parse(res.getContentText()).jobId,
+    fileId: item.id,
+    title: String(item.title || '').slice(0, MAX_TITLE_LEN),
+    action: action,
+    startedAt: Date.now()
+  });
+  saveJobs_(jobs);
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
 }
 
@@ -115,6 +164,7 @@ function onDriveItemsSelected(e) {
       }
     });
   }
+  var activeFiles = activeFileIds_(loadJobs_());
   var card = CardService.newCardBuilder().setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION));
   var section = CardService.newCardSection();
   started.forEach(function (m) { section.addWidget(CardService.newTextParagraph().setText(m)); });
@@ -124,7 +174,8 @@ function onDriveItemsSelected(e) {
     if (it.mimeType !== PDF) { note = 'not a PDF'; }
     else {
       pdfs++;
-      if (it.addonHasFileScopePermission !== true) { note = 'ready (will ask for permission)'; toStart++; }
+      if (activeFiles[it.id]) { note = 'OCR in progress'; }
+      else if (it.addonHasFileScopePermission !== true) { note = 'ready (will ask for permission)'; toStart++; }
       else if (isOurResult_(it.id)) { note = 'OCR done, can be reverted'; toRevert++; }
       else { note = 'ready'; toStart++; }
     }
@@ -159,16 +210,29 @@ function notify_(text) {
  */
 function runAction_(e, action) {
   var items = (e.drive && e.drive.selectedItems) || [];
-  var messages = [], needAccess = null;
+  var activeFiles = activeFileIds_(loadJobs_());
+  var messages = [], needAccess = null, startedCount = 0;
   items.forEach(function (it) {
     if (it.mimeType !== PDF) { messages.push('"' + it.title + '" is not a PDF'); return; }
+    if (action === 'replace' && activeFiles[it.id]) { messages.push('"' + it.title + '" already has OCR in progress'); return; }
     if (it.addonHasFileScopePermission !== true) { if (!needAccess) needAccess = it; return; }
     if (action === 'revert' && !isOurResult_(it.id)) { messages.push('"' + it.title + '" was not OCR\'d by this add-on'); return; }
-    try { messages.push(startJob_(it, action)); } catch (err) { messages.push(String(err.message || err).slice(0, 140)); }
+    try {
+      messages.push(startJob_(it, action));
+      startedCount++;
+    } catch (err) {
+      messages.push(String(err.message || err).slice(0, 140));
+    }
   });
   if (needAccess) {
     PropertiesService.getUserProperties().setProperty(PROP_PENDING, JSON.stringify({ id: needAccess.id, action: action, t: Date.now() }));
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(needAccess.id).build();
+  }
+  if (startedCount > 0) {
+    return CardService.newActionResponseBuilder()
+      .setNotification(CardService.newNotification().setText(messages.join('. ')))
+      .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_()))
+      .build();
   }
   return notify_(messages.length ? messages.join('. ') : 'Select a PDF first.');
 }
@@ -177,38 +241,178 @@ function onOcrStart(e) { return runAction_(e, 'replace'); }
 function onOcrFlatten(e) { return runAction_(e, 'flatten'); }
 function onOcrRevert(e) { return runAction_(e, 'revert'); }
 
-function buildStatusCard_() {
-  var jobs = JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
-  var section = CardService.newCardSection();
-  if (!jobs.length) section.addWidget(CardService.newTextParagraph().setText('No OCR jobs yet.'));
-  jobs.slice().reverse().forEach(function (j) {
-    var st;
-    try {
-      var res = UrlFetchApp.fetch(OCR_URL + '/jobs/' + j.jobId,
-        { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
-      st = res.getResponseCode() === 200 ? JSON.parse(res.getContentText())
-        : { status: 'expired', note: 'no longer on the server' };
-    } catch (err) { st = { status: 'unreachable', note: 'could not reach the server' }; }
-    var label = st.note || (st.status === 'done' ? (OCR_DONE[st.action || j.action] || 'done') : (OCR_STATUS[st.status] || st.status));
-    var line = j.title + ': ' + label;
-    if (st.error) line += ' (' + (OCR_ERRORS[st.error] || st.error) + ')';
-    if (st.status === 'done' && st.action === 'replace') {
+function cacheTerminalJob_(job, st) {
+  job.status = st.status;
+  if (st.action) job.action = st.action;
+  if (st.error) job.error = st.error;
+  if (st.pages !== undefined) job.pages = st.pages;
+  if (st.rotated) job.rotated = st.rotated;
+  if (st.split) job.split = st.split;
+  if (st.run_s !== undefined) job.run_s = st.run_s;
+  if (st.result_id) job.result_id = st.result_id;
+  job.finishedAt = Date.now();
+}
+
+function formatActiveJobHtml_(job, st) {
+  var lines = ['<b>' + escapeHtml_(job.title) + '</b>'];
+  if (!st) {
+    lines.push('Status pending refresh');
+    return lines.join('<br>');
+  }
+  if (st.status === 'queued') {
+    var q = ['Queued'];
+    if (st.queue_pos) q.push('position ' + st.queue_pos);
+    if (st.age_s !== undefined) q.push(formatDuration_(st.age_s));
+    lines.push(q.join(' \u00b7 '));
+    return lines.join('<br>');
+  }
+  if (st.status === 'running') {
+    var stageLabel = OCR_STAGES[st.stage] || 'Processing';
+    if (st.stage === 'ocr' && st.pages_total > 0) {
+      var done = st.pages_done || 0;
+      var pct = Math.min(100, Math.round((done * 100) / st.pages_total));
+      var progress = 'OCR page ' + done + ' of ' + st.pages_total + ' (' + pct + '%)';
+      if (st.run_s !== undefined) progress += ' \u00b7 ' + formatDuration_(st.run_s);
+      lines.push(progress);
+      lines.push('<font color="#414754">Stage: ' + stageLabel + '</font>');
+    } else {
+      var detail = stageLabel;
+      if (st.run_s !== undefined) detail += ' \u00b7 ' + formatDuration_(st.run_s);
+      lines.push(detail);
+    }
+    return lines.join('<br>');
+  }
+  lines.push(escapeHtml_(OCR_STATUS[st.status] || st.status || 'processing'));
+  return lines.join('<br>');
+}
+
+function formatRecentJobHtml_(job) {
+  var lines = ['<b>' + escapeHtml_(job.title) + '</b>'];
+  if (job.status === 'done') {
+    var action = job.action || 'replace';
+    var summary = OCR_DONE[action] || 'done';
+    if (action === 'replace') {
       var extra = [];
-      if (st.rotated) extra.push('rotated ' + st.rotated + '\u00b0');
-      if (st.split) extra.push(st.split + (st.split === 1 ? ' page split' : ' pages split'));
-      if (extra.length) line += ' (' + extra.join(', ') + ')';
+      if (job.rotated) extra.push('rotated ' + job.rotated + '\u00b0');
+      if (job.split) extra.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
+      if (extra.length) summary += ' (' + extra.join(', ') + ')';
     }
-    if (st.pages) line += ', ' + st.pages + (st.pages === 1 ? ' page' : ' pages');
-    if (st.run_s !== undefined) line += ', ' + st.run_s + ' s';
-    section.addWidget(CardService.newTextParagraph().setText(line));
-    if (st.result_id && st.status === 'done') {
-      section.addWidget(CardService.newTextButton().setText('Open file')
-        .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + st.result_id + '/view')));
-    }
+    if (job.pages) summary += ', ' + job.pages + (job.pages === 1 ? ' page' : ' pages');
+    if (job.run_s !== undefined) summary += ', ' + job.run_s + ' s';
+    lines.push(escapeHtml_(summary));
+    lines.push('<font color="#414754">Saved in add-on history</font>');
+  } else if (job.status === 'error') {
+    var errText = OCR_ERRORS[job.error] || job.error || 'internal error';
+    lines.push('<font color="#ba1a1a">Failed \u00b7 ' + escapeHtml_(errText) + '</font>');
+  } else if (job.status === 'expired') {
+    lines.push('Expired \u00b7 no longer on the server');
+  }
+  return lines.join('<br>');
+}
+
+function buildStatusCard_() {
+  var jobs = loadJobs_();
+  var activeIds = [];
+  jobs.forEach(function (j) {
+    if (!isTerminalStatus_(j.status)) activeIds.push(j.jobId);
   });
-  section.addWidget(CardService.newTextButton().setText('Refresh')
-    .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
-  return CardService.newCardBuilder().setHeader(CardService.newCardHeader().setTitle('OCR status').setSubtitle('Version ' + OCR_VERSION)).addSection(section).build();
+
+  var liveStates = {};
+  var banner = null;
+  var dirty = false;
+
+  if (activeIds.length > 0) {
+    try {
+      var res = UrlFetchApp.fetch(OCR_URL + '/jobs/status', {
+        method: 'post',
+        contentType: 'application/json',
+        muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        payload: JSON.stringify({ jobIds: activeIds })
+      });
+      var code = res.getResponseCode();
+      if (code === 200) {
+        var remoteJobs = (JSON.parse(res.getContentText()).jobs) || {};
+        jobs.forEach(function (j) {
+          if (isTerminalStatus_(j.status)) return;
+          var st = remoteJobs[j.jobId];
+          if (!st) return;
+          if (st.status === 'done' || st.status === 'error') {
+            cacheTerminalJob_(j, st);
+            dirty = true;
+          } else if (st.status === 'expired') {
+            j.status = 'expired';
+            j.finishedAt = Date.now();
+            dirty = true;
+          } else {
+            liveStates[j.jobId] = st;
+          }
+        });
+      } else if (code === 401) {
+        banner = 'Authorization expired. Reopen the add-on or refresh Drive, then try again.';
+      } else if (code === 503) {
+        banner = 'OCR server is temporarily unavailable. Try refreshing in a moment.';
+      } else {
+        banner = 'Could not refresh job status (HTTP ' + code + '). Try again shortly.';
+      }
+    } catch (err) {
+      banner = 'Could not reach the OCR server. Check your connection and try again.';
+    }
+  }
+
+  if (dirty) saveJobs_(jobs);
+
+  var activeJobs = [];
+  var recentJobs = [];
+  jobs.slice().reverse().forEach(function (j) {
+    if (isTerminalStatus_(j.status)) recentJobs.push(j);
+    else activeJobs.push(j);
+  });
+
+  var card = CardService.newCardBuilder()
+    .setHeader(CardService.newCardHeader().setTitle('OCR status').setSubtitle('Version ' + OCR_VERSION));
+
+  if (banner) {
+    var bannerSection = CardService.newCardSection()
+      .addWidget(CardService.newTextParagraph().setText('<font color="#ba1a1a"><b>' + escapeHtml_(banner) + '</b></font>'))
+      .addWidget(CardService.newTextButton().setText('Refresh')
+        .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
+    card.addSection(bannerSection);
+  }
+
+  if (!jobs.length) {
+    card.addSection(CardService.newCardSection()
+      .addWidget(CardService.newTextParagraph().setText('No OCR jobs yet.')));
+  } else {
+    if (activeJobs.length) {
+      var activeSection = CardService.newCardSection().setHeader('Active jobs');
+      activeJobs.forEach(function (j) {
+        activeSection.addWidget(CardService.newTextParagraph().setText(formatActiveJobHtml_(j, liveStates[j.jobId])));
+      });
+      card.addSection(activeSection);
+    }
+    if (recentJobs.length) {
+      var recentSection = CardService.newCardSection().setHeader('Recent jobs');
+      recentJobs.forEach(function (j) {
+        recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
+        if (j.result_id && j.status === 'done') {
+          recentSection.addWidget(CardService.newTextButton().setText('Open file')
+            .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
+        }
+      });
+      card.addSection(recentSection);
+    }
+  }
+
+  var footer = CardService.newFixedFooter()
+    .setPrimaryButton(CardService.newTextButton().setText('Refresh')
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
+  if (recentJobs.length) {
+    footer.setSecondaryButton(CardService.newTextButton().setText('Clear finished')
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrClearFinished')));
+  }
+  card.setFixedFooter(footer);
+  return card.build();
 }
 
 function onOcrStatus() {
@@ -217,6 +421,13 @@ function onOcrStatus() {
 }
 
 function onOcrStatusRefresh() {
+  return CardService.newActionResponseBuilder()
+    .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_())).build();
+}
+
+function onOcrClearFinished() {
+  var remaining = loadJobs_().filter(function (j) { return !isTerminalStatus_(j.status); });
+  saveJobs_(remaining);
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_())).build();
 }

@@ -148,6 +148,16 @@ def call(base, method, path, body=None, token=None):
         return e.code, json.loads(e.read() or b"{}")
 
 
+_WORKER_STARTED = False
+
+
+def ensure_worker():
+    global _WORKER_STARTED
+    if not _WORKER_STARTED:
+        S.start_worker()
+        _WORKER_STARTED = True
+
+
 @unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
 class JobFlow(unittest.TestCase):
     @classmethod
@@ -162,7 +172,7 @@ class JobFlow(unittest.TestCase):
         S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
-        S.start_worker()
+        ensure_worker()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
@@ -771,6 +781,287 @@ class JobFlow(unittest.TestCase):
         FakeGoogle.gate.set()
         for jid, t in ids:
             self.assertEqual(self.wait(jid, t, 120)["status"], "done")
+
+
+_ORIG_OCR_PDF = S.ocr_pdf
+
+
+class BatchStatusAndProgressTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        ensure_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        S.ocr_pdf = _ORIG_OCR_PDF
+        cls.google.shutdown()
+        cls.srv.shutdown()
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.ocr_pdf = _ORIG_OCR_PDF
+        self.logs.clear()
+
+    def tearDown(self):
+        S.ocr_pdf = _ORIG_OCR_PDF
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+
+    def add(self, fid, data=b"%PDF-1.4\n%fake\n", **meta):
+        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+
+    def submit(self, token, fid="ARQUIVO_0001", **extra):
+        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+    def wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_progress_stages_and_page_updates_in_get_and_batch_status(self):
+        self.add("ARQUIVO_PROG_01")
+        at_page_1 = threading.Event()
+        continue_ocr = threading.Event()
+
+        def fake_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            if prep_info is not None:
+                prep_info.update(rotated=270, split=1)
+            if on_progress:
+                on_progress(stage="preparing")
+                on_progress(stage="ocr", pages_done=0, pages_total=3)
+                on_progress(stage="ocr", pages_done=1, pages_total=3)
+            at_page_1.set()
+            continue_ocr.wait(10)
+            if on_progress:
+                on_progress(stage="ocr", pages_done=3, pages_total=3)
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as f:
+                f.write(b"%PDF-1.4\n%ocr result\n")
+            return out, 3, [{"render_s": 0.1, "ocr_s": 0.2}] * 3, "overlay", 0
+
+        S.ocr_pdf = fake_ocr
+        t = tok("ana")
+        code, r = self.submit(t, "ARQUIVO_PROG_01")
+        self.assertEqual(code, 202)
+        jid = r["jobId"]
+        self.assertTrue(at_page_1.wait(5))
+
+        g_code, g_st = call(self.base, "GET", f"/jobs/{jid}", token=t)
+        self.assertEqual(g_code, 200)
+        self.assertEqual((g_st["status"], g_st["stage"], g_st["pages_done"], g_st["pages_total"]), ("running", "ocr", 1, 3))
+        self.assertNotIn("queue_pos", g_st)
+
+        b_code, b_res = call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=t)
+        self.assertEqual(b_code, 200)
+        b_st = b_res["jobs"][jid]
+        self.assertEqual((b_st["status"], b_st["stage"], b_st["pages_done"], b_st["pages_total"]), ("running", "ocr", 1, 3))
+
+        continue_ocr.set()
+        done_st = self.wait(jid, t)
+        self.assertEqual((done_st["status"], done_st["pages"], done_st["rotated"], done_st["split"]), ("done", 3, 270, 1))
+        self.assertEqual(done_st["stage"], "uploading")
+
+    def test_ocr_pdf_calls_on_progress_for_each_page(self):
+        tmp = tempfile.mkdtemp()
+        old_run, old_has_text, old_overlay_safe, old_page_count = S.run, S.pages_with_text, S.overlay_safe, S.page_count
+        events = []
+        try:
+            src = os.path.join(tmp, "in.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            class Res:
+                def __init__(self, stdout=""):
+                    self.returncode = 0
+                    self.stdout = stdout
+
+            def fake_run(cmd, **kw):
+                exe = cmd[0]
+                if exe == "pdfinfo":
+                    return Res("Pages:          3\nEncrypted:      no\n")
+                if exe == "pdftoppm":
+                    open(cmd[-1] + ".pgm", "wb").close()
+                    return Res()
+                if exe == "tesseract":
+                    open(cmd[2] + ".pdf", "wb").close()
+                    return Res()
+                if exe == "pdfunite":
+                    open(cmd[-1], "wb").close()
+                    return Res()
+                if exe == "qpdf":
+                    open(cmd[-1], "wb").close()
+                    return Res()
+                return Res()
+
+            S.run = fake_run
+            S.pages_with_text = lambda s, p: set()
+            S.overlay_safe = lambda s, p: True
+            S.page_count = lambda p: 3
+
+            S.ocr_pdf(
+                src, tmp, "por+eng", 300, action="replace",
+                on_progress=lambda **kw: events.append(kw),
+            )
+            self.assertEqual(
+                events,
+                [
+                    {"stage": "ocr", "pages_done": 0, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 1, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 2, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 3, "pages_total": 3},
+                ],
+            )
+        finally:
+            S.run, S.pages_with_text, S.overlay_safe, S.page_count = old_run, old_has_text, old_overlay_safe, old_page_count
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_revert_job_sets_reverting_stage(self):
+        orig = b"%PDF-1.4\n%original\n"
+        ocr_bytes = b"%PDF-1.4\n%ocr\n"
+        self.add("ARQUIVO_REV_01", data=ocr_bytes)
+        f = FakeGoogle.files["ARQUIVO_REV_01"]
+        f["revisions"]["rev_orig"] = orig
+        f["props"] = {"ocrPrevRev": "rev_orig", "ocrMd5": hashlib.md5(ocr_bytes).hexdigest(), "ocrAt": "2026-10-18"}
+        job = {"id": "revjob12345", "_file_id": "ARQUIVO_REV_01", "action": "revert"}
+        work = tempfile.mkdtemp()
+        try:
+            meta = S.drive_meta("ARQUIVO_REV_01", tok("ana"))
+            S.revert_job(job, meta, tok("ana"), work)
+            self.assertEqual(job["stage"], "reverting")
+            self.assertEqual(job["result_id"], "ARQUIVO_REV_01")
+            self.assertEqual(f["data"], orig)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_queue_position_for_multiple_queued_jobs(self):
+        self.add("ARQUIVO_Q_01")
+        FakeGoogle.gate = threading.Event()
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        t1, t2, t3 = tok("u1"), tok("u2"), tok("u3")
+        jid1 = self.submit(t1, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+        # Wait until jid1 is picked up by the worker and reaches downloading stage
+        end = time.time() + 5
+        while time.time() < end:
+            _, st1 = call(self.base, "GET", f"/jobs/{jid1}", token=t1)
+            if st1.get("status") == "running" and st1.get("stage") == "downloading":
+                break
+            time.sleep(0.02)
+        self.assertEqual((st1["status"], st1["stage"]), ("running", "downloading"))
+        self.assertNotIn("queue_pos", st1)
+
+        jid2 = self.submit(t2, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+        jid3 = self.submit(t3, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+
+        _, st2 = call(self.base, "GET", f"/jobs/{jid2}", token=t2)
+        _, b3 = call(self.base, "POST", "/jobs/status", {"jobIds": [jid3]}, token=t3)
+        self.assertEqual((st2["status"], st2["queue_pos"]), ("queued", 1))
+        self.assertEqual((b3["jobs"][jid3]["status"], b3["jobs"][jid3]["queue_pos"]), ("queued", 2))
+
+        FakeGoogle.gate.set()
+        for jid, t in ((jid1, t1), (jid2, t2), (jid3, t3)):
+            self.assertEqual(self.wait(jid, t)["status"], "done")
+
+    def test_batch_status_ownership_isolation_and_expired_jobs(self):
+        self.add("ARQUIVO_ISO_01")
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        ana, bia = tok("ana"), tok("bia")
+        ana_jid = self.submit(ana, "ARQUIVO_ISO_01", action="flatten")[1]["jobId"]
+        bia_jid = self.submit(bia, "ARQUIVO_ISO_01", action="flatten")[1]["jobId"]
+        self.wait(ana_jid, ana)
+        self.wait(bia_jid, bia)
+
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid, bia_jid, "missing_job_1"]}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["jobs"][ana_jid]["status"], "done")
+        self.assertEqual(res["jobs"][bia_jid], {"status": "expired"})
+        self.assertEqual(res["jobs"]["missing_job_1"], {"status": "expired"})
+
+        # Simulate TTL expiration of ana's job
+        with S.JOBS_LOCK:
+            S.JOBS[ana_jid]["created"] -= S.JOB_TTL + 10
+        code2, res2 = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid]}, token=ana)
+        self.assertEqual(code2, 200)
+        self.assertEqual(res2["jobs"][ana_jid], {"status": "expired"})
+
+    def test_batch_status_validation_and_auth_errors(self):
+        t = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token="short")[0], 401)
+
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=t)
+        self.assertEqual((code, res), (200, {"jobs": {}}))
+
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": "not_a_list"}, token=t)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["../bad"]}, token=t)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": [f"job_{i:06d}" for i in range(11)]}, token=t)[0], 400)
+
+        old = S.TOKENINFO
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_000001"]}, token=tok("fresh_user"))[0], 503)
+        finally:
+            S.TOKENINFO = old
+
+    def test_progress_and_batch_status_preserve_privacy(self):
+        self.add("ARQUIVO_PRIV_01", name="SegredoConfidencial.pdf")
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            if on_progress:
+                on_progress(stage="ocr", pages_done=1, pages_total=1)
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        t = tok("carlos")
+        jid = self.submit(t, "ARQUIVO_PRIV_01", action="flatten")[1]["jobId"]
+        self.wait(jid, t)
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=t)
+        self.assertEqual(code, 200)
+        dumped = json.dumps(res) + json.dumps(self.logs)
+        for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
+            self.assertNotIn(secret, dumped)
 
 
 if __name__ == "__main__":

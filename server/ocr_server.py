@@ -13,7 +13,8 @@ Routes:
                   confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
                   Per-user limits: 2 active jobs and 30 per 24 h (429).
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
-                  (with a short code, no document text).
+                  (with a short code, no document text), plus live stage, page progress, and queue position.
+- POST /jobs/status same header; JSON {"jobIds": [...]} (up to 10 IDs); returns {"jobs": {<id>: state | {"status": "expired"}}}.
 - POST /process   Authorization: Bearer <OCR_TOKEN>; PDF in the body, returns the searchable PDF (synchronous; test only).
 - GET  /health
 
@@ -57,8 +58,10 @@ SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # wid
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
 JOB_TTL = 3600
+BATCH_STATUS_MAX = 10
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -318,7 +321,18 @@ def prepare_pdf(src, work, pages, info):
         cuts = {}
     return cur, cuts
 
-def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
+def _set_progress(job, *, stage=None, pages_done=None, pages_total=None):
+    """Updates live job progress fields under JOBS_LOCK."""
+    with JOBS_LOCK:
+        if stage is not None:
+            job["stage"] = stage
+        if pages_done is not None:
+            job["pages_done"] = pages_done
+        if pages_total is not None:
+            job["pages_total"] = pages_total
+
+
+def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
     """Returns (PDF path, pages, per-OCR'd-page timings, mode, skipped pages).
 
     mode 'overlay': Tesseract produces only the text layer (textonly_pdf) and qpdf overlays it on the ORIGINAL PDF,
@@ -341,6 +355,8 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
     cuts = {}
     if prep_info is not None and action == "replace":
         # Refuse cheaply first; OCR the intact, upright spread; crop the image and text layer together afterwards.
+        if on_progress:
+            on_progress(stage="preparing")
         prepared, cuts = prepare_pdf(src, work, pages, prep_info)
         if prepared != src:
             src = prepared
@@ -350,9 +366,11 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
     todo = [n for n in range(1, pages + 1) if not (use_overlay and n in has_text)]
     skipped = pages - len(todo)
+    if on_progress:
+        on_progress(stage="ocr", pages_done=0, pages_total=len(todo))
     parts, per_page = [], []
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
-    for n in todo:
+    for idx, n in enumerate(todo, 1):
         base = os.path.join(work, f"p{n:04d}")
         t0 = time.time()
         r = run(["pdftoppm", "-r", str(dpi), "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base])
@@ -366,6 +384,8 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
         os.remove(base + ".pgm")
         parts.append(base + ".pdf")
         per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
+        if on_progress:
+            on_progress(stage="ocr", pages_done=idx, pages_total=len(todo))
     merged = os.path.join(work, "text.pdf" if use_overlay else "out.pdf")
     if len(parts) == 1:
         shutil.copy(parts[0], merged)
@@ -383,7 +403,7 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
         log(ev="overlay_fallback", pages=pages)
         if action == "replace":
             raise PdfRejected("overlay_unavailable", "adding the text layer failed")
-        return ocr_pdf(src, work, langs, dpi, psm, overlay=False, action=action)
+        return ocr_pdf(src, work, langs, dpi, psm, overlay=False, action=action, on_progress=on_progress)
     if cuts:
         split = os.path.join(work, "split.pdf")
         try:
@@ -525,6 +545,7 @@ def identify(token):
 def revert_job(job, meta, token, work):
     """Restores the revision that the OCR replaced. Only when the file is still exactly our result (its md5 equals the
     `ocrMd5` we stored in the file's appProperties): an edit made after the OCR is never thrown away."""
+    _set_progress(job, stage="reverting")
     props = meta.get("appProperties") or {}
     prev = props.get("ocrPrevRev")
     if not prev:
@@ -569,6 +590,7 @@ def process_job(job):
     action = job["action"]
     work = tempfile.mkdtemp(prefix="job_")
     try:
+        _set_progress(job, stage="reverting" if action == "revert" else "downloading")
         meta = drive_meta(job["_file_id"], token)
         if meta.get("mimeType") != "application/pdf":
             raise JobError("not_pdf")
@@ -585,15 +607,21 @@ def process_job(job):
         job["bytes_in"] = drive_download(job["_file_id"], token, src)
         job["download_s"] = round(time.time() - t_dl, 2)
         t_ocr = time.time()
+        _set_progress(job, stage="preparing")
         prep = {}
         try:
-            out, pages, per_page, mode, skipped = ocr_pdf(src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep)
+            out, pages, per_page, mode, skipped = ocr_pdf(
+                src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep,
+                on_progress=lambda **kw: _set_progress(job, **kw),
+            )
         except ValueError as e:
             code = e.code if isinstance(e, PdfRejected) else "internal"
             raise JobError(code) from e
-        job["pages"], job["mode"], job["skipped"] = pages, mode, skipped
-        job["rotated"], job["split"] = prep.get("rotated", 0), prep.get("split", 0)
-        job["ocr_s"] = round(time.time() - t_ocr, 2)
+        with JOBS_LOCK:
+            job["pages"], job["mode"], job["skipped"] = pages, mode, skipped
+            job["rotated"], job["split"] = prep.get("rotated", 0), prep.get("split", 0)
+            job["ocr_s"] = round(time.time() - t_ocr, 2)
+        _set_progress(job, stage="uploading")
         t_up = time.time()
         if action == "replace":
             fresh = drive_meta(job["_file_id"], token)
@@ -643,18 +671,23 @@ def worker():
     while True:
         job = QUEUE.get()
         with BUSY:
-            job["status"], job["started"] = "running", time.time()
+            with JOBS_LOCK:
+                job["status"], job["started"] = "running", time.time()
             try:
                 process_job(job)
-                job["status"] = "done"
+                with JOBS_LOCK:
+                    job["status"] = "done"
             except JobError as e:
-                job["status"], job["error"] = "error", e.code
+                with JOBS_LOCK:
+                    job["status"], job["error"] = "error", e.code
             except Exception as e:  # noqa: BLE001
-                job["status"], job["error"] = "error", "internal"
+                with JOBS_LOCK:
+                    job["status"], job["error"] = "error", "internal"
                 log(ev="job_internal_error", type=type(e).__name__)
             finally:
-                job["finished"] = time.time()
-                job["_token"] = None  # the user's token does not outlive the job
+                with JOBS_LOCK:
+                    job["finished"] = time.time()
+                    job["_token"] = None  # the user's token does not outlive the job
         log(ev="job", status=job["status"], error=job.get("error"), pages=job.get("pages"), skipped=job.get("skipped"), mode=job.get("mode"), bytes_in=job.get("bytes_in"),
             bytes_out=job.get("bytes_out"), download_s=job.get("download_s"), ocr_s=job.get("ocr_s"), upload_s=job.get("upload_s"),
             wait_s=round(job["started"] - job["created"], 2), total_s=round(job["finished"] - job["created"], 2))
@@ -676,14 +709,34 @@ def prune_jobs():
             del IDENT_CACHE[h]
 
 
-def public_state(job):
-    keys = ("status", "error", "action", "pages", "skipped", "rotated", "split", "mode", "result_id", "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s")
+def _public_state_locked(job, queued_positions=None):
+    """Serializes public job state; caller must hold JOBS_LOCK."""
+    keys = (
+        "status", "error", "action", "stage", "pages_done", "pages_total",
+        "pages", "skipped", "rotated", "split", "mode", "result_id",
+        "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s",
+    )
     out = {k: job[k] for k in keys if k in job}
     now = time.time()
     out["age_s"] = round(now - job["created"], 1)
     if job.get("started"):
         out["run_s"] = round((job.get("finished") or now) - job["started"], 1)
+    if job.get("status") == "queued":
+        if queued_positions is None:
+            queued = sorted(
+                (j for j in JOBS.values() if j.get("status") == "queued"),
+                key=lambda j: (j["created"], j["id"]),
+            )
+            queued_positions = {j["id"]: idx for idx, j in enumerate(queued, 1)}
+        pos = queued_positions.get(job.get("id"))
+        if pos is not None:
+            out["queue_pos"] = pos
     return out
+
+
+def public_state(job):
+    with JOBS_LOCK:
+        return _public_state_locked(job)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -732,9 +785,10 @@ class Handler(BaseHTTPRequestHandler):
             prune_jobs()
             with JOBS_LOCK:
                 job = JOBS.get(m.group(1))
-            if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
-                return self._json(404, {"error": "unknown or expired job"})
-            return self._json(200, public_state(job))
+                if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
+                    return self._json(404, {"error": "unknown or expired job"})
+                state = _public_state_locked(job)
+            return self._json(200, state)
         self._json(404, {"error": "not found"})
 
     def _read_body(self, limit):
@@ -752,6 +806,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/jobs":
             return self._post_job()
+        if u.path == "/jobs/status":
+            return self._post_jobs_status()
         if u.path != "/process":
             return self._json(404, {"error": "not found"})
         if not self._authorized():
@@ -840,6 +896,41 @@ class Handler(BaseHTTPRequestHandler):
                 USER_JOBS[user].remove(now)
             return self._json(503, {"error": "queue is full, try again shortly"}, extra={"Retry-After": "60"})
         self._json(202, {"jobId": job["id"], "status": "queued", "queued": QUEUE.qsize()})
+
+    def _post_jobs_status(self):
+        who = self._user()
+        if not who:
+            return
+        user, _ = who
+        size, err = self._read_body(8192)
+        if err:
+            return self._json(*err)
+        try:
+            req = json.loads(self.rfile.read(size))
+            if not isinstance(req, dict) or not isinstance(req.get("jobIds"), list):
+                raise ValueError("jobIds must be a list")
+            job_ids = req["jobIds"]
+        except (ValueError, TypeError):
+            return self._json(400, {"error": "invalid JSON: jobIds list is required"})
+        if len(job_ids) > BATCH_STATUS_MAX:
+            return self._json(400, {"error": f"at most {BATCH_STATUS_MAX} jobIds allowed"})
+        if any(not isinstance(jid, str) or not JOB_ID_RE.match(jid) for jid in job_ids):
+            return self._json(400, {"error": "invalid jobIds"})
+        prune_jobs()
+        out = {}
+        with JOBS_LOCK:
+            queued = sorted(
+                (j for j in JOBS.values() if j.get("status") == "queued"),
+                key=lambda j: (j["created"], j["id"]),
+            )
+            queued_positions = {j["id"]: idx for idx, j in enumerate(queued, 1)}
+            for jid in job_ids:
+                job = JOBS.get(jid)
+                if not job or job["_user"] != user:
+                    out[jid] = {"status": "expired"}
+                else:
+                    out[jid] = _public_state_locked(job, queued_positions=queued_positions)
+        self._json(200, {"jobs": out})
 
 
 def main():
