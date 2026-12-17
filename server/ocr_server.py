@@ -86,17 +86,24 @@ def run(cmd, **kw):
 class JobError(Exception):
     """Expected job failure; `code` is what the client sees (short, no document content)."""
 
-    def __init__(self, code):
+    def __init__(self, code, details=None):
         super().__init__(code)
         self.code = code
+        self.details = details
 
 
 class PdfRejected(ValueError):
     """The PDF cannot be processed; `code` maps to a short job error code (no document content)."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, details=None):
         super().__init__(message)
         self.code = code
+        self.details = details
+
+
+def _size_details(size_bytes):
+    max_mb = MAX_BYTES // 1048576 if MAX_BYTES % 1048576 == 0 else round(MAX_BYTES / 1048576, 1)
+    return {"size_mb": round(size_bytes / 1048576, 1), "max_mb": max_mb}
 
 
 def overlay_safe(src, pages):
@@ -334,7 +341,8 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
         raise PdfRejected("invalid_pdf", "PDF is encrypted")
     pages = int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1))
     if pages > MAX_PAGES:
-        raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}")
+        raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}",
+                          details={"pages": pages, "max_pages": MAX_PAGES})
     has_text = pages_with_text(src, pages) if action != "flatten" else set()
     if action != "flatten" and len(has_text) == pages:
         raise PdfRejected("already_searchable", "PDF already has text on every page")
@@ -427,13 +435,17 @@ def drive_download(file_id, token, dest, revision=None):
     url = f"{DRIVE_API}{path}?alt=media&supportsAllDrives=true"
     total = 0
     with _drive(url, token, timeout=300) as r, open(dest, "wb") as f:
+        try:
+            content_len = int(r.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            content_len = 0
         while True:
             chunk = r.read(65536)
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_BYTES:
-                raise JobError("too_large")
+                raise JobError("too_large", details=_size_details(max(total, content_len)))
             f.write(chunk)
     return total
 
@@ -536,7 +548,9 @@ def revert_job(job, meta, token, work):
     try:
         job["bytes_in"] = drive_download(job["_file_id"], token, dest, revision=prev)
     except JobError as e:
-        raise JobError("revision_unavailable" if e.code in ("drive_not_found", "drive_error") else e.code) from e
+        if e.code in ("drive_not_found", "drive_error"):
+            raise JobError("revision_unavailable") from e
+        raise JobError(e.code, details=e.details) from e
     job["download_s"] = round(time.time() - t0, 2)
     with open(dest, "rb") as f:
         if f.read(5) != b"%PDF-":
@@ -572,8 +586,9 @@ def process_job(job):
         meta = drive_meta(job["_file_id"], token)
         if meta.get("mimeType") != "application/pdf":
             raise JobError("not_pdf")
-        if int(meta.get("size", 0) or 0) > MAX_BYTES:
-            raise JobError("too_large")
+        meta_size = int(meta.get("size", 0) or 0)
+        if meta_size > MAX_BYTES:
+            raise JobError("too_large", details=_size_details(meta_size))
         if action == "revert":
             revert_job(job, meta, token, work)
             return
@@ -589,8 +604,9 @@ def process_job(job):
         try:
             out, pages, per_page, mode, skipped = ocr_pdf(src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep)
         except ValueError as e:
-            code = e.code if isinstance(e, PdfRejected) else "internal"
-            raise JobError(code) from e
+            if isinstance(e, PdfRejected):
+                raise JobError(e.code, details=e.details) from e
+            raise JobError("internal") from e
         job["pages"], job["mode"], job["skipped"] = pages, mode, skipped
         job["rotated"], job["split"] = prep.get("rotated", 0), prep.get("split", 0)
         job["ocr_s"] = round(time.time() - t_ocr, 2)
@@ -649,6 +665,8 @@ def worker():
                 job["status"] = "done"
             except JobError as e:
                 job["status"], job["error"] = "error", e.code
+                if e.details:
+                    job["error_details"] = e.details
             except Exception as e:  # noqa: BLE001
                 job["status"], job["error"] = "error", "internal"
                 log(ev="job_internal_error", type=type(e).__name__)
@@ -677,7 +695,7 @@ def prune_jobs():
 
 
 def public_state(job):
-    keys = ("status", "error", "action", "pages", "skipped", "rotated", "split", "mode", "result_id", "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s")
+    keys = ("status", "error", "error_details", "action", "pages", "skipped", "rotated", "split", "mode", "result_id", "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s")
     out = {k: job[k] for k in keys if k in job}
     now = time.time()
     out["age_s"] = round(now - job["created"], 1)
@@ -827,9 +845,18 @@ class Handler(BaseHTTPRequestHandler):
         with JOBS_LOCK:
             recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
             active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
-            if active >= USER_ACTIVE_MAX or len(recent) >= USER_DAILY_MAX:
+            if active >= USER_ACTIVE_MAX:
                 USER_JOBS[user] = recent
-                return self._json(429, {"error": "usage limit reached, try again later"}, extra={"Retry-After": "300"})
+                return self._json(429, {
+                    "error": "active_limit",
+                    "error_details": {"active": active, "max_active": USER_ACTIVE_MAX},
+                }, extra={"Retry-After": "60"})
+            if len(recent) >= USER_DAILY_MAX:
+                USER_JOBS[user] = recent
+                return self._json(429, {
+                    "error": "daily_limit",
+                    "error_details": {"used": len(recent), "max_daily": USER_DAILY_MAX},
+                }, extra={"Retry-After": "300"})
             USER_JOBS[user] = recent + [now]
             JOBS[job["id"]] = job
         try:
