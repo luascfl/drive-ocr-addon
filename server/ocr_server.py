@@ -22,8 +22,8 @@ Privacy: the user's token and the PDF exist only in memory and in a temporary di
 live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
-OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_QUEUE_MAX (5),
-OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
+OCR_GUTTER_BATCH_SIZE (16), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -58,6 +58,8 @@ MAX_PAGE_PT = float(os.environ.get("OCR_MAX_PAGE_PT", "2400"))  # max page width
 MAX_PIXELS = int(os.environ.get("OCR_MAX_PIXELS", "40000000"))  # max rendered pixels per page at DPI (~40 MP)
 CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout in seconds for external CLI tools
 DPI = int(os.environ.get("OCR_DPI", "300"))
+OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per pdftoppm/tesseract chunk
+GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
@@ -228,8 +230,46 @@ def page_count(path):
     return int(m.group(1)) if m else None
 
 
+def _contiguous_chunks(nums, max_size):
+    """Groups sorted integers into inclusive (start, end) contiguous ranges of at most max_size elements."""
+    max_size = max(1, int(max_size))
+    chunks = []
+    start = prev = None
+    for n in nums:
+        if start is None:
+            start = prev = n
+        elif n == prev + 1 and (n - start + 1) <= max_size:
+            prev = n
+        else:
+            chunks.append((start, prev))
+            start = prev = n
+    if start is not None:
+        chunks.append((start, prev))
+    return chunks
+
+
+def _render_pgms(src, work, prefix, dpi, start, end):
+    """Renders 1-based pages [start, end] to grayscale PGM files and returns (returncode, {page_num: path})."""
+    base = os.path.join(work, prefix)
+    r = run(["pdftoppm", "-r", str(dpi), "-gray", "-f", str(start), "-l", str(end), src, base])
+    pat = re.compile(rf"^{re.escape(prefix)}-(\d+)\.pgm$")
+    pgms = {}
+    for name in os.listdir(work):
+        m = pat.match(name)
+        if m:
+            pgms[int(m.group(1))] = os.path.join(work, name)
+    return r.returncode, pgms
+
+
 def pages_with_text(src, pages):
     """Pages that already have extractable text (at least TEXT_MIN_CHARS non-whitespace characters)."""
+    if pages <= 0:
+        return set()
+    r = run(["pdftotext", src, "-"])
+    if r.returncode == 0 and r.stdout.endswith("\x0c"):
+        chunks = r.stdout[:-1].split("\x0c")
+        if len(chunks) == pages:
+            return {n for n, text in enumerate(chunks, 1) if len(re.sub(r"\s", "", text)) >= TEXT_MIN_CHARS}
     found = set()
     for n in range(1, pages + 1):
         r = run(["pdftotext", "-f", str(n), "-l", str(n), src, "-"])
@@ -446,17 +486,26 @@ def prepare_pdf(src, work, pages, info):
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
     try:
-        for i, (w, h) in enumerate(page_sizes(cur, pages)):
-            if h <= 0 or w / h < SPREAD_MIN_ASPECT:
-                continue  # only landscape pages can be two pages side by side
-            landscape.append(i)
-            base = os.path.join(work, f"gut{i:04d}")
-            if run(["pdftoppm", "-r", "60", "-gray", "-f", str(i + 1), "-l", str(i + 1), "-singlefile", cur, base]).returncode != 0:
-                continue
-            cut = find_gutter(*read_pgm(base + ".pgm"))
-            os.remove(base + ".pgm")
-            if cut is not None:
-                cuts[i] = cut
+        landscape = [i for i, (w, h) in enumerate(page_sizes(cur, pages)) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
+        for start_i, end_i in _contiguous_chunks(landscape, GUTTER_BATCH_SIZE):
+            pgms = {}
+            try:
+                rc, pgms = _render_pgms(cur, work, f"gut_{start_i:04d}_{end_i:04d}", 60, start_i + 1, end_i + 1)
+                if rc != 0:
+                    continue
+                for i in range(start_i, end_i + 1):
+                    pgm = pgms.get(i + 1)
+                    if not pgm:
+                        continue
+                    cut = find_gutter(*read_pgm(pgm))
+                    if cut is not None:
+                        cuts[i] = cut
+            finally:
+                for p in pgms.values():
+                    try:
+                        os.remove(p)
+                    except FileNotFoundError:
+                        pass
         cuts = settle_cuts(cuts, landscape)
     except subprocess.TimeoutExpired:
         raise
@@ -502,7 +551,6 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
         prepared, cuts = prepare_pdf(src, work, pages, prep_info)
         if prepared != src:
             src = prepared
-            has_text = pages_with_text(src, pages)
     use_overlay = action != "flatten" and overlay and overlay_safe(src, pages)
     if action == "replace" and not use_overlay:
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
@@ -510,20 +558,35 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     skipped = pages - len(todo)
     parts, per_page = [], []
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
-    for n in todo:
-        base = os.path.join(work, f"p{n:04d}")
-        t0 = time.time()
-        r = run(["pdftoppm", "-r", str(dpi), "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base])
-        if r.returncode != 0:
-            raise RuntimeError("pdftoppm failed")
-        t1 = time.time()
-        cmd = ["tesseract", base + ".pgm", base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3"]
-        r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env)
-        if r.returncode != 0 or not os.path.exists(base + ".pdf"):
-            raise RuntimeError("tesseract failed")
-        os.remove(base + ".pgm")
-        parts.append(base + ".pdf")
-        per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
+    for idx, (start, end) in enumerate(_contiguous_chunks(todo, OCR_BATCH_SIZE)):
+        list_path = os.path.join(work, f"c{idx:04d}.txt")
+        out_base = os.path.join(work, f"c{idx:04d}")
+        pgms = {}
+        try:
+            t0 = time.time()
+            rc, pgms = _render_pgms(src, work, f"p{idx:04d}", dpi, start, end)
+            if rc != 0 or any(n not in pgms for n in range(start, end + 1)):
+                raise RuntimeError("pdftoppm failed")
+            with open(list_path, "w") as f:
+                for n in range(start, end + 1):
+                    f.write(pgms[n] + "\n")
+            t1 = time.time()
+            cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3"]
+            r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env)
+            if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
+                raise RuntimeError("tesseract failed")
+            parts.append(out_base + ".pdf")
+            per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
+        finally:
+            for p in pgms.values():
+                try:
+                    os.remove(p)
+                except FileNotFoundError:
+                    pass
+            try:
+                os.remove(list_path)
+            except FileNotFoundError:
+                pass
     merged = os.path.join(work, "text.pdf" if use_overlay else "out.pdf")
     if len(parts) == 1:
         shutil.copy(parts[0], merged)
