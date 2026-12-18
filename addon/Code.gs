@@ -237,7 +237,11 @@ function onOcrStatusRefresh() {
  * errors and never trigger the request).
  */
 function authorize() {
-  UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo?access_token=' + encodeURIComponent(ScriptApp.getOAuthToken()), { muteHttpExceptions: true });
+  UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo', {
+    method: 'post',
+    payload: { access_token: ScriptApp.getOAuthToken() },
+    muteHttpExceptions: true
+  });
   var about = Drive.About.get({ fields: 'user(permissionId)' });  // advanced service: needs drive.file
   Logger.log('authorized, drive.file ok: ' + (about && about.user ? 'yes' : 'no'));
 }
