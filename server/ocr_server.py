@@ -22,17 +22,22 @@ Privacy: the user's token and the PDF exist only in memory and in a temporary di
 live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
-OCR_DPI (300), OCR_BATCH_SIZE (8), OCR_GUTTER_BATCH_SIZE (16), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
+OCR_GUTTER_BATCH_SIZE (16), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
+import concurrent.futures
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import os
 import queue
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -41,7 +46,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 VERSION = "0.1.5"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
@@ -49,6 +54,9 @@ PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
 MAX_BYTES = int(os.environ.get("OCR_MAX_MB", "50")) * 1024 * 1024
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "100"))
+MAX_PAGE_PT = float(os.environ.get("OCR_MAX_PAGE_PT", "2400"))  # max page width or height in points (~33.3 in)
+MAX_PIXELS = int(os.environ.get("OCR_MAX_PIXELS", "40000000"))  # max rendered pixels per page at DPI (~40 MP)
+CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout in seconds for external CLI tools
 DPI = int(os.environ.get("OCR_DPI", "300"))
 OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per pdftoppm/tesseract chunk
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
@@ -61,19 +69,117 @@ DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/up
 JOB_TTL = 3600
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
+REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
-IDENT_CACHE = {}  # sha256(token) -> (user key, expiry); in memory only
+IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
+IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> expiry; in memory only
 KEY_SALT = secrets.token_bytes(32)  # changes on every start: user keys are not comparable across runs
 IDENT_TTL = 300
+IDENT_CACHE_MAX = int(os.environ.get("OCR_IDENT_CACHE_MAX", "1024"))
+IDENT_NEG_TTL = int(os.environ.get("OCR_IDENT_NEG_TTL", "30"))
+IDENT_NEG_CACHE_MAX = int(os.environ.get("OCR_IDENT_NEG_CACHE_MAX", "1024"))
 ALLOWED_AUD = {a.strip() for a in os.environ.get("OCR_ALLOWED_AUD", "").split(",") if a.strip()}
 TOKENINFO = os.environ.get("OCR_TOKENINFO_URL", "https://oauth2.googleapis.com/tokeninfo")
+TOKENINFO_CONCURRENCY = int(os.environ.get("OCR_TOKENINFO_CONCURRENCY", "4"))
+TOKENINFO_WAIT = float(os.environ.get("OCR_TOKENINFO_WAIT", "0.5"))
+TOKENINFO_SEM = threading.Semaphore(TOKENINFO_CONCURRENCY)
+MAX_WORKERS = int(os.environ.get("OCR_MAX_WORKERS", "16"))
+SOCKET_TIMEOUT = float(os.environ.get("OCR_SOCKET_TIMEOUT", "30"))
+IP_RATE_BURST = float(os.environ.get("OCR_IP_RATE_BURST", "10"))
+IP_RATE_PER_SEC = float(os.environ.get("OCR_IP_RATE_PER_SEC", "0.5"))
+IP_RATE_MAX_ENTRIES = int(os.environ.get("OCR_IP_RATE_MAX_ENTRIES", "4096"))
 USER_ACTIVE_MAX = int(os.environ.get("OCR_USER_ACTIVE_MAX", "2"))
 USER_DAILY_MAX = int(os.environ.get("OCR_USER_DAILY_MAX", "30"))
 REQUIRED_SCOPE = os.environ.get("OCR_REQUIRED_SCOPE", "https://www.googleapis.com/auth/drive.file")
+LOOPBACK_PEERS = frozenset(("127.0.0.1", "::1"))
+
+
+def extract_client_ip(peer_ip, xff_header=""):
+    """Returns the client IP, reading the rightmost untrusted address from X-Forwarded-For only when the peer is loopback."""
+    if peer_ip in LOOPBACK_PEERS and xff_header:
+        for raw in reversed(xff_header.split(",")):
+            part = raw.strip()
+            if not part:
+                continue
+            try:
+                addr = ipaddress.ip_address(part)
+            except ValueError:
+                break
+            if addr.is_loopback:
+                continue
+            return str(addr)
+    return peer_ip
+
+
+class IPRateLimiter:
+    """In-memory per-IP token-bucket rate limiter with bounded size and periodic pruning. Never logs IPs."""
+
+    def __init__(self, burst=IP_RATE_BURST, rate=IP_RATE_PER_SEC, max_entries=IP_RATE_MAX_ENTRIES, prune_interval=60.0):
+        self.burst = float(burst)
+        self.rate = max(float(rate), 1e-9)
+        self.max_entries = int(max_entries)
+        self.prune_interval = float(prune_interval)
+        self._buckets = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self._last_prune = time.monotonic()
+
+    def _prune_locked(self, now):
+        full_after = self.burst / self.rate
+        stale = [ip for ip, (tokens, last) in self._buckets.items() if tokens + (now - last) * self.rate >= self.burst and (now - last) >= full_after]
+        for ip in stale:
+            del self._buckets[ip]
+        self._last_prune = now
+
+    def prune(self):
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+
+    def allow(self, ip):
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_prune >= self.prune_interval or (ip not in self._buckets and len(self._buckets) >= self.max_entries):
+                self._prune_locked(now)
+            entry = self._buckets.get(ip)
+            if entry is None:
+                while len(self._buckets) >= self.max_entries and self._buckets:
+                    self._buckets.popitem(last=False)
+                tokens = self.burst
+            else:
+                tokens = min(self.burst, entry[0] + (now - entry[1]) * self.rate)
+            if tokens < 1.0:
+                self._buckets[ip] = (tokens, now)
+                self._buckets.move_to_end(ip)
+                retry_after = max(1, math.ceil((1.0 - tokens) / self.rate))
+                return False, retry_after
+            self._buckets[ip] = (tokens - 1.0, now)
+            self._buckets.move_to_end(ip)
+            return True, 0
+
+    def refund(self, ip):
+        now = time.monotonic()
+        with self._lock:
+            entry = self._buckets.get(ip)
+            if entry is not None:
+                tokens = min(self.burst, entry[0] + (now - entry[1]) * self.rate + 1.0)
+                self._buckets[ip] = (tokens, now)
+                self._buckets.move_to_end(ip)
+
+    def clear(self):
+        with self._lock:
+            self._buckets.clear()
+            self._last_prune = time.monotonic()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._buckets)
+
+
+IP_LIMITER = IPRateLimiter()
 
 
 def log(**kw):
@@ -82,7 +188,8 @@ def log(**kw):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    timeout = kw.pop("timeout", CMD_TIMEOUT)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
 
 
 class JobError(Exception):
@@ -174,15 +281,22 @@ def pages_with_text(src, pages):
 PGM_DARK = bytes(1 if v < 128 else 0 for v in range(256))
 
 
-def read_pgm(path):
+def read_pgm(path, max_pixels=None):
     """Reads a binary PGM (P5) written by pdftoppm -gray: returns (width, height, pixel bytes)."""
+    cap = MAX_PIXELS if max_pixels is None else max_pixels
     with open(path, "rb") as f:
-        data = f.read()
-    m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
-    if not m:
-        raise ValueError("not a P5 PGM")
-    w, h = int(m.group(1)), int(m.group(2))
-    return w, h, data[m.end():m.end() + w * h]
+        if os.fstat(f.fileno()).st_size > cap + 4096:
+            raise ValueError("PGM exceeds pixel limit")
+        head = f.read(256)
+        m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", head)
+        if not m:
+            raise ValueError("not a P5 PGM")
+        w, h = int(m.group(1)), int(m.group(2))
+        if w <= 0 or h <= 0 or w * h > cap:
+            raise ValueError("PGM exceeds pixel limit")
+        f.seek(m.end())
+        px = f.read(w * h)
+    return w, h, px
 
 
 def find_gutter(w, h, px):
@@ -294,7 +408,36 @@ def detect_rotation(src, work, pages):
 def page_sizes(path, pages):
     """Displayed (width, height) in points per page, after /Rotate."""
     r = run(["pdfinfo", "-f", "1", "-l", str(pages), path])
+    if r.returncode != 0:
+        return []
     return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.M)]
+
+
+def _check_dims(w, h, dpi, page_idx):
+    if w <= 0 or h <= 0:
+        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions")
+    if w > MAX_PAGE_PT or h > MAX_PAGE_PT:
+        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)")
+    if (w * dpi / 72.0) * (h * dpi / 72.0) > MAX_PIXELS:
+        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum rasterized size")
+
+
+def validate_page_sizes(src, pages, dpi):
+    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages."""
+    sizes = page_sizes(src, pages)
+    if len(sizes) != pages:
+        raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
+    for idx, (w, h) in enumerate(sizes, 1):
+        _check_dims(w, h, dpi, idx)
+    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+    if r.returncode != 0:
+        raise PdfRejected("invalid_pdf", "could not read PDF page boxes")
+    for pno, x0, y0, x1, y1 in re.findall(
+        r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
+        r.stdout,
+        re.M,
+    ):
+        _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
 
 
 def rewrite_pages(src, dst, cuts):
@@ -331,6 +474,8 @@ def prepare_pdf(src, work, pages, info):
     cur = src
     try:
         rot = detect_rotation(src, work, pages)
+    except subprocess.TimeoutExpired:
+        raise
     except Exception as e:  # noqa: BLE001
         log(ev="prep_error", step="rotation", type=type(e).__name__)
         rot = 0
@@ -341,7 +486,7 @@ def prepare_pdf(src, work, pages, info):
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
     try:
-        landscape = [i for i, (w, h) in enumerate(page_sizes(cur, pages)) if w / h >= SPREAD_MIN_ASPECT]
+        landscape = [i for i, (w, h) in enumerate(page_sizes(cur, pages)) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
         for start_i, end_i in _contiguous_chunks(landscape, GUTTER_BATCH_SIZE):
             pgms = {}
             try:
@@ -362,6 +507,8 @@ def prepare_pdf(src, work, pages, info):
                     except FileNotFoundError:
                         pass
         cuts = settle_cuts(cuts, landscape)
+    except subprocess.TimeoutExpired:
+        raise
     except Exception as e:  # noqa: BLE001
         log(ev="prep_error", step="gutter", type=type(e).__name__)
         cuts = {}
@@ -376,14 +523,25 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
     mode 'full': Tesseract rewrites the image at 300 DPI into the PDF (heavier, works for any PDF; the old text
     is discarded and every page goes through OCR). It is the fallback when the overlay is not safe or fails.
     A PDF with text on EVERY page is refused (PdfRejected 'already_searchable')."""
+    try:
+        return _ocr_pdf(src, work, langs, dpi, psm=psm, overlay=overlay, action=action, prep_info=prep_info)
+    except subprocess.TimeoutExpired as e:
+        raise PdfRejected("ocr_timeout", "OCR processing timed out") from e
+
+
+def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
     info = run(["pdfinfo", src])
     if info.returncode != 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
     if re.search(r"^Encrypted:\s+yes", info.stdout, re.M):
         raise PdfRejected("invalid_pdf", "PDF is encrypted")
-    pages = int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1))
+    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+    if not m or int(m.group(1)) <= 0:
+        raise PdfRejected("invalid_pdf", "invalid PDF")
+    pages = int(m.group(1))
     if pages > MAX_PAGES:
         raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}")
+    validate_page_sizes(src, pages, dpi)
     has_text = pages_with_text(src, pages) if action != "flatten" else set()
     if action != "flatten" and len(has_text) == pages:
         raise PdfRejected("already_searchable", "PDF already has text on every page")
@@ -453,6 +611,8 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
             rewrite_pages(out, split, cuts)
             if page_count(split) != pages + len(cuts):
                 raise RuntimeError("unexpected page count")
+        except subprocess.TimeoutExpired:
+            raise
         except Exception as e:  # noqa: BLE001
             log(ev="prep_error", step="split", type=type(e).__name__)
         else:
@@ -479,14 +639,20 @@ def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
         raise JobError("drive_unreachable")
 
 
+def valid_revision_id(revision):
+    return isinstance(revision, str) and bool(REV_RE.fullmatch(revision)) and revision not in (".", "..")
+
+
 def drive_meta(file_id, token):
-    url = f"{DRIVE_API}/files/{quote(file_id)}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
     with _drive(url, token) as r:
         return json.loads(r.read())
 
 
 def drive_download(file_id, token, dest, revision=None):
-    path = f"/files/{quote(file_id)}/revisions/{quote(revision)}" if revision else f"/files/{quote(file_id)}"
+    if revision is not None and not valid_revision_id(revision):
+        raise JobError("revision_unavailable")
+    path = f"/files/{quote(file_id, safe='')}/revisions/{quote(revision, safe='')}" if revision else f"/files/{quote(file_id, safe='')}"
     url = f"{DRIVE_API}{path}?alt=media&supportsAllDrives=true"
     total = 0
     with _drive(url, token, timeout=300) as r, open(dest, "wb") as f:
@@ -522,23 +688,72 @@ def drive_replace(file_id, path, token, app_properties):
     meta = json.dumps({"appProperties": app_properties}).encode()
     body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
             + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
-    url = f"{DRIVE_UPLOAD}/files/{quote(file_id)}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
+    url = f"{DRIVE_UPLOAD}/files/{quote(file_id, safe='')}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
     with _drive(url, token, method="PATCH", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
         return json.loads(r.read()), len(pdf)
 
 
 def drive_revision_pin(file_id, revision, token, keep):
     """Marks a revision keepForever (or not). Needed so the original outlives Drive's purge of old versions."""
-    url = f"{DRIVE_API}/files/{quote(file_id)}/revisions/{quote(revision)}?fields=id,keepForever"
+    if not valid_revision_id(revision):
+        raise JobError("revision_unavailable")
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}/revisions/{quote(revision, safe='')}?fields=id,keepForever"
     with _drive(url, token, method="PATCH", data=json.dumps({"keepForever": bool(keep)}).encode(),
                 headers={"Content-Type": "application/json"}) as r:
         return json.loads(r.read())
 
 
 class AuthError(Exception):
-    def __init__(self, http):
+    def __init__(self, http, retry_after=None):
         super().__init__(http)
         self.http = http
+        self.retry_after = retry_after
+
+
+def _ident_cache_get(h, now):
+    with JOBS_LOCK:
+        hit = IDENT_CACHE.get(h)
+        if not hit:
+            return None
+        if hit[1] <= now:
+            IDENT_CACHE.pop(h, None)
+            return None
+        IDENT_CACHE.move_to_end(h)
+        return hit[0]
+
+
+def _ident_cache_put(h, key, exp, now):
+    with JOBS_LOCK:
+        if len(IDENT_CACHE) >= IDENT_CACHE_MAX and h not in IDENT_CACHE:
+            for k in [k for k, (_, e) in IDENT_CACHE.items() if e <= now]:
+                del IDENT_CACHE[k]
+            while len(IDENT_CACHE) >= IDENT_CACHE_MAX and IDENT_CACHE:
+                IDENT_CACHE.popitem(last=False)
+        IDENT_CACHE[h] = (key, exp)
+        IDENT_CACHE.move_to_end(h)
+
+
+def _neg_cache_hit(h, now):
+    with JOBS_LOCK:
+        exp = IDENT_NEG_CACHE.get(h)
+        if exp is None:
+            return False
+        if exp <= now:
+            IDENT_NEG_CACHE.pop(h, None)
+            return False
+        IDENT_NEG_CACHE.move_to_end(h)
+        return True
+
+
+def _neg_cache_put(h, now):
+    with JOBS_LOCK:
+        if len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and h not in IDENT_NEG_CACHE:
+            for k in [k for k, e in IDENT_NEG_CACHE.items() if e <= now]:
+                del IDENT_NEG_CACHE[k]
+            while len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and IDENT_NEG_CACHE:
+                IDENT_NEG_CACHE.popitem(last=False)
+        IDENT_NEG_CACHE[h] = now + IDENT_NEG_TTL
+        IDENT_NEG_CACHE.move_to_end(h)
 
 
 def identify(token):
@@ -552,17 +767,29 @@ def identify(token):
     """
     h = hashlib.sha256(token.encode()).hexdigest()
     now = time.time()
-    with JOBS_LOCK:
-        hit = IDENT_CACHE.get(h)
-    if hit and hit[1] > now:
-        return hit[0]
+    cached = _ident_cache_get(h, now)
+    if cached is not None:
+        return cached
+    if _neg_cache_hit(h, now):
+        raise AuthError(401)
+    if not TOKENINFO_SEM.acquire(timeout=TOKENINFO_WAIT):
+        raise AuthError(503, retry_after=5)
     try:
-        with urllib.request.urlopen(f"{TOKENINFO}?access_token={quote(token)}", timeout=10) as r:
+        req = urllib.request.Request(
+            TOKENINFO,
+            data=urlencode({"access_token": token}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
             info = json.loads(r.read())
     except urllib.error.HTTPError:
+        _neg_cache_put(h, time.time())
         raise AuthError(401)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         raise AuthError(503)
+    finally:
+        TOKENINFO_SEM.release()
     scopes = str(info.get("scope", "")).split()
     try:
         left = int(info.get("expires_in", 0))
@@ -571,17 +798,22 @@ def identify(token):
     if info.get("aud") not in ALLOWED_AUD or REQUIRED_SCOPE not in scopes or left <= 0:
         # the client ID (aud) is public and is used to configure OCR_ALLOWED_AUD; never log the token or the user
         log(ev="auth_rejected", aud=str(info.get("aud"))[:100], scopes=[s[-40:] for s in scopes][:8], expired=left <= 0)
+        _neg_cache_put(h, time.time())
         raise AuthError(401)
     try:
         with _drive(f"{DRIVE_API}/about?fields=user(permissionId)", token, timeout=10) as r:
             pid = json.loads(r.read())["user"]["permissionId"]
     except JobError as e:
-        raise AuthError(401 if e.code in ("drive_auth", "drive_forbidden") else 503)
+        if e.code in ("drive_auth", "drive_forbidden"):
+            _neg_cache_put(h, time.time())
+            raise AuthError(401)
+        raise AuthError(503)
     except (KeyError, TypeError, ValueError):
+        _neg_cache_put(h, time.time())
         raise AuthError(401)
     key = hmac.new(KEY_SALT, str(pid).encode(), "sha256").hexdigest()[:16]
-    with JOBS_LOCK:
-        IDENT_CACHE[h] = (key, now + min(IDENT_TTL, left))
+    now = time.time()
+    _ident_cache_put(h, key, now + min(IDENT_TTL, left), now)
     return key
 
 
@@ -592,6 +824,8 @@ def revert_job(job, meta, token, work):
     prev = props.get("ocrPrevRev")
     if not prev:
         raise JobError("nothing_to_revert")
+    if not valid_revision_id(prev):
+        raise JobError("revision_unavailable")
     if props.get("ocrMd5") != meta.get("md5Checksum"):
         raise JobError("file_changed")
     dest = os.path.join(work, "prev.pdf")
@@ -663,7 +897,7 @@ def process_job(job):
             if fresh.get("md5Checksum") != meta.get("md5Checksum"):
                 raise JobError("file_changed")  # someone edited the file while it was being processed
             prev_rev = fresh.get("headRevisionId")
-            if not prev_rev:
+            if not valid_revision_id(prev_rev):
                 raise JobError("revision_unavailable")
             try:
                 # pin the original revision so Revert still works after Drive's ~30-day purge of old versions
@@ -684,7 +918,7 @@ def process_job(job):
             if replaced.get("id") != job["_file_id"]:
                 raise JobError("replace_failed")
             old_prev = (fresh.get("appProperties") or {}).get("ocrPrevRev")
-            if old_prev and old_prev != prev_rev:  # an earlier OCR of this file left its original pinned
+            if valid_revision_id(old_prev) and old_prev != prev_rev:  # an earlier OCR of this file left its original pinned
                 try:
                     drive_revision_pin(job["_file_id"], old_prev, token, False)
                 except JobError:
@@ -737,6 +971,9 @@ def prune_jobs():
             del USER_JOBS[u]
         for h in [h for h, (_, exp) in IDENT_CACHE.items() if exp <= now]:
             del IDENT_CACHE[h]
+        for h in [h for h, exp in IDENT_NEG_CACHE.items() if exp <= now]:
+            del IDENT_NEG_CACHE[h]
+    IP_LIMITER.prune()
 
 
 def public_state(job):
@@ -771,17 +1008,35 @@ class Handler(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization", "")
         return bool(TOKEN) and hmac.compare_digest(got, "Bearer " + TOKEN)
 
+    def _client_ip(self):
+        peer = self.client_address[0] if self.client_address else ""
+        return extract_client_ip(peer, self.headers.get("X-Forwarded-For", ""))
+
     def _user(self):
         """Identifies the user by the OAuth token in the header; sends the error and returns None on failure."""
         got = self.headers.get("Authorization", "")
-        if not got.startswith("Bearer ") or not (20 <= len(got) - 7 <= 4096):
+        valid_syntax = got.startswith("Bearer ") and (20 <= len(got) - 7 <= 4096)
+        if valid_syntax:
+            token = got[7:]
+            cached = _ident_cache_get(hashlib.sha256(token.encode()).hexdigest(), time.time())
+            if cached is not None:
+                return cached, token
+        ip = self._client_ip()
+        allowed, retry_after = IP_LIMITER.allow(ip)
+        if not allowed:
+            self._json(429, {"error": "too many requests, try again shortly"}, extra={"Retry-After": str(retry_after)})
+            return None
+        if not valid_syntax:
             self._json(401, {"error": "unauthorized"})
             return None
         try:
-            return identify(got[7:]), got[7:]
+            user = identify(token)
         except AuthError as e:
-            self._json(e.http, {"error": "unauthorized" if e.http == 401 else "token verification unavailable"})
+            extra = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+            self._json(e.http, {"error": "unauthorized" if e.http == 401 else "token verification unavailable"}, extra=extra)
             return None
+        IP_LIMITER.refund(ip)
+        return user, token
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -905,6 +1160,33 @@ class Handler(BaseHTTPRequestHandler):
         self._json(202, {"jobId": job["id"], "status": "queued", "queued": QUEUE.qsize()})
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer backed by a bounded ThreadPoolExecutor and finite per-connection socket timeout."""
+
+    request_queue_size = 64
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers=None, socket_timeout=None):
+        self._max_workers = MAX_WORKERS if max_workers is None else max_workers
+        self._socket_timeout = SOCKET_TIMEOUT if socket_timeout is None else socket_timeout
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="http")
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        try:
+            request.settimeout(self._socket_timeout)
+        except OSError:
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
 def main():
     if not TOKEN or len(TOKEN) < 24:
         sys.exit("set OCR_TOKEN to at least 24 characters (it protects only /process, for testing)")
@@ -912,7 +1194,18 @@ def main():
         sys.exit("set OCR_ALLOWED_AUD to the add-on project's client ID (the aud field from tokeninfo)")
     log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX)
     start_worker()
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    srv = BoundedHTTPServer((HOST, PORT), Handler)
+
+    def _stop(*_args):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":
