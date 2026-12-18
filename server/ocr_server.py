@@ -68,6 +68,8 @@ DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
 JOB_TTL = 3600
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
+SINGLE_LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?$")
+INSTALLED_LANGS = None
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
 REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
@@ -190,6 +192,32 @@ def log(**kw):
 def run(cmd, **kw):
     timeout = kw.pop("timeout", CMD_TIMEOUT)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+
+def installed_languages():
+    """Queries `tesseract --list-langs` and returns sorted installed language codes excluding `osd`."""
+    try:
+        r = run(["tesseract", "--list-langs"])
+    except OSError:
+        return []
+    if r.returncode != 0:
+        return []
+    langs = {line.strip() for line in r.stdout.splitlines() if SINGLE_LANG_RE.match(line.strip()) and line.strip() != "osd"}
+    return sorted(langs)
+
+
+def get_installed_languages():
+    """Returns cached installed Tesseract language codes, querying once on first call."""
+    global INSTALLED_LANGS
+    if INSTALLED_LANGS is None:
+        INSTALLED_LANGS = installed_languages()
+    return INSTALLED_LANGS
+
+
+def langs_installed(langs):
+    """True when every `+`-separated language code in `langs` is installed on the server."""
+    installed = set(get_installed_languages())
+    return all(code in installed for code in langs.split("+"))
 
 
 class JobError(Exception):
@@ -1041,7 +1069,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/health":
-            return self._json(200, {"ok": True, "version": VERSION, "busy": BUSY._value == 0, "queued": QUEUE.qsize()})
+            return self._json(200, {
+                "ok": True,
+                "version": VERSION,
+                "busy": BUSY._value == 0,
+                "queued": QUEUE.qsize(),
+                "languages": list(get_installed_languages()),
+            })
         m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]{6,40})", path)
         if m:
             who = self._user()
@@ -1081,6 +1115,8 @@ class Handler(BaseHTTPRequestHandler):
         langs = (q.get("lang", ["por+eng"])[0]).replace(" ", "+")
         if not LANG_RE.match(langs):
             return self._json(400, {"error": "invalid lang parameter"})
+        if not langs_installed(langs):
+            return self._json(400, {"error": "unsupported language"})
         psm = q.get("psm", [None])[0]
         if psm is not None and psm not in {"3", "4", "6"}:
             return self._json(400, {"error": "invalid psm"})
@@ -1136,6 +1172,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid fileId"})
         if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
             return self._json(400, {"error": "invalid lang or psm"})
+        if not langs_installed(langs):
+            return self._json(400, {"error": "unsupported language"})
         if action not in ("replace", "flatten", "revert"):
             return self._json(400, {"error": "invalid action: use replace, flatten or revert"})
         now = time.time()
@@ -1192,7 +1230,8 @@ def main():
         sys.exit("set OCR_TOKEN to at least 24 characters (it protects only /process, for testing)")
     if not ALLOWED_AUD:
         sys.exit("set OCR_ALLOWED_AUD to the add-on project's client ID (the aud field from tokeninfo)")
-    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX)
+    langs = get_installed_languages()
+    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX, languages=langs)
     start_worker()
     srv = BoundedHTTPServer((HOST, PORT), Handler)
 

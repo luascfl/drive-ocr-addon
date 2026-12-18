@@ -18,6 +18,23 @@ function createHarness(options) {
 
   const CardService = {
     TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
+    SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
+    newSelectionInput() {
+      const s = { type: 'SelectionInput', inputType: null, title: '', fieldName: '', action: null, items: [] };
+      return {
+        setType(t) { s.inputType = t; return this; },
+        setTitle(t) { s.title = t; return this; },
+        setFieldName(f) { s.fieldName = f; return this; },
+        setOnChangeAction(a) { s.action = a; return this; },
+        addItem(text, value, selected) { s.items.push({ text, value, selected: !!selected }); return this; },
+        get type() { return s.type; },
+        get inputType() { return s.inputType; },
+        get title() { return s.title; },
+        get fieldName() { return s.fieldName; },
+        get action() { return s.action; },
+        get items() { return s.items; },
+      };
+    },
     newCardBuilder() {
       const card = { header: null, sections: [], fixedFooter: null };
       return {
@@ -164,8 +181,25 @@ function createHarness(options) {
     },
   };
 
+  const scriptCache = new Map();
+  const CacheService = {
+    getScriptCache() {
+      return {
+        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        put(k, v) { scriptCache.set(k, String(v)); },
+      };
+    },
+  };
+
   const UrlFetchApp = {
     fetch(url, params) {
+      if (url.endsWith('/health')) {
+        if (opts.onHealth) return opts.onHealth(url, params);
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng', 'ara', 'heb'] }); },
+        };
+      }
       fetchCalls.push({ url, params });
       if (opts.onFetch) return opts.onFetch(url, params);
       if (params && params.method === 'post') {
@@ -195,6 +229,7 @@ function createHarness(options) {
 
   const sandbox = {
     CardService,
+    CacheService,
     PropertiesService,
     Drive,
     UrlFetchApp,
@@ -239,14 +274,14 @@ function docItem(id, title) {
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
 
-test('Single PDF renders 3 sections + fixed footer, filled Start OCR (1), replacement notice, and collapsed Advanced options', () => {
+test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), language selector, and collapsed Advanced options', () => {
   const h = createHarness();
   const card = h.ctx.onDriveItemsSelected({
     drive: { selectedItems: [pdfItem('f1', 'Scan_01.pdf', true)] },
   });
 
   assert.equal(card.header.title, 'OCR for Drive');
-  assert.equal(card.sections.length, 3);
+  assert.equal(card.sections.length, 4);
 
   // Section 1: Selection Summary
   const summary = card.sections[0];
@@ -272,8 +307,14 @@ test('Single PDF renders 3 sections + fixed footer, filled Start OCR (1), replac
   const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(revertBtn, undefined, 'Revert button should not appear when no file is our result');
 
-  // Section 3: Collapsible Advanced options
-  const advanced = card.sections[2];
+  // Section 3: OCR Languages
+  const langSection = card.sections[2];
+  const langInput = langSection.widgets.find((w) => w.type === 'SelectionInput');
+  assert.ok(langInput, 'expected OCR language selector');
+  assert.equal(langInput.fieldName, 'ocr_lang');
+
+  // Section 4: Collapsible Advanced options
+  const advanced = card.sections[3];
   assert.equal(advanced.header, 'Advanced options');
   assert.equal(advanced.collapsible, true);
   assert.equal(advanced.numUncollapsibleWidgets, 0);

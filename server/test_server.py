@@ -179,6 +179,7 @@ class JobFlow(unittest.TestCase):
         S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
         S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
         S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.INSTALLED_LANGS = None
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
         S.start_worker()
@@ -883,8 +884,27 @@ class JobFlow(unittest.TestCase):
         t = tok("ana")
         self.assertEqual(self.submit(t, "../x")[0], 400)
         self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="../x")[0], 400)
+        self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="zzz")[0], 400)
+        self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="por+zzz")[0], 400)
         self.assertEqual(self.submit(t, "ARQUIVO_0001", psm=11)[0], 400)
         self.assertEqual(call(self.base, "GET", "/jobs/desconhecido1", token=t)[0], 404)
+
+    def test_health_lists_installed_languages_without_osd(self):
+        code, body = call(self.base, "GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertIsInstance(body.get("languages"), list)
+        self.assertIn("eng", body["languages"])
+        self.assertIn("por", body["languages"])
+        self.assertNotIn("osd", body["languages"])
+
+    def test_custom_lang_job_completes_with_requested_language(self):
+        self.add("ARQUIVO_LANG_01")
+        t = tok("ana")
+        code, r = self.submit(t, "ARQUIVO_LANG_01", lang="eng")
+        self.assertEqual(code, 202, r)
+        self.assertEqual(S.JOBS[r["jobId"]]["lang"], "eng")
+        st = self.wait(r["jobId"], t)
+        self.assertEqual(st["status"], "done", st)
 
     def test_google_down_returns_503_not_401(self):
         old = S.TOKENINFO
@@ -1648,6 +1668,68 @@ class RevisionValidationTest(unittest.TestCase):
             raw_path = FakeGoogle.requests[0][1]
             self.assertIn("dir%2Ffile123456", raw_path)
             self.assertNotIn("dir/file123456", raw_path)
+
+
+class LanguageSupport(unittest.TestCase):
+    """Tests language discovery, /health languages, and lang validation without requiring external OCR binaries."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.INSTALLED_LANGS, S.log)
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.log = lambda **kw: None
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.INSTALLED_LANGS, S.log = cls._saved
+
+    def setUp(self):
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.INSTALLED_LANGS = ["ara", "eng", "heb", "por"]
+
+    def test_installed_languages_parses_tesseract_output_and_excludes_osd(self):
+        old_run = S.run
+        try:
+            S.run = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout='List of available languages in "/usr/share/tesseract-ocr/5/tessdata/" (5):\npor\neng\nosd\nara\nheb\n', stderr=""
+            )
+            self.assertEqual(S.installed_languages(), ["ara", "eng", "heb", "por"])
+        finally:
+            S.run = old_run
+
+    def test_health_returns_cached_languages(self):
+        code, body = call(self.base, "GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+
+    def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
+        t = tok("lang_user")
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "ara+heb"}, token=t)
+        self.assertEqual(code, 202, body)
+        self.assertEqual(S.JOBS[body["jobId"]]["lang"], "ara+heb")
+        # Drain the queued job so it doesn't interfere with other tests if a worker is running
+        try:
+            S.QUEUE.get_nowait()
+            S.QUEUE.task_done()
+        except Exception:
+            pass
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "fra"}, token=t)
+        self.assertEqual(code, 400, body)
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "por+fra"}, token=t)
+        self.assertEqual(code, 400, body)
 
 
 if __name__ == "__main__":

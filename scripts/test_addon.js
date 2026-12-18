@@ -20,6 +20,18 @@ function createHarness(options = {}) {
 
   const CardService = {
     TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
+    SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
+    newSelectionInput() {
+      const s = { type: 'SelectionInput', items: [] };
+      return {
+        setType(t) { s.inputType = t; return this; },
+        setTitle(t) { s.title = t; return this; },
+        setFieldName(f) { s.fieldName = f; return this; },
+        setOnChangeAction(a) { s.action = a; return this; },
+        addItem(text, value, selected) { s.items.push({ text, value, selected }); return this; },
+        s,
+      };
+    },
     newCardBuilder() {
       const card = { header: null, sections: [], fixedFooter: null };
       return {
@@ -162,10 +174,21 @@ function createHarness(options = {}) {
     },
   };
 
+  const scriptCache = new Map();
+  const CacheService = {
+    getScriptCache() {
+      return {
+        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        put(k, v) { scriptCache.set(k, String(v)); },
+      };
+    },
+  };
+
   const Logger = { log() {} };
 
   const sandbox = {
     CardService,
+    CacheService,
     PropertiesService,
     UrlFetchApp,
     ScriptApp,

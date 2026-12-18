@@ -25,6 +25,17 @@ var OCR_URL = '__OCR_URL__';
 var OCR_VERSION = '0.1.5';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
+var PROP_LANG = 'OCR_LANG';
+var DEFAULT_LANG = 'por+eng';
+var FALLBACK_LANGS = ['por', 'eng', 'ara', 'heb'];
+var LANG_CACHE_KEY = 'OCR_SERVER_LANGS';
+var LANG_CACHE_TTL_S = 6 * 60 * 60;
+var LANG_NAMES = {
+  por: 'Portuguese',
+  eng: 'English',
+  ara: 'Arabic',
+  heb: 'Hebrew'
+};
 var MAX_JOBS = 10;
 var MAX_SELECTION = 10;
 var PENDING_TTL_MS = 5 * 60 * 1000;
@@ -54,14 +65,120 @@ var OCR_ERRORS = {
 var OCR_STATUS = { queued: 'waiting in the queue', running: 'processing', done: 'done', error: 'failed' };
 var OCR_DONE = { replace: 'done, file replaced', flatten: 'done, new copy created', revert: 'done, original restored' };
 
-function onHomepage() {
-  return [CardService.newCardBuilder()
+function orderLangs_(langs) {
+  var seen = {};
+  var ordered = [];
+  FALLBACK_LANGS.forEach(function (code) {
+    if (langs.indexOf(code) !== -1 && !seen[code]) {
+      seen[code] = true;
+      ordered.push(code);
+    }
+  });
+  langs.slice().sort().forEach(function (code) {
+    if (code && code !== 'osd' && !seen[code]) {
+      seen[code] = true;
+      ordered.push(code);
+    }
+  });
+  return ordered;
+}
+
+/** Returns installed server language codes, cached in ScriptCache with a 4-language fallback. */
+function getAvailableLangs_() {
+  var cache = CacheService.getScriptCache();
+  try {
+    var cached = cache.get(LANG_CACHE_KEY);
+    if (cached) {
+      var parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    }
+  } catch (err) { /* ignore corrupt cache */ }
+  try {
+    var res = UrlFetchApp.fetch(OCR_URL + '/health', { muteHttpExceptions: true });
+    if (res.getResponseCode() === 200) {
+      var body = JSON.parse(res.getContentText());
+      if (Array.isArray(body.languages) && body.languages.length) {
+        var cleaned = orderLangs_(body.languages.filter(function (c) { return typeof c === 'string' && c && c !== 'osd'; }));
+        if (cleaned.length) {
+          try { cache.put(LANG_CACHE_KEY, JSON.stringify(cleaned), LANG_CACHE_TTL_S); } catch (err) { /* ignore */ }
+          return cleaned;
+        }
+      }
+    }
+  } catch (err) { /* fall back to default installed languages */ }
+  return FALLBACK_LANGS.slice();
+}
+
+function getUserLang_() {
+  var saved = PropertiesService.getUserProperties().getProperty(PROP_LANG);
+  return saved || DEFAULT_LANG;
+}
+
+function getSelectedLangs_(available) {
+  var saved = getUserLang_().split('+').filter(function (c) { return c && available.indexOf(c) !== -1; });
+  if (saved.length) return saved;
+  var defaults = DEFAULT_LANG.split('+').filter(function (c) { return available.indexOf(c) !== -1; });
+  return defaults.length ? defaults : available.slice(0, 1);
+}
+
+function extractLangSelection_(e) {
+  if (!e) return null;
+  var common = e.commonEventObject && e.commonEventObject.formInputs && e.commonEventObject.formInputs.ocr_lang;
+  if (common && common.stringInputs && Array.isArray(common.stringInputs.value)) {
+    return common.stringInputs.value.filter(Boolean);
+  }
+  if (e.formInputs && Array.isArray(e.formInputs.ocr_lang)) {
+    return e.formInputs.ocr_lang.filter(Boolean);
+  }
+  return [];
+}
+
+function buildLangSection_() {
+  var available = getAvailableLangs_();
+  var selected = getSelectedLangs_(available);
+  var input = CardService.newSelectionInput()
+    .setType(CardService.SelectionInputType.CHECK_BOX)
+    .setTitle('OCR languages')
+    .setFieldName('ocr_lang')
+    .setOnChangeAction(CardService.newAction().setFunctionName('onOcrLangChange'));
+  available.forEach(function (code) {
+    input.addItem(LANG_NAMES[code] || code, code, selected.indexOf(code) !== -1);
+  });
+  return CardService.newCardSection()
+    .addWidget(input)
+    .addWidget(CardService.newTextParagraph().setText('Choose one or more languages to recognize.'));
+}
+
+function buildHomepageCard_() {
+  return CardService.newCardBuilder()
     .setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION))
     .addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.'))
+      .addWidget(CardService.newTextParagraph().setText('Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.')))
+    .addSection(buildLangSection_())
+    .addSection(CardService.newCardSection()
       .addWidget(CardService.newTextButton().setText('View OCR status')
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatus'))))
-    .build()];
+    .build();
+}
+
+function onHomepage() {
+  return [buildHomepageCard_()];
+}
+
+function onOcrLangChange(e) {
+  var selected = extractLangSelection_(e) || [];
+  var props = PropertiesService.getUserProperties();
+  if (!selected.length) {
+    props.setProperty(PROP_LANG, DEFAULT_LANG);
+    var items = e && e.drive && e.drive.selectedItems;
+    var card = (items && items.length) ? buildDriveCard_(items, [], {}, [], 'replace') : buildHomepageCard_();
+    return CardService.newActionResponseBuilder()
+      .setNotification(CardService.newNotification().setText('Select at least one language; reset to Portuguese and English.'))
+      .setNavigation(CardService.newNavigation().updateCard(card))
+      .build();
+  }
+  props.setProperty(PROP_LANG, selected.join('+'));
+  return CardService.newActionResponseBuilder().build();
 }
 
 /** Escapes HTML special characters for CardService.TextParagraph widgets. */
@@ -104,10 +221,15 @@ function loadPending_() {
     clearPending_();
     return null;
   }
-  return { ids: ids, action: p.action || 'replace', t: p.t };
+  return {
+    ids: ids,
+    action: p.action || 'replace',
+    lang: typeof p.lang === 'string' && p.lang ? p.lang : null,
+    t: p.t
+  };
 }
 
-function savePending_(ids, action) {
+function savePending_(ids, action, lang) {
   var unique = [];
   (ids || []).forEach(function (id) {
     if (typeof id === 'string' && id && unique.indexOf(id) === -1 && unique.length < MAX_SELECTION) unique.push(id);
@@ -118,7 +240,7 @@ function savePending_(ids, action) {
   }
   PropertiesService.getUserProperties().setProperty(
     PROP_PENDING,
-    JSON.stringify({ ids: unique, action: action || 'replace', t: Date.now() })
+    JSON.stringify({ ids: unique, action: action || 'replace', lang: lang || getUserLang_(), t: Date.now() })
   );
 }
 
@@ -147,11 +269,12 @@ function formatBatchSummary_(action, counts) {
 }
 
 /** Sends one job to the server. Returns a short message for the user. */
-function startJob_(item, action) {
+function startJob_(item, action, lang) {
+  var activeLang = lang || getUserLang_();
   var res = UrlFetchApp.fetch(OCR_URL + '/jobs', {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-    payload: JSON.stringify({ fileId: item.id, action: action, lang: 'por+eng' })
+    payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
   });
   var code = res.getResponseCode();
   if (code === 429) throw new Error('usage limit reached, try again later');
@@ -164,41 +287,15 @@ function startJob_(item, action) {
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
 }
 
-/**
- * Contextual card. If a permission queue is active and Drive now says we have access to a queued PDF, the job starts
- * here right after the user clicked Allow, and a Continue button guides the user through any remaining queued PDFs.
- */
-function onDriveItemsSelected(e) {
-  var allItems = (e && e.drive && e.drive.selectedItems) || [];
+function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction) {
+  allItems = allItems || [];
+  startedMessages = startedMessages || [];
+  startedIds = startedIds || {};
+  remainingQueue = remainingQueue || [];
+  pendingAction = pendingAction || 'replace';
+
   var truncated = allItems.length > MAX_SELECTION;
   var items = allItems.slice(0, MAX_SELECTION);
-  var itemsById = {};
-  items.forEach(function (it) { itemsById[it.id] = it; });
-
-  var pending = loadPending_();
-  var pendingAction = pending ? pending.action : 'replace';
-  var startedIds = {};
-  var startedMessages = [];
-  var remainingQueue = [];
-  if (pending) {
-    pending.ids.forEach(function (id) {
-      var it = itemsById[id];
-      if (!it || it.mimeType !== PDF) return;
-      if (it.addonHasFileScopePermission === true) {
-        if (pending.action === 'revert' && !isOurResult_(it.id)) return;
-        try {
-          startedMessages.push(startJob_(it, pending.action));
-          startedIds[it.id] = pending.action;
-        } catch (err) {
-          startedMessages.push(String(err.message || err).slice(0, 140));
-        }
-      } else {
-        remainingQueue.push(id);
-      }
-    });
-    if (remainingQueue.length) savePending_(remainingQueue, pending.action);
-    else clearPending_();
-  }
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
 
@@ -309,7 +406,10 @@ function onDriveItemsSelected(e) {
   }
   card.addSection(actionsSection);
 
-  // Section 3: Collapsible Advanced Options
+  // Section 3: OCR Languages
+  card.addSection(buildLangSection_());
+
+  // Section 4: Collapsible Advanced Options
   if (pdfs > 0) {
     var advancedSection = CardService.newCardSection()
       .setHeader('Advanced options')
@@ -334,6 +434,43 @@ function onDriveItemsSelected(e) {
   return card.build();
 }
 
+/**
+ * Contextual card. If a permission queue is active and Drive now says we have access to a queued PDF, the job starts
+ * here right after the user clicked Allow, and a Continue button guides the user through any remaining queued PDFs.
+ */
+function onDriveItemsSelected(e) {
+  var allItems = (e && e.drive && e.drive.selectedItems) || [];
+  var items = allItems.slice(0, MAX_SELECTION);
+  var itemsById = {};
+  items.forEach(function (it) { itemsById[it.id] = it; });
+
+  var pending = loadPending_();
+  var pendingAction = pending ? pending.action : 'replace';
+  var startedIds = {};
+  var startedMessages = [];
+  var remainingQueue = [];
+  if (pending) {
+    pending.ids.forEach(function (id) {
+      var it = itemsById[id];
+      if (!it || it.mimeType !== PDF) return;
+      if (it.addonHasFileScopePermission === true) {
+        if (pending.action === 'revert' && !isOurResult_(it.id)) return;
+        try {
+          startedMessages.push(startJob_(it, pending.action, pending.lang));
+          startedIds[it.id] = pending.action;
+        } catch (err) {
+          startedMessages.push(String(err.message || err).slice(0, 140));
+        }
+      } else {
+        remainingQueue.push(id);
+      }
+    });
+    if (remainingQueue.length) savePending_(remainingQueue, pending.action, pending.lang);
+    else clearPending_();
+  }
+  return buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction);
+}
+
 function notify_(text) {
   return CardService.newActionResponseBuilder().setNotification(CardService.newNotification().setText(text)).build();
 }
@@ -345,6 +482,8 @@ function notify_(text) {
  */
 function runAction_(e, action) {
   var items = ((e && e.drive && e.drive.selectedItems) || []).slice(0, MAX_SELECTION);
+  var formLangs = extractLangSelection_(e);
+  var lang = (formLangs && formLangs.length) ? formLangs.join('+') : getUserLang_();
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
   var needAccessIds = [];
   items.forEach(function (it) {
@@ -352,7 +491,7 @@ function runAction_(e, action) {
     if (it.addonHasFileScopePermission !== true) { needAccessIds.push(it.id); return; }
     if (action === 'revert' && !isOurResult_(it.id)) { counts.skipped++; return; }
     try {
-      startJob_(it, action);
+      startJob_(it, action, lang);
       counts.started++;
     } catch (err) {
       counts.failed++;
@@ -361,7 +500,7 @@ function runAction_(e, action) {
   });
   if (needAccessIds.length) {
     counts.queued = needAccessIds.length;
-    savePending_(needAccessIds, action);
+    savePending_(needAccessIds, action, lang);
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(needAccessIds[0]).build();
   }
   return notify_(formatBatchSummary_(action, counts));
@@ -388,7 +527,7 @@ function onOcrContinue(e) {
     if (it.addonHasFileScopePermission === true) {
       if (pending.action === 'revert' && !isOurResult_(it.id)) { counts.skipped++; return; }
       try {
-        startJob_(it, pending.action);
+        startJob_(it, pending.action, pending.lang);
         counts.started++;
       } catch (err) {
         counts.failed++;
@@ -400,7 +539,7 @@ function onOcrContinue(e) {
   });
 
   if (remaining.length) {
-    savePending_(remaining, pending.action);
+    savePending_(remaining, pending.action, pending.lang);
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(remaining[0]).build();
   }
   clearPending_();
