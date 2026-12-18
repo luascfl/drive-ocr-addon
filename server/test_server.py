@@ -1625,7 +1625,7 @@ class RevisionValidationTest(unittest.TestCase):
                   props={"ocrPrevRev": "../../canaryTargetFileId123"})
         old_ocr_pdf = S.ocr_pdf
 
-        def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
+        def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
             out = os.path.join(work, "out.pdf")
             with open(out, "wb") as f:
                 f.write(self.SHARED_PDF)

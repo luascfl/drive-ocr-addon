@@ -573,12 +573,15 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
     is discarded and every page goes through OCR). It is the fallback when the overlay is not safe or fails.
     A PDF with text on EVERY page is refused (PdfRejected 'already_searchable')."""
     try:
-        return _ocr_pdf(src, work, langs, dpi, psm=psm, overlay=overlay, action=action, prep_info=prep_info)
+        return _ocr_pdf(
+            src, work, langs, dpi, psm=psm, overlay=overlay, action=action,
+            prep_info=prep_info, on_progress=on_progress,
+        )
     except subprocess.TimeoutExpired as e:
         raise PdfRejected("ocr_timeout", "OCR processing timed out") from e
 
 
-def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
+def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
     info = run(["pdfinfo", src])
     if info.returncode != 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
