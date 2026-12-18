@@ -113,7 +113,7 @@ Put an HTTPS reverse proxy in front of it. Other settings: `OCR_REQUIRED_SCOPE` 
 
 The installed add-on version appears below the title on the home, selected-file and job-status cards. Reopen the panel or refresh Drive after updating the script if an old card is still displayed. This label identifies the installed add-on code; the server reports its own version at `/health`. When preparing a release, keep `OCR_VERSION` in `addon/Code.gs`, `VERSION`, and the server's `VERSION` aligned.
 
-Languages: the add-on currently asks for Portuguese and English (`por+eng`). The server accepts any installed Tesseract language code.
+Languages: choose one or more installed OCR languages in the Drive sidebar (Portuguese and English by default, plus Arabic and Hebrew). Your selection is saved per user and validated against the languages reported by the server at `/health`.
 
 ## License
 
