@@ -14,14 +14,28 @@ EOF
 cat > "$BIN/scp" <<'EOF'
 #!/usr/bin/env bash
 printf 'scp %s\n' "$*" >> "$MOCK_LOG"
+if [ "${MOCK_SCP_FAIL:-0}" = 1 ]; then
+  echo 'simulated scp failure' >&2
+  exit 1
+fi
 cp "${@: -2:1}" "$MOCK_UPLOADED"
 EOF
 cat > "$BIN/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$MOCK_LOG"
-case "$*" in
-  *'sudo rm -f'*) ;;
-  *) echo 'update command must remove the root-owned backup with sudo' >&2; exit 1 ;;
+CMD="${@: -1}"
+case "$CMD" in
+  'mktemp -d /tmp/ocr-deploy.XXXXXX')
+    printf '%s\n' "${MOCK_MKTEMP_OUT-/tmp/ocr-deploy.stub01}"
+    exit 0
+    ;;
+  "sudo rm -rf -- '"*"'")
+    exit 0
+    ;;
+esac
+case "$CMD" in
+  *'trap "sudo rm -rf --'*'EXIT'* ) ;;
+  *) echo 'update command must remove the staging directory with sudo rm -rf -- in an EXIT trap' >&2; exit 1 ;;
 esac
 printf '%s\n' '{"ok":true,"version":"0.1.3","busy":false,"queued":0}' > "$MOCK_HEALTH"
 EOF
@@ -59,7 +73,35 @@ OUTPUT="$(run)"
 grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
 grep -q '^scp ' "$TMP/log"
 grep -q '^ssh ' "$TMP/log"
+grep -Fq 'mktemp -d /tmp/ocr-deploy.XXXXXX' "$TMP/log"
+grep -Fq 'test@127.0.0.1:/tmp/ocr-deploy.stub01/ocr_server.py' "$TMP/log"
+grep -Fq "/tmp/ocr-deploy.stub01/ocr_server.py.previous" "$TMP/log"
+if grep -Eq '/tmp/ocr_server\.py(\.previous)?\.[0-9]+' "$TMP/log"; then
+  echo 'scp/ssh must never reference predictable /tmp/ocr_server.py.<digits> paths' >&2
+  exit 1
+fi
 cmp "$MINI/server/ocr_server.py" "$TMP/uploaded"
+
+for bad_dir in '' ' /tmp/ocr-deploy.stub01' '/tmp/other.123456' '/tmp/ocr-deploy.stub01/../x' '/'; do
+  : > "$TMP/log"
+  printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+  if MOCK_MKTEMP_OUT="$bad_dir" run >/dev/null 2>&1; then
+    echo "invalid mktemp output '$bad_dir' should have failed deployment" >&2
+    exit 1
+  fi
+  if grep -q '^scp ' "$TMP/log" || grep -Fq 'sudo rm -rf' "$TMP/log"; then
+    echo "invalid mktemp output '$bad_dir' must fail before scp or sudo rm -rf" >&2
+    exit 1
+  fi
+done
+
+: > "$TMP/log"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+if MOCK_SCP_FAIL=1 run >/dev/null 2>&1; then
+  echo 'scp failure should have failed deployment' >&2
+  exit 1
+fi
+grep -Fq "sudo rm -rf -- '/tmp/ocr-deploy.stub01'" "$TMP/log"
 
 : > "$TMP/log"
 printf '%s\n' '{"ok":true,"version":"0.1.3","busy":true,"queued":1}' > "$TMP/health"
@@ -76,4 +118,4 @@ if run --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 [ ! -s "$TMP/log" ]  # version validation happens before any network action
-printf 'update.sh contract: dry run, check, deploy, busy refusal and version guard passed\n'
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, busy refusal and version guard passed\n'
