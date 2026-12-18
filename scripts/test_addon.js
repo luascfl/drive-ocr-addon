@@ -19,6 +19,7 @@ function createHarness(options = {}) {
   }));
 
   const CardService = {
+    TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
     SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
     newSelectionInput() {
       const s = { type: 'SelectionInput', items: [] };
@@ -32,10 +33,11 @@ function createHarness(options = {}) {
       };
     },
     newCardBuilder() {
-      const card = { header: null, sections: [] };
+      const card = { header: null, sections: [], fixedFooter: null };
       return {
         setHeader(h) { card.header = h; return this; },
         addSection(s) { card.sections.push(s); return this; },
+        setFixedFooter(f) { card.fixedFooter = f; return this; },
         build() { return card; },
       };
     },
@@ -49,8 +51,18 @@ function createHarness(options = {}) {
     newCardSection() {
       const widgets = [];
       return {
+        setHeader() { return this; },
+        setCollapsible() { return this; },
+        setNumUncollapsibleWidgets() { return this; },
         addWidget(w) { widgets.push(w); return this; },
         widgets,
+      };
+    },
+    newFixedFooter() {
+      const f = {};
+      return {
+        setPrimaryButton(b) { f.primaryButton = b; return this; },
+        setSecondaryButton(b) { f.secondaryButton = b; return this; },
       };
     },
     newTextParagraph() {
@@ -64,10 +76,25 @@ function createHarness(options = {}) {
         p,
       };
     },
+    newDecoratedText() {
+      const d = { type: 'DecoratedText', text: null, bottomLabel: null };
+      return {
+        setText(t) {
+          d.text = t;
+          recordedParagraphs.push({ text: t });
+          return this;
+        },
+        setBottomLabel(l) { d.bottomLabel = l; return this; },
+        setTopLabel(l) { d.topLabel = l; return this; },
+        setWrapText() { return this; },
+        d,
+      };
+    },
     newTextButton() {
       const b = { type: 'TextButton' };
       return {
         setText(t) { b.text = t; return this; },
+        setTextButtonStyle(s) { b.style = s; return this; },
         setOnClickAction(a) { b.action = a; return this; },
         setOpenLink(l) { b.link = l; return this; },
       };
@@ -289,7 +316,7 @@ function testCanaryAcrossAllTextParagraphSinks() {
   assert.ok(escapedHits.length >= 4, 'Expected escaped canary in item list, started banner, and status card; got ' + escapedHits.length);
 
   // Verify literal ampersand is escaped once (not double-escaped)
-  const ampParagraph = h.recordedParagraphs.find((p) => p.text.includes('R&amp;D &lt;notes&gt;.txt: not a PDF'));
+  const ampParagraph = h.recordedParagraphs.find((p) => p.text.includes('R&amp;D &lt;notes&gt;.txt'));
   assert.ok(ampParagraph, 'Expected R&D <notes>.txt to be single-escaped');
   assert.ok(!ampParagraph.text.includes('&amp;amp;'), 'Detected double-escaped ampersand');
 }
@@ -327,15 +354,19 @@ function testErrorMessageEscapingInPendingStart() {
 }
 
 function testNotifyRemainsPlainText() {
-  const canaryTitle = '<b>Canary</b> & R&D.pdf';
-  const h = createHarness();
+  const canaryError = '<b>Canary</b> & R&D';
+  const h = createHarness({
+    fetchHandler() {
+      throw new Error(canaryError);
+    },
+  });
 
   h.sandbox.onOcrStart({
     drive: {
       selectedItems: [
         {
           id: 'file-notify',
-          title: canaryTitle,
+          title: 'normal.pdf',
           mimeType: 'application/pdf',
           addonHasFileScopePermission: true,
         },
@@ -344,7 +375,7 @@ function testNotifyRemainsPlainText() {
   });
 
   assert.equal(h.recordedNotifications.length, 1);
-  assert.equal(h.recordedNotifications[0], 'OCR started: ' + canaryTitle);
+  assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
 }
 
 testEscapeHtmlUnit();

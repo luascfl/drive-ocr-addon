@@ -1,0 +1,516 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const CODE_PATH = path.join(__dirname, 'Code.gs');
+const CODE_SOURCE = fs.readFileSync(CODE_PATH, 'utf8');
+
+function createHarness(options) {
+  const opts = options || {};
+  const propsStore = Object.assign({}, opts.initialProps || {});
+  const driveFiles = Object.assign({}, opts.driveFiles || {});
+  const fetchCalls = [];
+  let nowMs = opts.nowMs || 1700000000000;
+  let jobCounter = 0;
+
+  const CardService = {
+    TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
+    SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
+    newSelectionInput() {
+      const s = { type: 'SelectionInput', inputType: null, title: '', fieldName: '', action: null, items: [] };
+      return {
+        setType(t) { s.inputType = t; return this; },
+        setTitle(t) { s.title = t; return this; },
+        setFieldName(f) { s.fieldName = f; return this; },
+        setOnChangeAction(a) { s.action = a; return this; },
+        addItem(text, value, selected) { s.items.push({ text, value, selected: !!selected }); return this; },
+        get type() { return s.type; },
+        get inputType() { return s.inputType; },
+        get title() { return s.title; },
+        get fieldName() { return s.fieldName; },
+        get action() { return s.action; },
+        get items() { return s.items; },
+      };
+    },
+    newCardBuilder() {
+      const card = { header: null, sections: [], fixedFooter: null };
+      return {
+        setHeader(h) { card.header = h; return this; },
+        addSection(s) { card.sections.push(s); return this; },
+        setFixedFooter(f) { card.fixedFooter = f; return this; },
+        build() { return card; },
+      };
+    },
+    newCardHeader() {
+      const h = { title: '', subtitle: '' };
+      return {
+        setTitle(t) { h.title = t; return this; },
+        setSubtitle(s) { h.subtitle = s; return this; },
+        _get() { return h; },
+        get title() { return h.title; },
+        get subtitle() { return h.subtitle; },
+      };
+    },
+    newCardSection() {
+      const s = { header: null, collapsible: false, numUncollapsibleWidgets: null, widgets: [] };
+      return {
+        setHeader(h) { s.header = h; return this; },
+        setCollapsible(c) { s.collapsible = !!c; return this; },
+        setNumUncollapsibleWidgets(n) { s.numUncollapsibleWidgets = n; return this; },
+        addWidget(w) { s.widgets.push(w); return this; },
+        get header() { return s.header; },
+        get collapsible() { return s.collapsible; },
+        get numUncollapsibleWidgets() { return s.numUncollapsibleWidgets; },
+        get widgets() { return s.widgets; },
+      };
+    },
+    newFixedFooter() {
+      const f = { primaryButton: null, secondaryButton: null };
+      return {
+        setPrimaryButton(b) { f.primaryButton = b; return this; },
+        setSecondaryButton(b) { f.secondaryButton = b; return this; },
+        get primaryButton() { return f.primaryButton; },
+        get secondaryButton() { return f.secondaryButton; },
+      };
+    },
+    newTextParagraph() {
+      const w = { type: 'TextParagraph', text: '' };
+      return {
+        setText(t) { w.text = t; return this; },
+        get type() { return w.type; },
+        get text() { return w.text; },
+      };
+    },
+    newDecoratedText() {
+      const w = { type: 'DecoratedText', text: '', bottomLabel: '', topLabel: '', wrapText: false };
+      return {
+        setText(t) { w.text = t; return this; },
+        setBottomLabel(l) { w.bottomLabel = l; return this; },
+        setTopLabel(l) { w.topLabel = l; return this; },
+        setWrapText(b) { w.wrapText = !!b; return this; },
+        get type() { return w.type; },
+        get text() { return w.text; },
+        get bottomLabel() { return w.bottomLabel; },
+        get topLabel() { return w.topLabel; },
+        get wrapText() { return w.wrapText; },
+      };
+    },
+    newTextButton() {
+      const w = { type: 'TextButton', text: '', style: 'TEXT', action: null, openLink: null };
+      return {
+        setText(t) { w.text = t; return this; },
+        setTextButtonStyle(st) { w.style = st; return this; },
+        setOnClickAction(a) { w.action = a; return this; },
+        setOpenLink(l) { w.openLink = l; return this; },
+        get type() { return w.type; },
+        get text() { return w.text; },
+        get style() { return w.style; },
+        get action() { return w.action; },
+        get openLink() { return w.openLink; },
+      };
+    },
+    newAction() {
+      const a = { functionName: '' };
+      return {
+        setFunctionName(fn) { a.functionName = fn; return this; },
+        get functionName() { return a.functionName; },
+      };
+    },
+    newOpenLink() {
+      const l = { url: '' };
+      return {
+        setUrl(u) { l.url = u; return this; },
+        get url() { return l.url; },
+      };
+    },
+    newNotification() {
+      const n = { text: '' };
+      return {
+        setText(t) { n.text = t; return this; },
+        get text() { return n.text; },
+      };
+    },
+    newNavigation() {
+      const nav = { op: null, card: null };
+      return {
+        pushCard(c) { nav.op = 'pushCard'; nav.card = c; return this; },
+        updateCard(c) { nav.op = 'updateCard'; nav.card = c; return this; },
+        get op() { return nav.op; },
+        get card() { return nav.card; },
+      };
+    },
+    newActionResponseBuilder() {
+      const r = { type: 'ActionResponse', notification: null, navigation: null };
+      return {
+        setNotification(n) { r.notification = n; return this; },
+        setNavigation(nav) { r.navigation = nav; return this; },
+        build() { return r; },
+      };
+    },
+    newDriveItemsSelectedActionResponseBuilder() {
+      const r = { type: 'DriveItemsSelectedActionResponse', requestedFileScopes: [] };
+      return {
+        requestFileScope(id) { r.requestedFileScopes.push(id); return this; },
+        build() { return r; },
+      };
+    },
+  };
+
+  const PropertiesService = {
+    getUserProperties() {
+      return {
+        getProperty(k) { return Object.prototype.hasOwnProperty.call(propsStore, k) ? propsStore[k] : null; },
+        setProperty(k, v) { propsStore[k] = String(v); },
+        deleteProperty(k) { delete propsStore[k]; },
+      };
+    },
+  };
+
+  const Drive = {
+    Files: {
+      get(id) {
+        if (!driveFiles[id]) throw new Error('File not found: ' + id);
+        return driveFiles[id];
+      },
+    },
+    About: {
+      get() { return { user: { permissionId: 'perm-1' } }; },
+    },
+  };
+
+  const scriptCache = new Map();
+  const CacheService = {
+    getScriptCache() {
+      return {
+        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        put(k, v) { scriptCache.set(k, String(v)); },
+      };
+    },
+  };
+
+  const UrlFetchApp = {
+    fetch(url, params) {
+      if (url.endsWith('/health')) {
+        if (opts.onHealth) return opts.onHealth(url, params);
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng', 'ara', 'heb'] }); },
+        };
+      }
+      fetchCalls.push({ url, params });
+      if (opts.onFetch) return opts.onFetch(url, params);
+      if (params && params.method === 'post') {
+        const body = JSON.parse(params.payload);
+        jobCounter++;
+        return {
+          getResponseCode() { return 202; },
+          getContentText() { return JSON.stringify({ jobId: 'job-' + jobCounter, fileId: body.fileId }); },
+        };
+      }
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ status: 'done', action: 'replace', pages: 3, run_s: 4.2 }); },
+      };
+    },
+  };
+
+  const ScriptApp = { getOAuthToken() { return 'fake-token'; } };
+  const Logger = { log() {} };
+
+  const DateProxy = new Proxy(Date, {
+    get(target, prop) {
+      if (prop === 'now') return () => nowMs;
+      return Reflect.get(target, prop);
+    },
+  });
+
+  const sandbox = {
+    CardService,
+    CacheService,
+    PropertiesService,
+    Drive,
+    UrlFetchApp,
+    ScriptApp,
+    Logger,
+    Date: DateProxy,
+    JSON,
+    Array,
+    String,
+    Error,
+    encodeURIComponent,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(CODE_SOURCE, sandbox, { filename: 'Code.gs' });
+
+  return {
+    ctx: sandbox,
+    propsStore,
+    fetchCalls,
+    advanceTime(ms) { nowMs += ms; },
+  };
+}
+
+function pdfItem(id, title, hasPermission) {
+  return {
+    id,
+    title,
+    mimeType: 'application/pdf',
+    addonHasFileScopePermission: hasPermission,
+  };
+}
+
+function docItem(id, title) {
+  return {
+    id,
+    title,
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    addonHasFileScopePermission: true,
+  };
+}
+
+const tests = [];
+function test(name, fn) { tests.push({ name, fn }); }
+
+test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), language selector, and collapsed Advanced options', () => {
+  const h = createHarness();
+  const card = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'Scan_01.pdf', true)] },
+  });
+
+  assert.equal(card.header.title, 'OCR for Drive');
+  assert.equal(card.sections.length, 4);
+
+  // Section 1: Selection Summary
+  const summary = card.sections[0];
+  assert.equal(summary.header, 'Selected files (1)');
+  assert.equal(summary.widgets[0].text, '1 PDF ready.');
+  assert.equal(summary.widgets[1].type, 'DecoratedText');
+  assert.equal(summary.widgets[1].text, 'Scan_01.pdf');
+  assert.equal(summary.widgets[1].bottomLabel, 'Ready');
+
+  // Section 2: Primary Actions
+  const actions = card.sections[1];
+  const notice = actions.widgets.find((w) => w.type === 'TextParagraph');
+  assert.ok(notice, 'expected inline replacement notice');
+  assert.match(notice.text, /replaces the PDF in place/i);
+  assert.match(notice.text, /Google Drive storage/i);
+  assert.match(notice.text, /reverted/i);
+
+  const startBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.ok(startBtn, 'expected Start OCR button');
+  assert.equal(startBtn.text, 'Start OCR (1)');
+  assert.equal(startBtn.style, 'FILLED');
+
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(revertBtn, undefined, 'Revert button should not appear when no file is our result');
+
+  // Section 3: OCR Languages
+  const langSection = card.sections[2];
+  const langInput = langSection.widgets.find((w) => w.type === 'SelectionInput');
+  assert.ok(langInput, 'expected OCR language selector');
+  assert.equal(langInput.fieldName, 'ocr_lang');
+
+  // Section 4: Collapsible Advanced options
+  const advanced = card.sections[3];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.equal(advanced.collapsible, true);
+  assert.equal(advanced.numUncollapsibleWidgets, 0);
+  const helper = advanced.widgets.find((w) => w.type === 'TextParagraph');
+  assert.ok(helper);
+  assert.match(helper.text, /grayscale copy/i);
+  assert.match(helper.text, /compare against existing OCR/i);
+  const flattenBtn = advanced.widgets.find((w) => w.type === 'TextButton');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy)');
+  assert.equal(flattenBtn.style, 'TEXT');
+  assert.equal(flattenBtn.action.functionName, 'onOcrFlatten');
+
+  // Fixed Footer
+  assert.ok(card.fixedFooter);
+  assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
+  assert.equal(card.fixedFooter.primaryButton.action.functionName, 'onOcrStatus');
+});
+
+test('Mixed selection shows exact counts and secondary Revert OCR button only for our OCR results', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+      f_edited: { md5Checksum: 'edited', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+      f_ready: { md5Checksum: 'plain', appProperties: {} },
+    },
+  });
+  const card = h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f_ready', 'Ready.pdf', true),
+        pdfItem('f_edited', 'Edited.pdf', true),
+        pdfItem('f_ungranted', 'Locked.pdf', false),
+        pdfItem('f_rev', 'Done.pdf', true),
+        docItem('f_doc', 'Notes.docx'),
+      ],
+    },
+  });
+
+  const summary = card.sections[0];
+  assert.equal(summary.header, 'Selected files (5)');
+  assert.equal(summary.widgets[0].text, '2 PDFs ready, 1 needs access, 1 revertible, 1 skipped.');
+
+  const actions = card.sections[1];
+  const startBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (3)');
+  assert.equal(startBtn.style, 'FILLED');
+
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.ok(revertBtn);
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(revertBtn.style, 'TEXT');
+});
+
+test('Selection > 10 items shows truncation banner and runAction_ processes at most 10 items', () => {
+  const h = createHarness();
+  const twelve = [];
+  for (let i = 1; i <= 12; i++) twelve.push(pdfItem('f' + i, 'File_' + i + '.pdf', true));
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: twelve } });
+  const summary = card.sections[0];
+  assert.equal(summary.header, 'Selected files (10)');
+  assert.match(summary.widgets[0].text, /Only the first 10 of 12 selected files are shown and processed\./);
+  const rows = summary.widgets.filter((w) => w.type === 'DecoratedText');
+  assert.equal(rows.length, 10);
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: twelve } });
+  assert.equal(h.fetchCalls.length, 10);
+  assert.equal(res.notification.text, 'Started OCR for 10 PDFs.');
+});
+
+test('3 ungranted PDFs step through permission queue one by one until all 3 start', () => {
+  const h = createHarness();
+  const sel = [
+    pdfItem('p1', 'One.pdf', false),
+    pdfItem('p2', 'Two.pdf', false),
+    pdfItem('p3', 'Three.pdf', false),
+  ];
+
+  // Initial card shows Start OCR (3)
+  const initialCard = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const initialStart = initialCard.sections[1].widgets.find((w) => w.type === 'TextButton');
+  assert.equal(initialStart.text, 'Start OCR (3)');
+  assert.equal(initialStart.style, 'FILLED');
+
+  // Click Start OCR (3) -> prompts for p1, queues [p1, p2, p3]
+  const r1 = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(r1.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(r1.requestedFileScopes, ['p1']);
+  assert.equal(h.fetchCalls.length, 0);
+
+  // User clicks Allow for p1 -> Drive calls onDriveItemsSelected with p1 permitted
+  sel[0].addonHasFileScopePermission = true;
+  const c1 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  assert.equal(h.fetchCalls.length, 1);
+  assert.equal(JSON.parse(h.fetchCalls[0].params.payload).fileId, 'p1');
+  const cont1 = c1.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  assert.ok(cont1, 'expected Continue button with 2 left');
+  assert.equal(cont1.text, 'Grant access to next PDF (2 left)');
+  assert.equal(cont1.style, 'FILLED');
+
+  // User clicks Grant access to next PDF (2 left) -> prompts for p2
+  const r2 = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  assert.deepEqual(r2.requestedFileScopes, ['p2']);
+
+  // User clicks Allow for p2 -> auto-starts p2, 1 left
+  sel[1].addonHasFileScopePermission = true;
+  const c2 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  assert.equal(h.fetchCalls.length, 2);
+  assert.equal(JSON.parse(h.fetchCalls[1].params.payload).fileId, 'p2');
+  const cont2 = c2.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  assert.equal(cont2.text, 'Grant access to next PDF (1 left)');
+
+  // User clicks Grant access to next PDF (1 left) -> prompts for p3
+  const r3 = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  assert.deepEqual(r3.requestedFileScopes, ['p3']);
+
+  // User clicks Allow for p3 -> auto-starts p3, queue cleared
+  sel[2].addonHasFileScopePermission = true;
+  const c3 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(JSON.parse(h.fetchCalls[2].params.payload).fileId, 'p3');
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+  const cont3 = c3.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  assert.equal(cont3, undefined);
+});
+
+test('Cancel button clears pending queue and refreshes card', () => {
+  const h = createHarness();
+  const sel = [pdfItem('p1', 'One.pdf', false), pdfItem('p2', 'Two.pdf', false)];
+  h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.ok(h.propsStore.OCR_PENDING);
+
+  const res = h.ctx.onOcrCancelQueue({ drive: { selectedItems: sel } });
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+  assert.equal(res.notification.text, 'Pending permission queue cleared.');
+  assert.equal(res.navigation.op, 'updateCard');
+  const startBtn = res.navigation.card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (2)');
+});
+
+test('Pending queue expires after PENDING_TTL_MS (5 minutes)', () => {
+  const h = createHarness();
+  const sel = [pdfItem('p1', 'One.pdf', false), pdfItem('p2', 'Two.pdf', false)];
+  h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+
+  h.advanceTime(5 * 60 * 1000 + 1);
+  sel[0].addonHasFileScopePermission = true;
+  h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  assert.equal(h.fetchCalls.length, 0, 'expired pending queue must not auto-start');
+  assert.equal(h.propsStore.OCR_PENDING, undefined, 'expired pending property should be cleaned up');
+});
+
+test('Multi-file batch returns concise summary notification instead of joined per-file list', () => {
+  const h = createHarness();
+  const sel = [
+    pdfItem('a', 'A.pdf', true),
+    pdfItem('b', 'B.pdf', true),
+    pdfItem('c', 'C.pdf', true),
+    docItem('d', 'Notes.docx'),
+  ];
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(res.notification.text, 'Started OCR for 3 PDFs. 1 skipped.');
+});
+
+test('View OCR status footer action navigates to buildStatusCard_ without regression', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([{ jobId: 'j1', title: 'Report.pdf', action: 'replace', startedAt: 1700000000000 }]),
+    },
+  });
+  const res = h.ctx.onOcrStatus();
+  assert.equal(res.navigation.op, 'pushCard');
+  assert.equal(res.navigation.card.header.title, 'OCR status');
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /Report\.pdf: done, file replaced/);
+});
+
+test('HTML special characters in file names are escaped in card widgets', () => {
+  const h = createHarness();
+  const card = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'A & B <Draft>.pdf', true)] },
+  });
+  const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
+  assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
+});
+
+let passed = 0;
+for (const t of tests) {
+  try {
+    t.fn();
+    console.log('PASS:', t.name);
+    passed++;
+  } catch (err) {
+    console.error('FAIL:', t.name);
+    console.error(err);
+    process.exitCode = 1;
+  }
+}
+console.log(`\n${passed}/${tests.length} tests passed.`);
