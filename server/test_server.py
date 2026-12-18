@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -793,6 +794,181 @@ class JobFlow(unittest.TestCase):
         FakeGoogle.gate.set()
         for jid, t in ids:
             self.assertEqual(self.wait(jid, t, 120)["status"], "done")
+
+    # ---- resource bounds: PDF page dimensions and subprocess timeouts ----
+
+    @staticmethod
+    def _minimal_pdf(pages):
+        """Builds a valid minimal PDF from a list of (mediabox, cropbox_or_none) tuples."""
+        kids = " ".join(f"{3 + i} 0 R" for i in range(len(pages)))
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            f"2 0 obj << /Type /Pages /Kids [{kids}] /Count {len(pages)} >> endobj\n".encode(),
+        ]
+        for i, (media, crop) in enumerate(pages):
+            extra = f" /CropBox [{crop}]" if crop else ""
+            objs.append(f"{3 + i} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [{media}]{extra} >> endobj\n".encode())
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for o in objs:
+            offsets.append(len(out))
+            out.extend(o)
+        xref = len(out)
+        out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+        for off in offsets:
+            out.extend(f"{off:010d} 00000 n \n".encode())
+        out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        return bytes(out)
+
+    def _post_process(self, pdf_bytes, query="lang=eng"):
+        req = urllib.request.Request(
+            f"{self.base}/process?{query}",
+            method="POST",
+            data=pdf_bytes,
+            headers={"Authorization": "Bearer " + SERVICE_TOKEN, "Content-Type": "application/pdf"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def _assert_busy_released(self):
+        acquired = S.BUSY.acquire(timeout=2)
+        self.assertTrue(acquired, "BUSY semaphore was not released")
+        S.BUSY.release()
+        self.assertEqual(call(self.base, "GET", "/health")[1]["busy"], False)
+
+    def test_oversized_page_is_rejected_before_pdftoppm_on_process_and_jobs(self):
+        big = self._minimal_pdf([("0 0 14400 14400", None)])
+        seen_cmds = []
+        orig_run = S.run
+
+        def spy_run(cmd, **kw):
+            seen_cmds.append(cmd[0])
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            code, body = self._post_process(big)
+            self.assertEqual(code, 422, body)
+            self.assertNotIn("pdftoppm", seen_cmds)
+            self._assert_busy_released()
+
+            seen_cmds.clear()
+            self.add("ARQUIVO_BIG_01", data=big)
+            t = tok("ana")
+            c, r = self.submit(t, "ARQUIVO_BIG_01")
+            self.assertEqual(c, 202)
+            st = self.wait(r["jobId"], t)
+            self.assertEqual((st["status"], st["error"]), ("error", "page_too_large"))
+            self.assertNotIn("pdftoppm", seen_cmds)
+            self.assertEqual(FakeGoogle.uploads, [])
+            self._assert_busy_released()
+        finally:
+            S.run = orig_run
+
+    def test_multipage_pdf_with_oversized_later_page_or_mediabox_is_rejected(self):
+        cases = [
+            ("ARQUIVO_BIG_P2", self._minimal_pdf([("0 0 612 792", None), ("0 0 14400 14400", None)])),
+            ("ARQUIVO_BIG_MB", self._minimal_pdf([("0 0 14400 14400", "0 0 612 792")])),
+        ]
+        seen_cmds = []
+        orig_run = S.run
+
+        def spy_run(cmd, **kw):
+            seen_cmds.append(cmd[0])
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            for fid, data in cases:
+                seen_cmds.clear()
+                code, _ = self._post_process(data)
+                self.assertEqual(code, 422, fid)
+                self.assertNotIn("pdftoppm", seen_cmds, fid)
+
+                seen_cmds.clear()
+                self.add(fid, data=data)
+                t = tok("ana")
+                st = self.wait(self.submit(t, fid)[1]["jobId"], t)
+                self.assertEqual((st["status"], st["error"]), ("error", "page_too_large"), fid)
+                self.assertNotIn("pdftoppm", seen_cmds, fid)
+        finally:
+            S.run = orig_run
+
+    def test_standard_large_document_sizes_pass_dimension_validation(self):
+        # Letter, A4, Legal, Tabloid, A3, and 17 x 24 in spread (1224 x 1728 pt)
+        pdf = self._minimal_pdf([
+            ("0 0 612 792", None),
+            ("0 0 595 842", None),
+            ("0 0 612 1008", None),
+            ("0 0 792 1224", None),
+            ("0 0 842 1191", None),
+            ("0 0 1224 1728", None),
+        ])
+        path = os.path.join(self.tmp, "standard_sizes.pdf")
+        with open(path, "wb") as f:
+            f.write(pdf)
+        S.validate_page_sizes(path, 6, S.DPI)
+
+    def test_slow_subprocess_times_out_and_releases_busy(self):
+        orig_run = S.run
+        orig_timeout = S.CMD_TIMEOUT
+
+        def slow_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                return orig_run([sys.executable, "-c", "import time; time.sleep(5)"], **kw)
+            return orig_run(cmd, **kw)
+
+        S.CMD_TIMEOUT = 0.2
+        S.run = slow_run
+        try:
+            self.add("ARQUIVO_SLOW_01")
+            t = tok("ana")
+            c, r = self.submit(t, "ARQUIVO_SLOW_01", action="flatten")
+            self.assertEqual(c, 202)
+            st = self.wait(r["jobId"], t, timeout=15)
+            self.assertEqual((st["status"], st["error"]), ("error", "ocr_timeout"))
+            self.assertEqual(FakeGoogle.uploads, [])
+            self._assert_busy_released()
+
+            code, body = self._post_process(self.pdf_bytes)
+            self.assertEqual(code, 422, body)
+            self._assert_busy_released()
+        finally:
+            S.run = orig_run
+            S.CMD_TIMEOUT = orig_timeout
+
+        # BUSY is released and normal processing works again
+        code, _ = self._post_process(self.pdf_bytes)
+        self.assertEqual(code, 200)
+
+    def test_read_pgm_rejects_oversized_files_and_prepare_pdf_skips_zero_height(self):
+        hdr_only = os.path.join(self.tmp, "huge_hdr.pgm")
+        with open(hdr_only, "wb") as f:
+            f.write(b"P5\n10000 10000\n255\n")
+        with self.assertRaises(ValueError):
+            S.read_pgm(hdr_only, max_pixels=1000)
+
+        big_file = os.path.join(self.tmp, "big_file.pgm")
+        with open(big_file, "wb") as f:
+            f.write(b"P5\n10 10\n255\n" + b"\x00" * 6000)
+        with self.assertRaises(ValueError):
+            S.read_pgm(big_file, max_pixels=100)
+
+        orig_sizes = S.page_sizes
+        orig_rot = S.detect_rotation
+        S.page_sizes = lambda p, n: [(612.0, 0.0)]
+        S.detect_rotation = lambda src, work, pages: 0
+        try:
+            work = tempfile.mkdtemp(dir=self.tmp)
+            info = {}
+            cur, cuts = S.prepare_pdf(self.pdf, work, 1, info)
+            self.assertEqual((cur, cuts), (self.pdf, {}))
+        finally:
+            S.page_sizes = orig_sizes
+            S.detect_rotation = orig_rot
 
 
 class SlowTokenInfo(BaseHTTPRequestHandler):

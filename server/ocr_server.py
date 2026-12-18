@@ -22,7 +22,8 @@ Privacy: the user's token and the PDF exist only in memory and in a temporary di
 live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
-OCR_DPI (300), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_QUEUE_MAX (5),
+OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -53,6 +54,9 @@ PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
 MAX_BYTES = int(os.environ.get("OCR_MAX_MB", "50")) * 1024 * 1024
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "100"))
+MAX_PAGE_PT = float(os.environ.get("OCR_MAX_PAGE_PT", "2400"))  # max page width or height in points (~33.3 in)
+MAX_PIXELS = int(os.environ.get("OCR_MAX_PIXELS", "40000000"))  # max rendered pixels per page at DPI (~40 MP)
+CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout in seconds for external CLI tools
 DPI = int(os.environ.get("OCR_DPI", "300"))
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
@@ -182,7 +186,8 @@ def log(**kw):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    timeout = kw.pop("timeout", CMD_TIMEOUT)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
 
 
 class JobError(Exception):
@@ -236,15 +241,22 @@ def pages_with_text(src, pages):
 PGM_DARK = bytes(1 if v < 128 else 0 for v in range(256))
 
 
-def read_pgm(path):
+def read_pgm(path, max_pixels=None):
     """Reads a binary PGM (P5) written by pdftoppm -gray: returns (width, height, pixel bytes)."""
+    cap = MAX_PIXELS if max_pixels is None else max_pixels
     with open(path, "rb") as f:
-        data = f.read()
-    m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
-    if not m:
-        raise ValueError("not a P5 PGM")
-    w, h = int(m.group(1)), int(m.group(2))
-    return w, h, data[m.end():m.end() + w * h]
+        if os.fstat(f.fileno()).st_size > cap + 4096:
+            raise ValueError("PGM exceeds pixel limit")
+        head = f.read(256)
+        m = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", head)
+        if not m:
+            raise ValueError("not a P5 PGM")
+        w, h = int(m.group(1)), int(m.group(2))
+        if w <= 0 or h <= 0 or w * h > cap:
+            raise ValueError("PGM exceeds pixel limit")
+        f.seek(m.end())
+        px = f.read(w * h)
+    return w, h, px
 
 
 def find_gutter(w, h, px):
@@ -356,7 +368,36 @@ def detect_rotation(src, work, pages):
 def page_sizes(path, pages):
     """Displayed (width, height) in points per page, after /Rotate."""
     r = run(["pdfinfo", "-f", "1", "-l", str(pages), path])
+    if r.returncode != 0:
+        return []
     return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.M)]
+
+
+def _check_dims(w, h, dpi, page_idx):
+    if w <= 0 or h <= 0:
+        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions")
+    if w > MAX_PAGE_PT or h > MAX_PAGE_PT:
+        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)")
+    if (w * dpi / 72.0) * (h * dpi / 72.0) > MAX_PIXELS:
+        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum rasterized size")
+
+
+def validate_page_sizes(src, pages, dpi):
+    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages."""
+    sizes = page_sizes(src, pages)
+    if len(sizes) != pages:
+        raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
+    for idx, (w, h) in enumerate(sizes, 1):
+        _check_dims(w, h, dpi, idx)
+    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+    if r.returncode != 0:
+        raise PdfRejected("invalid_pdf", "could not read PDF page boxes")
+    for pno, x0, y0, x1, y1 in re.findall(
+        r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
+        r.stdout,
+        re.M,
+    ):
+        _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
 
 
 def rewrite_pages(src, dst, cuts):
@@ -393,6 +434,8 @@ def prepare_pdf(src, work, pages, info):
     cur = src
     try:
         rot = detect_rotation(src, work, pages)
+    except subprocess.TimeoutExpired:
+        raise
     except Exception as e:  # noqa: BLE001
         log(ev="prep_error", step="rotation", type=type(e).__name__)
         rot = 0
@@ -404,7 +447,7 @@ def prepare_pdf(src, work, pages, info):
     cuts, landscape = {}, []
     try:
         for i, (w, h) in enumerate(page_sizes(cur, pages)):
-            if w / h < SPREAD_MIN_ASPECT:
+            if h <= 0 or w / h < SPREAD_MIN_ASPECT:
                 continue  # only landscape pages can be two pages side by side
             landscape.append(i)
             base = os.path.join(work, f"gut{i:04d}")
@@ -415,6 +458,8 @@ def prepare_pdf(src, work, pages, info):
             if cut is not None:
                 cuts[i] = cut
         cuts = settle_cuts(cuts, landscape)
+    except subprocess.TimeoutExpired:
+        raise
     except Exception as e:  # noqa: BLE001
         log(ev="prep_error", step="gutter", type=type(e).__name__)
         cuts = {}
@@ -429,14 +474,25 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
     mode 'full': Tesseract rewrites the image at 300 DPI into the PDF (heavier, works for any PDF; the old text
     is discarded and every page goes through OCR). It is the fallback when the overlay is not safe or fails.
     A PDF with text on EVERY page is refused (PdfRejected 'already_searchable')."""
+    try:
+        return _ocr_pdf(src, work, langs, dpi, psm=psm, overlay=overlay, action=action, prep_info=prep_info)
+    except subprocess.TimeoutExpired as e:
+        raise PdfRejected("ocr_timeout", "OCR processing timed out") from e
+
+
+def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
     info = run(["pdfinfo", src])
     if info.returncode != 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
     if re.search(r"^Encrypted:\s+yes", info.stdout, re.M):
         raise PdfRejected("invalid_pdf", "PDF is encrypted")
-    pages = int(re.search(r"^Pages:\s+(\d+)", info.stdout, re.M).group(1))
+    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+    if not m or int(m.group(1)) <= 0:
+        raise PdfRejected("invalid_pdf", "invalid PDF")
+    pages = int(m.group(1))
     if pages > MAX_PAGES:
         raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}")
+    validate_page_sizes(src, pages, dpi)
     has_text = pages_with_text(src, pages) if action != "flatten" else set()
     if action != "flatten" and len(has_text) == pages:
         raise PdfRejected("already_searchable", "PDF already has text on every page")
@@ -492,6 +548,8 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
             rewrite_pages(out, split, cuts)
             if page_count(split) != pages + len(cuts):
                 raise RuntimeError("unexpected page count")
+        except subprocess.TimeoutExpired:
+            raise
         except Exception as e:  # noqa: BLE001
             log(ev="prep_error", step="split", type=type(e).__name__)
         else:
