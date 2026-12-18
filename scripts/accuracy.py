@@ -3,8 +3,11 @@
 Collapses repeated whitespace and line breaks so OCR paragraph breaks are not penalized.
 Usage: accuracy.py ref.txt ocr.txt [--case-sensitive]
 """
-import argparse, difflib, re, sys
+import argparse
+import difflib
+import re
 from pathlib import Path
+
 
 def edit_distance(seq1, seq2):
     """Computes the exact edit distance (Levenshtein) between two sequences."""
