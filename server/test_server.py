@@ -2,12 +2,16 @@
 
 Run: python3 -m unittest server.test_server -v   (needs tesseract, poppler-utils and ImageMagick `convert`)
 """
+import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -35,6 +39,8 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 class FakeGoogle(BaseHTTPRequestHandler):
     files = {}      # id -> {meta, data}
     uploads = []    # (token, metadata, bytes)
+    pins = []       # (revision, keep)
+    requests = []   # (method, raw_path)
     tokeninfo_requests = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
@@ -55,6 +61,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return m.groups() if m else None
 
     def do_GET(self):
+        FakeGoogle.requests.append(("GET", self.path))
         u = urlparse(self.path)
         d = self._decode((self.headers.get("Authorization") or "")[7:])
         if not d:
@@ -84,6 +91,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return self._reply(200, json.dumps(meta).encode())
 
     def do_PATCH(self):
+        FakeGoogle.requests.append(("PATCH", self.path))
         body = self.rfile.read(int(self.headers["Content-Length"]))
         path = urlparse(self.path).path
         m = re.match(r"/drive/v3/files/([^/?]+)/revisions/([^/?]+)", path)
@@ -120,6 +128,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"id": m.group(1), "headRevisionId": f["head"], "md5Checksum": hashlib.md5(pdf).hexdigest()}).encode())
 
     def do_POST(self):
+        FakeGoogle.requests.append(("POST", self.path))
         u = urlparse(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if u.path == "/tokeninfo":
@@ -159,6 +168,19 @@ def call(base, method, path, body=None, token=None):
         return e.code, json.loads(e.read() or b"{}")
 
 
+_WORKER_STARTED = False
+
+
+def _ensure_worker():
+    global _WORKER_STARTED
+    if not _WORKER_STARTED:
+        S.start_worker()
+        _WORKER_STARTED = True
+
+
+ensure_worker = _ensure_worker
+
+
 @unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
 class JobFlow(unittest.TestCase):
     @classmethod
@@ -171,9 +193,10 @@ class JobFlow(unittest.TestCase):
         S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
         S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
         S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.INSTALLED_LANGS = None
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
-        S.start_worker()
+        _ensure_worker()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
@@ -192,8 +215,11 @@ class JobFlow(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
         S.USER_JOBS.clear()
         S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
         self.logs.clear()
@@ -666,6 +692,151 @@ class JobFlow(unittest.TestCase):
         self.assertEqual((prepared, cuts), (src, {}))
         self.assertEqual((info["rotated"], info["split"]), (0, 0))
 
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_pages_with_text_uses_single_call_and_falls_back_on_embedded_form_feed(self):
+        raw = self._two_page_pdf()
+        _, searchable_out = self._run_pdf(raw, "ARQUIVO_PWT_01")
+        searchable, rawp, mixed = (os.path.join(self.tmp, n) for n in ("pwt_s.pdf", "pwt_r.pdf", "pwt_m.pdf"))
+        shutil.copy(searchable_out, searchable)
+        with open(rawp, "wb") as f:
+            f.write(raw)
+        # 3-page PDF: page 1 has text, page 2 is image-only, page 3 has text
+        subprocess.run(["qpdf", "--empty", "--pages", searchable, "1", rawp, "2", searchable, "2", "--", mixed], check=True)
+
+        orig_run = S.run
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append(list(cmd))
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            self.assertEqual(S.pages_with_text(mixed, 3), {1, 3})
+        finally:
+            S.run = orig_run
+        self.assertEqual([c[0] for c in calls], ["pdftotext"])  # single full-PDF call
+
+        # Embedded form-feed in batch output triggers per-page fallback and still detects {1, 3}
+        calls.clear()
+
+        def spy_ff(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[0] == "pdftotext" and "-f" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "alpha\x0cbeta\x0c\x0cgamma\x0c", "")
+            return orig_run(cmd, **kw)
+
+        S.run = spy_ff
+        try:
+            self.assertEqual(S.pages_with_text(mixed, 3), {1, 3})
+        finally:
+            S.run = orig_run
+        self.assertEqual(len(calls), 4)  # 1 batch call + 3 per-page fallback calls
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_prepare_pdf_batches_gutter_rendering_and_cleans_pgms(self):
+        spread = self._spread_pdf(shadow=True, name="batched_spread.pdf")
+        one, four = (os.path.join(self.tmp, n) for n in ("gs1.pdf", "gs4.pdf"))
+        with open(one, "wb") as f:
+            f.write(spread)
+        subprocess.run(["qpdf", "--empty", "--pages", *([one, "1"] * 4), "--", four], check=True)
+        work = tempfile.mkdtemp(dir=self.tmp)
+        orig_run, orig_batch = S.run, S.GUTTER_BATCH_SIZE
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append(list(cmd))
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        S.GUTTER_BATCH_SIZE = 2
+        try:
+            _, cuts = S.prepare_pdf(four, work, 4, {})
+        finally:
+            S.run = orig_run
+            S.GUTTER_BATCH_SIZE = orig_batch
+        gutter_calls = [c for c in calls if c[0] == "pdftoppm" and "-r" in c and c[c.index("-r") + 1] == "60"]
+        self.assertEqual(len(gutter_calls), 2)  # 4 landscape pages in chunks of 2
+        self.assertEqual(sorted(cuts), [0, 1, 2, 3])
+        self.assertEqual([f for f in os.listdir(work) if f.endswith(".pgm")], [])
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_multipage_replace_and_flatten_batch_subprocesses(self):
+        raw2 = self._two_page_pdf()
+        p2, p6 = (os.path.join(self.tmp, n) for n in ("b2.pdf", "b6.pdf"))
+        with open(p2, "wb") as f:
+            f.write(raw2)
+        subprocess.run(["qpdf", "--empty", "--pages", p2, "1-2", p2, "1-2", p2, "1-2", "--", p6], check=True)
+        with open(p6, "rb") as f:
+            data6 = f.read()
+
+        orig_run, orig_batch = S.run, S.OCR_BATCH_SIZE
+        calls = []
+
+        def spy_run(cmd, **kw):
+            calls.append((list(cmd), kw.get("env")))
+            return orig_run(cmd, **kw)
+
+        # 1) replace on 6 pages with OCR_BATCH_SIZE=4 -> 1 pdftotext, 2 OCR pdftoppm, 2 OCR tesseract, 1 pdfunite
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 4
+        try:
+            st, out = self._run_pdf(data6, "ARQUIVO_BATCH_REP")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st["mode"], st["pages"], st["skipped"]), ("overlay", 6, 0))
+        pdftotext_calls = [c for c, _ in calls if c[0] == "pdftotext"]
+        ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
+        ocr_tess = [(c, e) for c, e in calls if c[0] == "tesseract" and "--psm" in c and c[c.index("--psm") + 1] != "0"]
+        pdfunite_calls = [c for c, _ in calls if c[0] == "pdfunite"]
+        self.assertEqual(len(pdftotext_calls), 1)
+        self.assertEqual(len(ocr_pdftoppm), 2)
+        self.assertEqual(len(ocr_tess), 2)
+        self.assertEqual(len(pdfunite_calls), 1)
+        self.assertTrue(all(e and e.get("OMP_THREAD_LIMIT") == "1" for _, e in ocr_tess))
+        out_text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout
+        self.assertIn("laranja", out_text)
+        self.assertIn("banana", out_text)
+
+        # 2) flatten on 6 pages with OCR_BATCH_SIZE=6 -> 0 pdftotext, 1 pdftoppm, 1 tesseract, 0 pdfunite (skipped)
+        calls.clear()
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 6
+        try:
+            st_f, _ = self._run_pdf(data6, "ARQUIVO_BATCH_FLT", action="flatten")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st_f["mode"], st_f["pages"], st_f["skipped"]), ("full", 6, 0))
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 0)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftoppm"), 1)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "tesseract"), 1)
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdfunite"), 0)
+
+        # 3) partial-text 5-page PDF (page 3 searchable, pages 1-2 and 4-5 missing) -> 2 contiguous chunks
+        searchable = os.path.join(self.tmp, "b_search.pdf")
+        shutil.copy(out, searchable)
+        partial = os.path.join(self.tmp, "b_partial.pdf")
+        subprocess.run(["qpdf", "--empty", "--pages", p2, "1-2", searchable, "1", p2, "1-2", "--", partial], check=True)
+        with open(partial, "rb") as f:
+            partial_data = f.read()
+        calls.clear()
+        S.run = spy_run
+        S.OCR_BATCH_SIZE = 8
+        try:
+            st_p, out_p = self._run_pdf(partial_data, "ARQUIVO_BATCH_PART")
+        finally:
+            S.run = orig_run
+            S.OCR_BATCH_SIZE = orig_batch
+        self.assertEqual((st_p["mode"], st_p["pages"], st_p["skipped"]), ("overlay", 5, 1))
+        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 1)
+        ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
+        self.assertEqual(len(ocr_pdftoppm), 2)  # contiguous runs [1-2] and [4-5]
+        page_text = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out_p, "-"], capture_output=True, text=True).stdout
+        self.assertIn("laranja", page_text(1))
+        self.assertIn("banana", page_text(5))
+
     def _png_text(self):
         png = os.path.join(self.tmp, "upright.png")
         para = ("The committee reviewed the annual report and approved the budget for the next fiscal year. "
@@ -727,8 +898,27 @@ class JobFlow(unittest.TestCase):
         t = tok("ana")
         self.assertEqual(self.submit(t, "../x")[0], 400)
         self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="../x")[0], 400)
+        self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="zzz")[0], 400)
+        self.assertEqual(self.submit(t, "ARQUIVO_0001", lang="por+zzz")[0], 400)
         self.assertEqual(self.submit(t, "ARQUIVO_0001", psm=11)[0], 400)
         self.assertEqual(call(self.base, "GET", "/jobs/desconhecido1", token=t)[0], 404)
+
+    def test_health_lists_installed_languages_without_osd(self):
+        code, body = call(self.base, "GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertIsInstance(body.get("languages"), list)
+        self.assertIn("eng", body["languages"])
+        self.assertIn("por", body["languages"])
+        self.assertNotIn("osd", body["languages"])
+
+    def test_custom_lang_job_completes_with_requested_language(self):
+        self.add("ARQUIVO_LANG_01")
+        t = tok("ana")
+        code, r = self.submit(t, "ARQUIVO_LANG_01", lang="eng")
+        self.assertEqual(code, 202, r)
+        self.assertEqual(S.JOBS[r["jobId"]]["lang"], "eng")
+        st = self.wait(r["jobId"], t)
+        self.assertEqual(st["status"], "done", st)
 
     def test_google_down_returns_503_not_401(self):
         old = S.TOKENINFO
@@ -783,6 +973,467 @@ class JobFlow(unittest.TestCase):
         FakeGoogle.gate.set()
         for jid, t in ids:
             self.assertEqual(self.wait(jid, t, 120)["status"], "done")
+
+    # ---- resource bounds: PDF page dimensions and subprocess timeouts ----
+
+    @staticmethod
+    def _minimal_pdf(pages):
+        """Builds a valid minimal PDF from a list of (mediabox, cropbox_or_none) tuples."""
+        kids = " ".join(f"{3 + i} 0 R" for i in range(len(pages)))
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            f"2 0 obj << /Type /Pages /Kids [{kids}] /Count {len(pages)} >> endobj\n".encode(),
+        ]
+        for i, (media, crop) in enumerate(pages):
+            extra = f" /CropBox [{crop}]" if crop else ""
+            objs.append(f"{3 + i} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [{media}]{extra} >> endobj\n".encode())
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for o in objs:
+            offsets.append(len(out))
+            out.extend(o)
+        xref = len(out)
+        out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+        for off in offsets:
+            out.extend(f"{off:010d} 00000 n \n".encode())
+        out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        return bytes(out)
+
+    def _post_process(self, pdf_bytes, query="lang=eng"):
+        req = urllib.request.Request(
+            f"{self.base}/process?{query}",
+            method="POST",
+            data=pdf_bytes,
+            headers={"Authorization": "Bearer " + SERVICE_TOKEN, "Content-Type": "application/pdf"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def _assert_busy_released(self):
+        acquired = S.BUSY.acquire(timeout=2)
+        self.assertTrue(acquired, "BUSY semaphore was not released")
+        S.BUSY.release()
+        self.assertEqual(call(self.base, "GET", "/health")[1]["busy"], False)
+
+    def test_oversized_page_is_rejected_before_pdftoppm_on_process_and_jobs(self):
+        big = self._minimal_pdf([("0 0 14400 14400", None)])
+        seen_cmds = []
+        orig_run = S.run
+
+        def spy_run(cmd, **kw):
+            seen_cmds.append(cmd[0])
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            code, body = self._post_process(big)
+            self.assertEqual(code, 422, body)
+            self.assertNotIn("pdftoppm", seen_cmds)
+            self._assert_busy_released()
+
+            seen_cmds.clear()
+            self.add("ARQUIVO_BIG_01", data=big)
+            t = tok("ana")
+            c, r = self.submit(t, "ARQUIVO_BIG_01")
+            self.assertEqual(c, 202)
+            st = self.wait(r["jobId"], t)
+            self.assertEqual((st["status"], st["error"]), ("error", "page_too_large"))
+            self.assertNotIn("pdftoppm", seen_cmds)
+            self.assertEqual(FakeGoogle.uploads, [])
+            self._assert_busy_released()
+        finally:
+            S.run = orig_run
+
+    def test_multipage_pdf_with_oversized_later_page_or_mediabox_is_rejected(self):
+        cases = [
+            ("ARQUIVO_BIG_P2", self._minimal_pdf([("0 0 612 792", None), ("0 0 14400 14400", None)])),
+            ("ARQUIVO_BIG_MB", self._minimal_pdf([("0 0 14400 14400", "0 0 612 792")])),
+        ]
+        seen_cmds = []
+        orig_run = S.run
+
+        def spy_run(cmd, **kw):
+            seen_cmds.append(cmd[0])
+            return orig_run(cmd, **kw)
+
+        S.run = spy_run
+        try:
+            for fid, data in cases:
+                seen_cmds.clear()
+                code, _ = self._post_process(data)
+                self.assertEqual(code, 422, fid)
+                self.assertNotIn("pdftoppm", seen_cmds, fid)
+
+                seen_cmds.clear()
+                self.add(fid, data=data)
+                t = tok("ana")
+                st = self.wait(self.submit(t, fid)[1]["jobId"], t)
+                self.assertEqual((st["status"], st["error"]), ("error", "page_too_large"), fid)
+                self.assertNotIn("pdftoppm", seen_cmds, fid)
+        finally:
+            S.run = orig_run
+
+    def test_standard_large_document_sizes_pass_dimension_validation(self):
+        # Letter, A4, Legal, Tabloid, A3, and 17 x 24 in spread (1224 x 1728 pt)
+        pdf = self._minimal_pdf([
+            ("0 0 612 792", None),
+            ("0 0 595 842", None),
+            ("0 0 612 1008", None),
+            ("0 0 792 1224", None),
+            ("0 0 842 1191", None),
+            ("0 0 1224 1728", None),
+        ])
+        path = os.path.join(self.tmp, "standard_sizes.pdf")
+        with open(path, "wb") as f:
+            f.write(pdf)
+        S.validate_page_sizes(path, 6, S.DPI)
+
+    def test_slow_subprocess_times_out_and_releases_busy(self):
+        orig_run = S.run
+        orig_timeout = S.CMD_TIMEOUT
+
+        def slow_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                return orig_run([sys.executable, "-c", "import time; time.sleep(5)"], **kw)
+            return orig_run(cmd, **kw)
+
+        S.CMD_TIMEOUT = 0.2
+        S.run = slow_run
+        try:
+            self.add("ARQUIVO_SLOW_01")
+            t = tok("ana")
+            c, r = self.submit(t, "ARQUIVO_SLOW_01", action="flatten")
+            self.assertEqual(c, 202)
+            st = self.wait(r["jobId"], t, timeout=15)
+            self.assertEqual((st["status"], st["error"]), ("error", "ocr_timeout"))
+            self.assertEqual(FakeGoogle.uploads, [])
+            self._assert_busy_released()
+
+            code, body = self._post_process(self.pdf_bytes)
+            self.assertEqual(code, 422, body)
+            self._assert_busy_released()
+        finally:
+            S.run = orig_run
+            S.CMD_TIMEOUT = orig_timeout
+
+        # BUSY is released and normal processing works again
+        code, _ = self._post_process(self.pdf_bytes)
+        self.assertEqual(code, 200)
+
+    def test_read_pgm_rejects_oversized_files_and_prepare_pdf_skips_zero_height(self):
+        hdr_only = os.path.join(self.tmp, "huge_hdr.pgm")
+        with open(hdr_only, "wb") as f:
+            f.write(b"P5\n10000 10000\n255\n")
+        with self.assertRaises(ValueError):
+            S.read_pgm(hdr_only, max_pixels=1000)
+
+        big_file = os.path.join(self.tmp, "big_file.pgm")
+        with open(big_file, "wb") as f:
+            f.write(b"P5\n10 10\n255\n" + b"\x00" * 6000)
+        with self.assertRaises(ValueError):
+            S.read_pgm(big_file, max_pixels=100)
+
+        orig_sizes = S.page_sizes
+        orig_rot = S.detect_rotation
+        S.page_sizes = lambda p, n: [(612.0, 0.0)]
+        S.detect_rotation = lambda src, work, pages: 0
+        try:
+            work = tempfile.mkdtemp(dir=self.tmp)
+            info = {}
+            cur, cuts = S.prepare_pdf(self.pdf, work, 1, info)
+            self.assertEqual((cur, cuts), (self.pdf, {}))
+        finally:
+            S.page_sizes = orig_sizes
+            S.detect_rotation = orig_rot
+
+
+class SlowTokenInfo(BaseHTTPRequestHandler):
+    delay = 0.0
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    tokeninfo_calls = 0
+    fail_mode = None  # None, "503"
+
+    def log_message(self, *a):
+        pass
+
+    def _reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if u.path != "/tokeninfo":
+            return self._reply(404, b"{}")
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.tokeninfo_calls += 1
+            SlowTokenInfo.in_flight += 1
+            if SlowTokenInfo.in_flight > SlowTokenInfo.peak_in_flight:
+                SlowTokenInfo.peak_in_flight = SlowTokenInfo.in_flight
+        try:
+            if SlowTokenInfo.delay:
+                time.sleep(SlowTokenInfo.delay)
+            if SlowTokenInfo.fail_mode == "503":
+                return self._reply(200, b"not-json")  # triggers ValueError -> 503
+            text = body.decode("utf-8", "replace")
+            d = FakeGoogle._decode(parse_qs(text).get("access_token", [""])[0])
+            if not d:
+                return self._reply(400, b'{"error":"invalid_token"}')
+            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999",
+                                                "expires_in": "3500", "access_type": "online"}).encode())
+        finally:
+            with SlowTokenInfo.lock:
+                SlowTokenInfo.in_flight -= 1
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        d = FakeGoogle._decode((self.headers.get("Authorization") or "")[7:])
+        if not d:
+            return self._reply(401, b"{}")
+        if u.path == "/drive/v3/about":
+            return self._reply(200, json.dumps({"user": {"permissionId": "perm_" + d[0]}}).encode())
+        return self._reply(404, b"{}")
+
+
+class ConcurrencyAndRateLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.orig_state = (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        )
+        cls.mock_google = ThreadingHTTPServer(("127.0.0.1", 0), SlowTokenInfo)
+        threading.Thread(target=cls.mock_google.serve_forever, daemon=True).start()
+        gport = cls.mock_google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{gport}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{gport}/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=10.0)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.port = cls.srv.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.mock_google.shutdown()
+        cls.mock_google.server_close()
+        (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        ) = cls.orig_state
+
+    def setUp(self):
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.delay = 0.0
+            SlowTokenInfo.in_flight = 0
+            SlowTokenInfo.peak_in_flight = 0
+            SlowTokenInfo.tokeninfo_calls = 0
+            SlowTokenInfo.fail_mode = None
+        S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.JOBS.clear()
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IDENT_CACHE_MAX = 1024
+        S.IDENT_NEG_CACHE_MAX = 1024
+        S.IDENT_NEG_TTL = 30
+        S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
+        self.logs.clear()
+
+    def _request(self, method, path, headers=None, timeout=10.0):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), json.loads(raw or b"{}")
+        finally:
+            conn.close()
+
+    def test_extract_client_ip_trusts_xff_only_from_loopback(self):
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, 203.0.113.5"), "203.0.113.5")
+        self.assertEqual(S.extract_client_ip("::1", "198.51.100.1, 203.0.113.9, 127.0.0.1"), "203.0.113.9")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, not-an-ip"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "127.0.0.1, ::1"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", ""), "127.0.0.1")
+        # Non-loopback peer must ignore X-Forwarded-For to prevent spoofing
+        self.assertEqual(S.extract_client_ip("203.0.113.7", "198.51.100.1"), "203.0.113.7")
+
+    def test_ip_rate_limiter_enforces_burst_refill_and_cap(self):
+        limiter = S.IPRateLimiter(burst=3, rate=10.0, max_entries=5)
+        for _ in range(3):
+            ok, retry = limiter.allow("203.0.113.1")
+            self.assertTrue(ok)
+            self.assertEqual(retry, 0)
+        ok, retry = limiter.allow("203.0.113.1")
+        self.assertFalse(ok)
+        self.assertGreaterEqual(retry, 1)
+        # Different IP has its own bucket
+        self.assertTrue(limiter.allow("203.0.113.2")[0])
+        # Wait for refill
+        time.sleep(0.15)
+        self.assertTrue(limiter.allow("203.0.113.1")[0])
+        # Bounded table size under high-cardinality IPs
+        for i in range(20):
+            limiter.allow(f"198.51.100.{i}")
+        self.assertLessEqual(len(limiter), 5)
+
+    def test_negative_cache_avoids_repeated_tokeninfo_and_skips_503(self):
+        bad_token = "invalid-token-repeat-0001"
+        code1, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        code2, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        self.assertEqual((code1, code2), (401, 401))
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+
+        # Transient 503 must not be negatively cached
+        SlowTokenInfo.fail_mode = "503"
+        transient_token = "invalid-token-repeat-0002"
+        code3, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code3, 503)
+        SlowTokenInfo.fail_mode = None
+        code4, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code4, 401)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 3)
+
+    def test_ident_and_negative_cache_size_caps(self):
+        S.IDENT_CACHE_MAX = 4
+        S.IDENT_NEG_CACHE_MAX = 4
+        now = time.time()
+        for i in range(10):
+            S._ident_cache_put(f"pos_{i}", f"user_{i}", now + 300, now)
+            S._neg_cache_put(f"neg_{i}", now)
+        self.assertLessEqual(len(S.IDENT_CACHE), 4)
+        self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
+
+    def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
+        # Prime a valid cached user and job before the burst
+        valid_token = tok("legit")
+        user_key = S.identify(valid_token)
+        S.JOBS["validjob01"] = {"id": "validjob01", "status": "queued", "created": time.time(), "_user": user_key}
+
+        SlowTokenInfo.delay = 1.5
+        SlowTokenInfo.tokeninfo_calls = 0
+        SlowTokenInfo.peak_in_flight = 0
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IP_LIMITER = S.IPRateLimiter(burst=8, rate=0.5, max_entries=1024)
+
+        def send_invalid(idx):
+            token = f"invalid-token-canary-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            futs = [pool.submit(send_invalid, i) for i in range(1, 21)]
+            # Wait briefly so the semaphore is saturated, then verify /health and cached valid-token responsiveness
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            h_code, _, h_body = self._request("GET", "/health", timeout=2.0)
+            j_code, _, j_body = self._request("GET", "/jobs/validjob01", {"Authorization": f"Bearer {valid_token}"}, timeout=2.0)
+            elapsed = time.monotonic() - t0
+            results = [f.result() for f in futs]
+
+        self.assertEqual(h_code, 200)
+        self.assertTrue(h_body.get("ok"))
+        self.assertEqual(j_code, 200)
+        self.assertEqual(j_body.get("status"), "queued")
+        self.assertLess(elapsed, 1.0)
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 4)
+        self.assertIn(429, codes)
+        self.assertIn(503, codes)
+        for code, headers, _ in results:
+            if code in (429, 503):
+                self.assertIn("Retry-After", headers)
+        # Privacy: no raw tokens or client IPs in logs
+        dumped = json.dumps(self.logs)
+        self.assertNotIn("invalid-token-canary-", dumped)
+        self.assertNotIn("127.0.0.1", dumped)
+
+    def test_distinct_xff_ips_trigger_tokeninfo_semaphore_503(self):
+        SlowTokenInfo.delay = 1.0
+        S.TOKENINFO_SEM = threading.Semaphore(3)
+        S.TOKENINFO_WAIT = 0.2
+
+        def send_from_ip(idx):
+            token = f"invalid-token-unique-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {
+                "Authorization": f"Bearer {token}",
+                "X-Forwarded-For": f"203.0.113.{idx}",
+            }, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send_from_ip, range(1, 11)))
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 3)
+        self.assertGreaterEqual(codes.count(503), 1)
+        for code, headers, _ in results:
+            if code == 503:
+                self.assertIn("Retry-After", headers)
+
+    def test_bounded_http_server_caps_workers_and_sets_socket_timeout(self):
+        seen_timeouts = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        class ProbeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                nonlocal active, peak
+                with lock:
+                    seen_timeouts.append(self.connection.gettimeout())
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.15)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                finally:
+                    with lock:
+                        active -= 1
+
+        srv = S.BoundedHTTPServer(("127.0.0.1", 0), ProbeHandler, max_workers=3, socket_timeout=7.5)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def hit(_):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5.0)
+                try:
+                    conn.request("GET", "/")
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+                statuses = list(pool.map(hit, range(9)))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(statuses, [200] * 9)
+        self.assertLessEqual(peak, 3)
+        self.assertTrue(all(t == 7.5 for t in seen_timeouts))
 
 
 class StreamingIO(unittest.TestCase):
@@ -1088,8 +1739,11 @@ class TokenInfoPostTest(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
         self.logs.clear()
 
     def test_tokeninfo_receives_post_form_body_and_empty_query_string(self):
@@ -1116,6 +1770,732 @@ class TokenInfoPostTest(unittest.TestCase):
             self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("bia"))[0], 503)
         finally:
             S.TOKENINFO = old
+
+
+class RevisionValidationTest(unittest.TestCase):
+    """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
+
+    SHARED_PDF = b"%PDF-1.4\n%shared ocr pdf\n"
+    ORIG_PDF = b"%PDF-1.4\n%original pdf\n"
+    CANARY_PDF = b"%PDF-1.4\n%secret canary pdf\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        S.start_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        self.logs.clear()
+
+    def _add(self, fid, data, head="rev1", revisions=None, props=None):
+        FakeGoogle.files[fid] = {
+            "meta": {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))},
+            "data": data,
+            "revisions": dict(revisions or {head: data}),
+            "head": head,
+            "pinned": set(),
+            "props": dict(props or {}),
+        }
+
+    def _wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_revert_rejects_traversal_and_malformed_revision_ids(self):
+        malicious_revs = (
+            "../../canaryTargetFileId123",
+            "../canaryTargetFileId123",
+            ".",
+            "..",
+            "rev1/extra",
+            "rev1\\extra",
+            "rev1?alt=media",
+            "rev1#frag",
+            "rev1%2f..",
+            "rev1\n",
+        )
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for bad_rev in malicious_revs:
+            with self.subTest(bad_rev=bad_rev):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("canaryTargetFileId123", self.CANARY_PDF)
+                self._add("sharedFileId123456", self.SHARED_PDF, head="rev2",
+                          revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
+                          props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"))
+                for method, raw_path in FakeGoogle.requests:
+                    norm = posixpath.normpath(urlparse(raw_path).path)
+                    self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+                    if method in ("GET", "PATCH"):
+                        self.assertNotIn("/revisions/", raw_path)
+                self.assertEqual(FakeGoogle.uploads, [])
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.SHARED_PDF)
+
+    def test_revert_accepts_valid_drive_revision_ids(self):
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for rev_id in ("1", "42", "0B_abc-123", "rev2"):
+            with self.subTest(rev_id=rev_id):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("sharedFileId123456", self.SHARED_PDF, head="head1",
+                          revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
+                          props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
+                FakeGoogle.files["sharedFileId123456"]["pinned"].add(rev_id)
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["action"]), ("done", "revert"), st)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.ORIG_PDF)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["props"], {})
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["pinned"], set())
+
+    def test_replace_skips_unpinning_malformed_old_prev_revision(self):
+        self._add("canaryTargetFileId123", self.CANARY_PDF)
+        self._add("sharedFileId123456", self.ORIG_PDF, head="rev1",
+                  revisions={"rev1": self.ORIG_PDF},
+                  props={"ocrPrevRev": "../../canaryTargetFileId123"})
+        old_ocr_pdf = S.ocr_pdf
+
+        def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as f:
+                f.write(self.SHARED_PDF)
+            return out, 1, [], "overlay", 0
+
+        S.ocr_pdf = fake_ocr_pdf
+        try:
+            t = tok("ana")
+            code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "replace"}, token=t)
+            self.assertEqual(code, 202)
+            st = self._wait(r["jobId"], t)
+        finally:
+            S.ocr_pdf = old_ocr_pdf
+        self.assertEqual(st["status"], "done", st)
+        self.assertEqual(FakeGoogle.pins, [("rev1", True)])
+        for _, raw_path in FakeGoogle.requests:
+            norm = posixpath.normpath(urlparse(raw_path).path)
+            self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+            self.assertNotIn("canaryTargetFileId123", raw_path)
+
+    def test_drive_helpers_reject_invalid_revision_ids_directly(self):
+        t = tok("ana")
+        dest = os.path.join(self.tmp, "dl.pdf")
+        for bad_rev in ("../../canaryTargetFileId123", ".", "..", "", "rev1/foo", "rev1\\foo", "rev1?x=1", "rev1\n"):
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_download("sharedFileId123456", t, dest, revision=bad_rev)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_revision_pin("sharedFileId123456", bad_rev, t, False)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+        with self.assertRaises(S.JobError) as ctx:
+            S.drive_revision_pin("sharedFileId123456", None, t, False)
+        self.assertEqual(ctx.exception.code, "revision_unavailable")
+        self.assertEqual(FakeGoogle.requests, [])
+
+    def test_drive_urls_percent_encode_slashes_in_path_segments(self):
+        t = tok("ana")
+        pdf_path = os.path.join(self.tmp, "upload.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(self.ORIG_PDF)
+        for fn in (
+            lambda: S.drive_meta("dir/file123456", t),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf")),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf"), revision="rev1"),
+            lambda: S.drive_replace("dir/file123456", pdf_path, t, {}),
+            lambda: S.drive_revision_pin("dir/file123456", "rev1", t, True),
+        ):
+            FakeGoogle.requests.clear()
+            with self.assertRaises(S.JobError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "drive_not_found")
+            self.assertEqual(len(FakeGoogle.requests), 1)
+            raw_path = FakeGoogle.requests[0][1]
+            self.assertIn("dir%2Ffile123456", raw_path)
+            self.assertNotIn("dir/file123456", raw_path)
+
+
+class LanguageSupport(unittest.TestCase):
+    """Tests language discovery, /health languages, and lang validation without requiring external OCR binaries."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.INSTALLED_LANGS, S.log)
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.log = lambda **kw: None
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.INSTALLED_LANGS, S.log = cls._saved
+
+    def setUp(self):
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.INSTALLED_LANGS = ["ara", "eng", "heb", "por"]
+
+    def test_installed_languages_parses_tesseract_output_and_excludes_osd(self):
+        old_run = S.run
+        try:
+            S.run = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout='List of available languages in "/usr/share/tesseract-ocr/5/tessdata/" (5):\npor\neng\nosd\nara\nheb\n', stderr=""
+            )
+            self.assertEqual(S.installed_languages(), ["ara", "eng", "heb", "por"])
+        finally:
+            S.run = old_run
+
+    def test_health_returns_cached_languages(self):
+        code, body = call(self.base, "GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+
+    def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
+        t = tok("lang_user")
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "ara+heb"}, token=t)
+        self.assertEqual(code, 202, body)
+        self.assertEqual(S.JOBS[body["jobId"]]["lang"], "ara+heb")
+        # Drain the queued job so it doesn't interfere with other tests if a worker is running
+        try:
+            S.QUEUE.get_nowait()
+            S.QUEUE.task_done()
+        except Exception:
+            pass
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "fra"}, token=t)
+        self.assertEqual(code, 400, body)
+        code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "por+fra"}, token=t)
+        self.assertEqual(code, 400, body)
+
+
+class StructuredErrorTests(unittest.TestCase):
+    """Tests for structured error_details, 429 quota differentiation, and privacy invariants (no external OCR binaries needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = {
+            "TOKEN": S.TOKEN,
+            "ALLOWED_AUD": S.ALLOWED_AUD,
+            "TOKENINFO": S.TOKENINFO,
+            "DRIVE_API": S.DRIVE_API,
+            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
+            "log": S.log,
+            "MAX_PAGES": S.MAX_PAGES,
+            "MAX_BYTES": S.MAX_BYTES,
+            "USER_ACTIVE_MAX": S.USER_ACTIVE_MAX,
+            "USER_DAILY_MAX": S.USER_DAILY_MAX,
+            "run": S.run,
+        }
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        _ensure_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        for k, v in cls._saved.items():
+            setattr(S, k, v)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.JOBS.clear()
+        S.MAX_PAGES = self._saved["MAX_PAGES"]
+        S.MAX_BYTES = self._saved["MAX_BYTES"]
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.run = self._saved["run"]
+        self.logs.clear()
+
+    def tearDown(self):
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+        S.MAX_PAGES = self._saved["MAX_PAGES"]
+        S.MAX_BYTES = self._saved["MAX_BYTES"]
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.run = self._saved["run"]
+
+    def add(self, fid, data=b"%PDF-1.4\n%%EOF\n", **meta):
+        m = {"id": fid, "name": "Scan_livro.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+
+    def submit(self, token, fid, **extra):
+        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+    def wait(self, jid, token, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_too_many_pages_returns_error_details_with_active_limit(self):
+        self.add("FILE_PAGES_01")
+        t = tok("ana")
+        for limit, pages in ((60, 74), (100, 120)):
+            S.MAX_PAGES = limit
+            S.run = lambda cmd, _p=pages, **kw: subprocess.CompletedProcess(cmd, 0, stdout=f"Encrypted:      no\nPages:          {_p}\n", stderr="")
+            code, body = self.submit(t, "FILE_PAGES_01")
+            self.assertEqual(code, 202)
+            st = self.wait(body["jobId"], t)
+            self.assertEqual(st["status"], "error")
+            self.assertEqual(st["error"], "too_many_pages")
+            self.assertEqual(st["error_details"], {"pages": pages, "max_pages": limit})
+
+    def test_too_large_via_metadata_and_download_returns_error_details(self):
+        t = tok("ana")
+        # 1) Metadata check in process_job
+        S.MAX_BYTES = 50 * 1024 * 1024
+        self.add("FILE_BIG_META_01", size=str(62 * 1024 * 1024))
+        code, body = self.submit(t, "FILE_BIG_META_01")
+        self.assertEqual(code, 202)
+        st = self.wait(body["jobId"], t)
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["error"], "too_large")
+        self.assertEqual(st["error_details"], {"size_mb": 62.0, "max_mb": 50})
+
+        # 2) Streaming download check in drive_download when metadata underreports size
+        S.MAX_BYTES = 1 * 1024 * 1024
+        big_data = b"%PDF-1.4\n" + (b"0" * (1536 * 1024))  # 1.5 MB
+        self.add("FILE_BIG_DL_01", data=big_data, size="100")
+        code, body = self.submit(t, "FILE_BIG_DL_01")
+        self.assertEqual(code, 202)
+        st = self.wait(body["jobId"], t)
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["error"], "too_large")
+        self.assertEqual(st["error_details"], {"size_mb": 1.5, "max_mb": 1})
+
+    def test_429_distinguishes_active_limit_and_daily_limit(self):
+        S.MAX_PAGES = 60
+        S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
+        self.add("FILE_QUOTA_01")
+        ana = tok("ana")
+        FakeGoogle.gate = threading.Event()
+        ids = []
+        for _ in range(S.USER_ACTIVE_MAX):
+            c, r = self.submit(ana, "FILE_QUOTA_01")
+            self.assertEqual(c, 202)
+            ids.append(r["jobId"])
+
+        # Third concurrent job hits active_limit
+        c, r = self.submit(ana, "FILE_QUOTA_01")
+        self.assertEqual(c, 429)
+        self.assertEqual(r["error"], "active_limit")
+        self.assertEqual(r["error_details"], {"active": 2, "max_active": 2})
+
+        # Let active jobs finish, then hit daily_limit
+        FakeGoogle.gate.set()
+        for jid in ids:
+            self.wait(jid, ana)
+        S.USER_DAILY_MAX = 2
+        c, r = self.submit(ana, "FILE_QUOTA_01")
+        self.assertEqual(c, 429)
+        self.assertEqual(r["error"], "daily_limit")
+        self.assertEqual(r["error_details"], {"used": 2, "max_daily": 2})
+
+    def test_structured_errors_and_logs_never_leak_pii_or_tokens(self):
+        S.MAX_PAGES = 60
+        S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
+        self.add("SECRET_FILE_ID_999", name="Salario_Confidencial_Joao.pdf")
+        t = tok("joao_silva")
+        S.USER_DAILY_MAX = 1
+        c1, r1 = self.submit(t, "SECRET_FILE_ID_999")
+        self.assertEqual(c1, 202)
+        st = self.wait(r1["jobId"], t)
+        self.assertEqual(st["error"], "too_many_pages")
+        c2, r2 = self.submit(t, "SECRET_FILE_ID_999")
+        self.assertEqual(c2, 429)
+        self.assertEqual(r2["error"], "daily_limit")
+
+        combined = json.dumps(st) + json.dumps(r2) + json.dumps(self.logs)
+        for secret in (t, "Salario_Confidencial_Joao", "SECRET_FILE_ID_999", "perm_joao_silva", "joao_silva"):
+            self.assertNotIn(secret, combined)
+        self.assertIsNone(S.JOBS[r1["jobId"]]["_token"])
+
+    def test_non_detail_errors_omit_error_details(self):
+        t = tok("ana")
+        self.add("FILE_NOTPDF_01", mimeType="text/plain")
+        st1 = self.wait(self.submit(t, "FILE_NOTPDF_01")[1]["jobId"], t)
+        self.assertEqual((st1["status"], st1["error"]), ("error", "not_pdf"))
+        self.assertNotIn("error_details", st1)
+
+        self.add("FILE_NOPARENTS_01", parents=None)
+        st2 = self.wait(self.submit(t, "FILE_NOPARENTS_01", action="flatten")[1]["jobId"], t)
+        self.assertEqual((st2["status"], st2["error"]), ("error", "no_parents"))
+        self.assertNotIn("error_details", st2)
+
+
+_ORIG_OCR_PDF = S.ocr_pdf
+
+
+class BatchStatusAndProgressTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        ensure_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        S.ocr_pdf = _ORIG_OCR_PDF
+        cls.google.shutdown()
+        cls.srv.shutdown()
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.ocr_pdf = _ORIG_OCR_PDF
+        self.logs.clear()
+
+    def tearDown(self):
+        S.ocr_pdf = _ORIG_OCR_PDF
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+
+    def add(self, fid, data=b"%PDF-1.4\n%fake\n", **meta):
+        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+
+    def submit(self, token, fid="ARQUIVO_0001", **extra):
+        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+    def wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_progress_stages_and_page_updates_in_get_and_batch_status(self):
+        self.add("ARQUIVO_PROG_01")
+        at_page_1 = threading.Event()
+        continue_ocr = threading.Event()
+
+        def fake_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            if prep_info is not None:
+                prep_info.update(rotated=270, split=1)
+            if on_progress:
+                on_progress(stage="preparing")
+                on_progress(stage="ocr", pages_done=0, pages_total=3)
+                on_progress(stage="ocr", pages_done=1, pages_total=3)
+            at_page_1.set()
+            continue_ocr.wait(10)
+            if on_progress:
+                on_progress(stage="ocr", pages_done=3, pages_total=3)
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as f:
+                f.write(b"%PDF-1.4\n%ocr result\n")
+            return out, 3, [{"render_s": 0.1, "ocr_s": 0.2}] * 3, "overlay", 0
+
+        S.ocr_pdf = fake_ocr
+        t = tok("ana")
+        code, r = self.submit(t, "ARQUIVO_PROG_01")
+        self.assertEqual(code, 202)
+        jid = r["jobId"]
+        self.assertTrue(at_page_1.wait(5))
+
+        g_code, g_st = call(self.base, "GET", f"/jobs/{jid}", token=t)
+        self.assertEqual(g_code, 200)
+        self.assertEqual((g_st["status"], g_st["stage"], g_st["pages_done"], g_st["pages_total"]), ("running", "ocr", 1, 3))
+        self.assertNotIn("queue_pos", g_st)
+
+        b_code, b_res = call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=t)
+        self.assertEqual(b_code, 200)
+        b_st = b_res["jobs"][jid]
+        self.assertEqual((b_st["status"], b_st["stage"], b_st["pages_done"], b_st["pages_total"]), ("running", "ocr", 1, 3))
+
+        continue_ocr.set()
+        done_st = self.wait(jid, t)
+        self.assertEqual((done_st["status"], done_st["pages"], done_st["rotated"], done_st["split"]), ("done", 3, 270, 1))
+        self.assertEqual(done_st["stage"], "uploading")
+
+    def test_ocr_pdf_calls_on_progress_for_each_page(self):
+        tmp = tempfile.mkdtemp()
+        old_run, old_has_text, old_overlay_safe, old_page_count, old_batch = (
+            S.run, S.pages_with_text, S.overlay_safe, S.page_count, S.OCR_BATCH_SIZE,
+        )
+        events = []
+        try:
+            src = os.path.join(tmp, "in.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            class Res:
+                def __init__(self, stdout=""):
+                    self.returncode = 0
+                    self.stdout = stdout
+
+            def fake_run(cmd, **kw):
+                exe = cmd[0]
+                if exe == "pdfinfo":
+                    if "-box" in cmd:
+                        return Res(
+                            "Page 1 MediaBox: 0 0 612 792\nPage 1 CropBox: 0 0 612 792\n"
+                            "Page 2 MediaBox: 0 0 612 792\nPage 2 CropBox: 0 0 612 792\n"
+                            "Page 3 MediaBox: 0 0 612 792\nPage 3 CropBox: 0 0 612 792\n"
+                        )
+                    if "-f" in cmd:
+                        return Res(
+                            "Page 1 size: 612 x 792 pts\n"
+                            "Page 2 size: 612 x 792 pts\n"
+                            "Page 3 size: 612 x 792 pts\n"
+                        )
+                    return Res("Pages:          3\nEncrypted:      no\n")
+                if exe == "pdftoppm":
+                    if "-singlefile" in cmd:
+                        open(cmd[-1] + ".pgm", "wb").close()
+                    else:
+                        f_idx = int(cmd[cmd.index("-f") + 1])
+                        l_idx = int(cmd[cmd.index("-l") + 1])
+                        for n in range(f_idx, l_idx + 1):
+                            open(f"{cmd[-1]}-{n}.pgm", "wb").close()
+                    return Res()
+                if exe == "tesseract":
+                    open(cmd[2] + ".pdf", "wb").close()
+                    return Res()
+                if exe == "pdfunite":
+                    open(cmd[-1], "wb").close()
+                    return Res()
+                if exe == "qpdf":
+                    open(cmd[-1], "wb").close()
+                    return Res()
+                return Res()
+
+            S.run = fake_run
+            S.pages_with_text = lambda s, p: set()
+            S.overlay_safe = lambda s, p: True
+            S.page_count = lambda p: 3
+            S.OCR_BATCH_SIZE = 1
+
+            S.ocr_pdf(
+                src, tmp, "por+eng", 300, action="replace",
+                on_progress=lambda **kw: events.append(kw),
+            )
+            self.assertEqual(
+                events,
+                [
+                    {"stage": "ocr", "pages_done": 0, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 1, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 2, "pages_total": 3},
+                    {"stage": "ocr", "pages_done": 3, "pages_total": 3},
+                ],
+            )
+        finally:
+            S.run, S.pages_with_text, S.overlay_safe, S.page_count, S.OCR_BATCH_SIZE = (
+                old_run, old_has_text, old_overlay_safe, old_page_count, old_batch,
+            )
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_revert_job_sets_reverting_stage(self):
+        orig = b"%PDF-1.4\n%original\n"
+        ocr_bytes = b"%PDF-1.4\n%ocr\n"
+        self.add("ARQUIVO_REV_01", data=ocr_bytes)
+        f = FakeGoogle.files["ARQUIVO_REV_01"]
+        f["revisions"]["rev_orig"] = orig
+        f["props"] = {"ocrPrevRev": "rev_orig", "ocrMd5": hashlib.md5(ocr_bytes).hexdigest(), "ocrAt": "2026-10-18"}
+        job = {"id": "revjob12345", "_file_id": "ARQUIVO_REV_01", "action": "revert"}
+        work = tempfile.mkdtemp()
+        try:
+            meta = S.drive_meta("ARQUIVO_REV_01", tok("ana"))
+            S.revert_job(job, meta, tok("ana"), work)
+            self.assertEqual(job["stage"], "reverting")
+            self.assertEqual(job["result_id"], "ARQUIVO_REV_01")
+            self.assertEqual(f["data"], orig)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_queue_position_for_multiple_queued_jobs(self):
+        self.add("ARQUIVO_Q_01")
+        FakeGoogle.gate = threading.Event()
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        t1, t2, t3 = tok("u1"), tok("u2"), tok("u3")
+        jid1 = self.submit(t1, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+        # Wait until jid1 is picked up by the worker and reaches downloading stage
+        end = time.time() + 5
+        while time.time() < end:
+            _, st1 = call(self.base, "GET", f"/jobs/{jid1}", token=t1)
+            if st1.get("status") == "running" and st1.get("stage") == "downloading":
+                break
+            time.sleep(0.02)
+        self.assertEqual((st1["status"], st1["stage"]), ("running", "downloading"))
+        self.assertNotIn("queue_pos", st1)
+
+        jid2 = self.submit(t2, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+        jid3 = self.submit(t3, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+
+        _, st2 = call(self.base, "GET", f"/jobs/{jid2}", token=t2)
+        _, b3 = call(self.base, "POST", "/jobs/status", {"jobIds": [jid3]}, token=t3)
+        self.assertEqual((st2["status"], st2["queue_pos"]), ("queued", 1))
+        self.assertEqual((b3["jobs"][jid3]["status"], b3["jobs"][jid3]["queue_pos"]), ("queued", 2))
+
+        FakeGoogle.gate.set()
+        for jid, t in ((jid1, t1), (jid2, t2), (jid3, t3)):
+            self.assertEqual(self.wait(jid, t)["status"], "done")
+
+    def test_batch_status_ownership_isolation_and_expired_jobs(self):
+        self.add("ARQUIVO_ISO_01")
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        ana, bia = tok("ana"), tok("bia")
+        ana_jid = self.submit(ana, "ARQUIVO_ISO_01", action="flatten")[1]["jobId"]
+        bia_jid = self.submit(bia, "ARQUIVO_ISO_01", action="flatten")[1]["jobId"]
+        self.wait(ana_jid, ana)
+        self.wait(bia_jid, bia)
+
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid, bia_jid, "missing_job_1"]}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["jobs"][ana_jid]["status"], "done")
+        self.assertEqual(res["jobs"][bia_jid], {"status": "expired"})
+        self.assertEqual(res["jobs"]["missing_job_1"], {"status": "expired"})
+
+        # Simulate TTL expiration of ana's job
+        with S.JOBS_LOCK:
+            S.JOBS[ana_jid]["created"] -= S.JOB_TTL + 10
+        code2, res2 = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid]}, token=ana)
+        self.assertEqual(code2, 200)
+        self.assertEqual(res2["jobs"][ana_jid], {"status": "expired"})
+
+    def test_batch_status_validation_and_auth_errors(self):
+        t = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token="short")[0], 401)
+
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=t)
+        self.assertEqual((code, res), (200, {"jobs": {}}))
+
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": "not_a_list"}, token=t)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["../bad"]}, token=t)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": [f"job_{i:06d}" for i in range(11)]}, token=t)[0], 400)
+
+        old = S.TOKENINFO
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_000001"]}, token=tok("fresh_user"))[0], 503)
+        finally:
+            S.TOKENINFO = old
+
+    def test_progress_and_batch_status_preserve_privacy(self):
+        self.add("ARQUIVO_PRIV_01", name="SegredoConfidencial.pdf")
+
+        def fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            if on_progress:
+                on_progress(stage="ocr", pages_done=1, pages_total=1)
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ok\n")
+            return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+        S.ocr_pdf = fast_ocr
+        t = tok("carlos")
+        jid = self.submit(t, "ARQUIVO_PRIV_01", action="flatten")[1]["jobId"]
+        self.wait(jid, t)
+        code, res = call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=t)
+        self.assertEqual(code, 200)
+        dumped = json.dumps(res) + json.dumps(self.logs)
+        for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
+            self.assertNotIn(secret, dumped)
 
 
 if __name__ == "__main__":
