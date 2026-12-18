@@ -12,8 +12,12 @@ Routes:
                   re-runs OCR on every page and writes a NEW "<name> (flatten).pdf" in the original's folder (it needs
                   confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
                   Per-user limits: 2 active jobs and 30 per 24 h (429).
+- POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?}, ...]} (up to 10 items).
+                  Validates the token once and atomically enforces per-user and queue limits, returning per-item results.
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
                   (with a short code, no document text).
+- POST /jobs/status same header; JSON {"jobIds": [...]} (up to 10 IDs). Validates the token once and returns a map of
+                  job states for jobs owned by the caller (missing or other users' jobs return {"status": "expired"}).
 - POST /process   Authorization: Bearer <OCR_TOKEN>; PDF in the body, returns the searchable PDF (synchronous; test only).
 - GET  /health
 
@@ -57,8 +61,10 @@ SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # wid
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
 JOB_TTL = 3600
+BATCH_MAX = 10
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -732,9 +738,10 @@ class Handler(BaseHTTPRequestHandler):
             prune_jobs()
             with JOBS_LOCK:
                 job = JOBS.get(m.group(1))
-            if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
-                return self._json(404, {"error": "unknown or expired job"})
-            return self._json(200, public_state(job))
+                if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
+                    return self._json(404, {"error": "unknown or expired job"})
+                state = public_state(job)
+            return self._json(200, state)
         self._json(404, {"error": "not found"})
 
     def _read_body(self, limit):
@@ -752,6 +759,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/jobs":
             return self._post_job()
+        if u.path == "/jobs/batch":
+            return self._post_jobs_batch()
+        if u.path == "/jobs/status":
+            return self._post_jobs_status()
         if u.path != "/process":
             return self._json(404, {"error": "not found"})
         if not self._authorized():
@@ -840,6 +851,94 @@ class Handler(BaseHTTPRequestHandler):
                 USER_JOBS[user].remove(now)
             return self._json(503, {"error": "queue is full, try again shortly"}, extra={"Retry-After": "60"})
         self._json(202, {"jobId": job["id"], "status": "queued", "queued": QUEUE.qsize()})
+
+    def _post_jobs_status(self):
+        who = self._user()
+        if not who:
+            return
+        user, _ = who
+        size, err = self._read_body(8192)
+        if err:
+            return self._json(*err)
+        try:
+            req = json.loads(self.rfile.read(size))
+            if not isinstance(req, dict):
+                raise TypeError
+            job_ids = req["jobIds"]
+        except (ValueError, KeyError, TypeError):
+            return self._json(400, {"error": "invalid JSON: jobIds list is required"})
+        if not isinstance(job_ids, list) or len(job_ids) > BATCH_MAX:
+            return self._json(400, {"error": f"jobIds must be a list of at most {BATCH_MAX} IDs"})
+        for jid in job_ids:
+            if not isinstance(jid, str) or not JOB_ID_RE.match(jid):
+                return self._json(400, {"error": "invalid jobId"})
+        prune_jobs()
+        out = {}
+        with JOBS_LOCK:
+            for jid in job_ids:
+                job = JOBS.get(jid)
+                if not job or job["_user"] != user:  # another user's job is indistinguishable from a nonexistent or expired one
+                    out[jid] = {"status": "expired"}
+                else:
+                    out[jid] = public_state(job)
+        self._json(200, {"jobs": out})
+
+    def _post_jobs_batch(self):
+        who = self._user()
+        if not who:
+            return
+        user, utoken = who
+        size, err = self._read_body(16384)
+        if err:
+            return self._json(*err)
+        try:
+            req = json.loads(self.rfile.read(size))
+            if not isinstance(req, dict):
+                raise TypeError
+            raw_items = req["items"]
+        except (ValueError, KeyError, TypeError):
+            return self._json(400, {"error": "invalid JSON: items list is required"})
+        if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= BATCH_MAX):
+            return self._json(400, {"error": f"items must be a list of 1 to {BATCH_MAX} items"})
+        validated = []
+        for item in raw_items:
+            if not isinstance(item, dict) or "fileId" not in item:
+                return self._json(400, {"error": "invalid item: fileId is required"})
+            file_id = item["fileId"]
+            langs = str(item.get("lang", "por+eng")).replace(" ", "+")
+            psm = item.get("psm")
+            action = item.get("action", "replace")
+            if not isinstance(file_id, str) or not ID_RE.match(file_id):
+                return self._json(400, {"error": "invalid fileId"})
+            if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
+                return self._json(400, {"error": "invalid lang or psm"})
+            if action not in ("replace", "flatten", "revert"):
+                return self._json(400, {"error": "invalid action: use replace, flatten or revert"})
+            validated.append((file_id, langs, str(psm) if psm is not None else None, action))
+        now = time.time()
+        prune_jobs()
+        results = []
+        with JOBS_LOCK:
+            recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
+            active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
+            for file_id, langs, psm, action in validated:
+                if active >= USER_ACTIVE_MAX or len(recent) >= USER_DAILY_MAX:
+                    results.append({"fileId": file_id, "http": 429, "status": "error", "error": "usage limit reached, try again later"})
+                    continue
+                job = {"id": secrets.token_urlsafe(9), "status": "queued", "created": now, "lang": langs, "action": action,
+                       "psm": psm, "_file_id": file_id, "_token": utoken, "_user": user}
+                JOBS[job["id"]] = job
+                try:
+                    QUEUE.put_nowait(job)
+                except queue.Full:
+                    JOBS.pop(job["id"], None)
+                    results.append({"fileId": file_id, "http": 503, "status": "error", "error": "queue is full, try again shortly"})
+                    continue
+                recent.append(now)
+                active += 1
+                results.append({"fileId": file_id, "http": 202, "status": "queued", "jobId": job["id"]})
+            USER_JOBS[user] = recent
+        self._json(200, {"results": results, "queued": QUEUE.qsize()})
 
 
 def main():
