@@ -146,53 +146,47 @@ REMOTE="$REMOTE_USER@$IP"
 SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 "$REMOTE")
 SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
 
-REMOTE_STAGE=""
-cleanup_remote_stage() {
-  if [ -n "$REMOTE_STAGE" ]; then
-    "${SSH[@]}" "rm -rf '$REMOTE_STAGE'" >/dev/null 2>&1 || true
+REMOTE_DIR=""
+cleanup_remote_dir() {
+  if [ -n "$REMOTE_DIR" ]; then
+    "${SSH[@]}" "sudo rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup_remote_stage EXIT
+trap cleanup_remote_dir EXIT
 
-REMOTE_STAGE="$("${SSH[@]}" 'mktemp -d /tmp/ocr-update.XXXXXX')"
-case "$REMOTE_STAGE" in
-  /tmp/ocr-update.*) ;;
-  *) echo "unexpected remote staging directory: $REMOTE_STAGE" >&2; exit 1 ;;
-esac
-case "$REMOTE_STAGE" in
-  *[!A-Za-z0-9._/-]*|*../*) echo "unsafe remote staging directory: $REMOTE_STAGE" >&2; exit 1 ;;
-esac
-
-REMOTE_TMP="$REMOTE_STAGE/ocr_server.py"
-REMOTE_BACKUP="$REMOTE_STAGE/ocr_server.py.previous"
+RAW_REMOTE_DIR="$("${SSH[@]}" 'mktemp -d /tmp/ocr-deploy.XXXXXX')"
+if [[ ! "$RAW_REMOTE_DIR" =~ ^/tmp/ocr-deploy\.[A-Za-z0-9]+$ ]]; then
+  echo "unexpected remote staging directory from mktemp: $RAW_REMOTE_DIR" >&2
+  exit 1
+fi
+REMOTE_DIR="$RAW_REMOTE_DIR"
+REMOTE_TMP="$REMOTE_DIR/ocr_server.py"
+REMOTE_BACKUP="$REMOTE_DIR/ocr_server.py.previous"
 
 "${SCP[@]}" "$SERVER_SRC" "$REMOTE:$REMOTE_TMP"
 # Verify SHA-256 and compile before install. Keep a backup inside the mktemp staging dir until systemd reports active;
 # on a failed restart restore it, and always remove the staging dir on exit.
 REMOTE_RC=0
 "${SSH[@]}" "set -eu
-  STAGE_DIR='$REMOTE_STAGE'
-  REMOTE_TMP='$REMOTE_TMP'
-  REMOTE_BACKUP='$REMOTE_BACKUP'
   EXPECTED_SHA256='$LOCAL_SHA256'
-  trap 'sudo rm -rf \"\$STAGE_DIR\"' EXIT
-  ACTUAL_SHA256=\"\$(sha256sum \"\$REMOTE_TMP\" | awk '{print \$1}')\"
+  trap \"sudo rm -rf -- '$REMOTE_DIR'\" EXIT
+  ACTUAL_SHA256=\"\$(sha256sum '$REMOTE_TMP' | awk '{print \$1}')\"
   if [ \"\$ACTUAL_SHA256\" != \"\$EXPECTED_SHA256\" ]; then
     echo \"SHA-256 mismatch for uploaded ocr_server.py: got \$ACTUAL_SHA256, expected \$EXPECTED_SHA256\" >&2
     exit 1
   fi
-  python3 -m py_compile \"\$REMOTE_TMP\"
-  sudo cp /usr/local/bin/ocr_server.py \"\$REMOTE_BACKUP\"
-  sudo install -m 755 \"\$REMOTE_TMP\" /usr/local/bin/ocr_server.py
-  rm -f \"\$REMOTE_TMP\"
+  python3 -m py_compile '$REMOTE_TMP'
+  sudo cp /usr/local/bin/ocr_server.py '$REMOTE_BACKUP'
+  sudo install -m 755 '$REMOTE_TMP' /usr/local/bin/ocr_server.py
+  rm -f '$REMOTE_TMP'
   if ! sudo systemctl restart ocr || ! systemctl is-active --quiet ocr; then
     echo 'new server did not become active; restoring previous server' >&2
-    sudo install -m 755 \"\$REMOTE_BACKUP\" /usr/local/bin/ocr_server.py
+    sudo install -m 755 '$REMOTE_BACKUP' /usr/local/bin/ocr_server.py
     sudo systemctl restart ocr || true
     exit 1
   fi
 " || REMOTE_RC=$?
-REMOTE_STAGE=""
+REMOTE_DIR=""
 if [ "$REMOTE_RC" -ne 0 ]; then
   exit "$REMOTE_RC"
 fi

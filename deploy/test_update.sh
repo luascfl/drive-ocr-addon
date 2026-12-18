@@ -26,6 +26,10 @@ EOF
 cat > "$BIN/scp" <<'EOF'
 #!/usr/bin/env bash
 printf 'scp %s\n' "$*" >> "$MOCK_LOG"
+if [ "${MOCK_SCP_FAIL:-0}" = 1 ]; then
+  echo 'simulated scp failure' >&2
+  exit 1
+fi
 src="${@: -2:1}"
 dest="${@: -1}"
 dest_path="${dest#*:}"
@@ -79,15 +83,22 @@ set -euo pipefail
 printf 'ssh %s\n' "$*" >> "$MOCK_LOG"
 remote_cmd="${@: -1}"
 case "$remote_cmd" in
-  'mktemp -d /tmp/ocr-update.XXXXXX')
-    stage="$(mktemp -d /tmp/ocr-update.XXXXXX)"
+  'mktemp -d /tmp/ocr-deploy.XXXXXX')
+    if [ -n "${MOCK_MKTEMP_OUT+x}" ]; then
+      printf '%s\n' "$MOCK_MKTEMP_OUT"
+      exit 0
+    fi
+    stage="$(mktemp -d /tmp/ocr-deploy.XXXXXX)"
     printf '%s\n' "$stage" >> "$MOCK_STAGE_RECORD"
     printf '%s\n' "$stage"
     ;;
+  "sudo rm -rf -- '"*"'")
+    PATH="$MOCK_REMOTE_BIN:$PATH" bash -c "$remote_cmd"
+    ;;
   *)
     case "$remote_cmd" in
-      *'sudo rm -rf'*) ;;
-      *) echo 'update command must remove the root-owned staging directory with sudo' >&2; exit 1 ;;
+      *'trap "sudo rm -rf --'*'EXIT'*) ;;
+      *) echo 'update command must remove the staging directory with sudo rm -rf -- in an EXIT trap' >&2; exit 1 ;;
     esac
     PATH="$MOCK_REMOTE_BIN:$PATH" bash -c "$remote_cmd"
     printf '%s\n' '{"ok":true,"version":"0.1.3","busy":false,"queued":0}' > "$MOCK_HEALTH"
@@ -135,13 +146,47 @@ grep -Fq 'Server is idle (currently 0.1.2); no changes (--check).' <<< "$OUTPUT"
 : > "$STAGE_RECORD"
 OUTPUT="$(run)"
 grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
-grep -q '^ssh .*mktemp -d /tmp/ocr-update\.XXXXXX' "$TMP/log"
+grep -q '^scp ' "$TMP/log"
+grep -q '^ssh ' "$TMP/log"
+grep -Fq 'mktemp -d /tmp/ocr-deploy.XXXXXX' "$TMP/log"
 STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
 [ -n "$STAGE_DIR" ]
-grep -Fq "$STAGE_DIR/ocr_server.py" "$TMP/log"
+grep -Fq "test@127.0.0.1:$STAGE_DIR/ocr_server.py" "$TMP/log"
+grep -Fq "$STAGE_DIR/ocr_server.py.previous" "$TMP/log"
+if grep -Eq '/tmp/ocr_server\.py(\.previous)?\.[0-9]+' "$TMP/log"; then
+  echo 'scp/ssh must never reference predictable /tmp/ocr_server.py.<digits> paths' >&2
+  exit 1
+fi
 [ ! -e "$STAGE_DIR" ]  # staging directory cleaned up on exit
 cmp "$MINI/server/ocr_server.py" "$TMP/uploaded"
 cmp "$MINI/server/ocr_server.py" "$TMP/installed.py"
+
+# 2b. Invalid mktemp output fails before scp or sudo rm -rf
+for bad_dir in '' ' /tmp/ocr-deploy.stub01' '/tmp/other.123456' '/tmp/ocr-deploy.stub01/../x' '/'; do
+  : > "$TMP/log"
+  printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+  if MOCK_MKTEMP_OUT="$bad_dir" run >/dev/null 2>&1; then
+    echo "invalid mktemp output '$bad_dir' should have failed deployment" >&2
+    exit 1
+  fi
+  if grep -q '^scp ' "$TMP/log" || grep -Fq 'sudo rm -rf' "$TMP/log"; then
+    echo "invalid mktemp output '$bad_dir' must fail before scp or sudo rm -rf" >&2
+    exit 1
+  fi
+done
+
+# 2c. SCP failure triggers local EXIT trap cleanup fallback
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+if MOCK_SCP_FAIL=1 run >/dev/null 2>&1; then
+  echo 'scp failure should have failed deployment' >&2
+  exit 1
+fi
+STAGE_DIR="$(tail -n 1 "$STAGE_RECORD")"
+[ -n "$STAGE_DIR" ]
+grep -Fq "sudo rm -rf -- '$STAGE_DIR'" "$TMP/log"
+[ ! -e "$STAGE_DIR" ]  # staging directory removed by cleanup fallback
 
 # 3. Remote SHA-256 mismatch aborts before touching /usr/local/bin/ocr_server.py
 : > "$TMP/log"
@@ -236,5 +281,4 @@ if run --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 [ ! -s "$TMP/log" ]  # version validation happens before any network action
-
-printf 'update.sh contract: dry run, check, deploy, mktemp staging, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal and version guard passed\n'
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal and version guard passed\n'
