@@ -41,6 +41,14 @@ function createHarness(options = {}) {
         build() { return card; },
       };
     },
+    newFixedFooter() {
+      const f = { primary: null, secondary: null };
+      return {
+        setPrimaryButton(b) { f.primary = b; return this; },
+        setSecondaryButton(b) { f.secondary = b; return this; },
+        f,
+      };
+    },
     newCardHeader() {
       const header = {};
       return {
@@ -50,11 +58,13 @@ function createHarness(options = {}) {
     },
     newCardSection() {
       const widgets = [];
+      let header = null;
       return {
-        setHeader() { return this; },
+        setHeader(h) { header = h; return this; },
         setCollapsible() { return this; },
         setNumUncollapsibleWidgets() { return this; },
         addWidget(w) { widgets.push(w); return this; },
+        get header() { return header; },
         widgets,
       };
     },
@@ -237,13 +247,17 @@ function testCanaryAcrossAllTextParagraphSinks() {
           getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
         };
       }
-      if (url.endsWith('/jobs/job-canary')) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
         return {
           getResponseCode: () => 200,
           getContentText: () => JSON.stringify({
-            status: 'error',
-            note: canaryNote,
-            error: canaryError,
+            jobs: {
+              'job-canary': {
+                status: 'error',
+                note: canaryNote,
+                error: canaryError,
+              },
+            },
           }),
         };
       }

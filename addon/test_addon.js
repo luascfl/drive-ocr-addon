@@ -204,6 +204,17 @@ function createHarness(options) {
       }
       fetchCalls.push({ url, params });
       if (opts.onFetch) return opts.onFetch(url, params);
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const body = JSON.parse(params.payload);
+        const jobs = {};
+        (body.jobIds || []).forEach((id) => {
+          jobs[id] = { status: 'done', action: 'replace', pages: 3, run_s: 4.2 };
+        });
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ jobs }); },
+        };
+      }
       if (params && params.method === 'post') {
         const body = JSON.parse(params.payload);
         jobCounter++;
@@ -383,7 +394,8 @@ test('Selection > 10 items shows truncation banner and runAction_ processes at m
   assert.equal(rows.length, 10);
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: twelve } });
-  assert.equal(h.fetchCalls.length, 10);
+  const startCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(startCalls.length, 10);
   assert.equal(res.notification.text, 'Started OCR for 10 PDFs.');
 });
 
