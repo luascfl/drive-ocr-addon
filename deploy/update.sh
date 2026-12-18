@@ -126,15 +126,30 @@ fi
 echo "Server is idle (currently $REMOTE_VERSION); deploying $VERSION."
 
 REMOTE="$REMOTE_USER@$IP"
-STAMP="$$"
-REMOTE_TMP="/tmp/ocr_server.py.$STAMP"
-REMOTE_BACKUP="/tmp/ocr_server.py.previous.$STAMP"
 SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 "$REMOTE")
 SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
+
+REMOTE_DIR=""
+cleanup_remote_dir() {
+  if [ -n "$REMOTE_DIR" ]; then
+    "${SSH[@]}" "sudo rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_remote_dir EXIT
+
+RAW_REMOTE_DIR="$("${SSH[@]}" 'mktemp -d /tmp/ocr-deploy.XXXXXX')"
+if [[ ! "$RAW_REMOTE_DIR" =~ ^/tmp/ocr-deploy\.[A-Za-z0-9]+$ ]]; then
+  echo "unexpected remote staging directory from mktemp: $RAW_REMOTE_DIR" >&2
+  exit 1
+fi
+REMOTE_DIR="$RAW_REMOTE_DIR"
+REMOTE_TMP="$REMOTE_DIR/ocr_server.py"
+REMOTE_BACKUP="$REMOTE_DIR/ocr_server.py.previous"
 
 "${SCP[@]}" "$SERVER_SRC" "$REMOTE:$REMOTE_TMP"
 # Compile before install. Keep a temporary backup on the VM until systemd reports active; on a failed restart restore it.
 "${SSH[@]}" "set -eu
+  trap \"sudo rm -rf -- '$REMOTE_DIR'\" EXIT
   python3 -m py_compile '$REMOTE_TMP'
   sudo cp /usr/local/bin/ocr_server.py '$REMOTE_BACKUP'
   sudo install -m 755 '$REMOTE_TMP' /usr/local/bin/ocr_server.py
@@ -143,11 +158,10 @@ SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
     echo 'new server did not become active; restoring previous server' >&2
     sudo install -m 755 '$REMOTE_BACKUP' /usr/local/bin/ocr_server.py
     sudo systemctl restart ocr || true
-    sudo rm -f '$REMOTE_BACKUP'
     exit 1
   fi
-  sudo rm -f '$REMOTE_BACKUP'
 "
+REMOTE_DIR=""
 
 STATUS="$(health)" || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
