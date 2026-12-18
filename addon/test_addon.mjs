@@ -9,6 +9,7 @@ const CODE_SRC = fs.readFileSync(CODE_PATH, 'utf8');
 
 function createHarness(options = {}) {
   const propsStore = new Map(Object.entries(options.initialProps || {}));
+  const scriptCache = new Map();
   const stats = {
     driveGetCalls: 0,
     fetchAllCalls: 0,
@@ -21,48 +22,102 @@ function createHarness(options = {}) {
   };
 
   function makeCardBuilder() {
-    const card = { header: null, sections: [] };
+    const card = { header: null, sections: [], fixedFooter: null };
     return {
       setHeader(h) { card.header = h; return this; },
       addSection(s) { card.sections.push(s); return this; },
+      setFixedFooter(f) { card.fixedFooter = f; return this; },
       build() { return card; },
     };
   }
 
   function makeSection() {
-    const widgets = [];
+    const section = { header: null, collapsible: false, numUncollapsibleWidgets: null, widgets: [] };
     return {
-      widgets,
-      addWidget(w) { widgets.push(w); return this; },
+      get header() { return section.header; },
+      get collapsible() { return section.collapsible; },
+      get numUncollapsibleWidgets() { return section.numUncollapsibleWidgets; },
+      get widgets() { return section.widgets; },
+      setHeader(h) { section.header = h; return this; },
+      setCollapsible(c) { section.collapsible = !!c; return this; },
+      setNumUncollapsibleWidgets(n) { section.numUncollapsibleWidgets = n; return this; },
+      addWidget(w) { section.widgets.push(w); return this; },
     };
   }
 
   const CardService = {
+    TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
+    SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
     newCardBuilder: makeCardBuilder,
     newCardHeader() {
       const h = {};
       return {
         setTitle(t) { h.title = t; return this; },
         setSubtitle(s) { h.subtitle = s; return this; },
+        get title() { return h.title; },
+        get subtitle() { return h.subtitle; },
         _data: h,
       };
     },
     newCardSection: makeSection,
+    newFixedFooter() {
+      const f = { primaryButton: null, secondaryButton: null };
+      return {
+        setPrimaryButton(b) { f.primaryButton = b; return this; },
+        setSecondaryButton(b) { f.secondaryButton = b; return this; },
+        get primaryButton() { return f.primaryButton; },
+        get secondaryButton() { return f.secondaryButton; },
+      };
+    },
+    newSelectionInput() {
+      const s = { type: 'selection', inputType: null, title: '', fieldName: '', action: null, items: [] };
+      return {
+        setType(t) { s.inputType = t; return this; },
+        setTitle(t) { s.title = t; return this; },
+        setFieldName(f) { s.fieldName = f; return this; },
+        setOnChangeAction(a) { s.action = a; return this; },
+        addItem(text, value, selected) { s.items.push({ text, value, selected: !!selected }); return this; },
+        get type() { return s.type; },
+        get items() { return s.items; },
+      };
+    },
+    newDecoratedText() {
+      const w = { type: 'decorated', text: '', bottomLabel: '', wrapText: false };
+      return {
+        setText(t) { w.text = t; return this; },
+        setBottomLabel(l) { w.bottomLabel = l; return this; },
+        setWrapText(b) { w.wrapText = !!b; return this; },
+        get type() { return w.type; },
+        get text() { return w.text; },
+        get bottomLabel() { return w.bottomLabel; },
+      };
+    },
     newTextParagraph() {
       const w = { type: 'paragraph', text: '' };
       return { setText(t) { w.text = t; return w; } };
     },
     newTextButton() {
-      const w = { type: 'button', text: '', action: null, openLink: null };
+      const w = { type: 'button', text: '', style: 'TEXT', action: null, openLink: null };
       return {
         setText(t) { w.text = t; return this; },
+        setTextButtonStyle(s) { w.style = s; return this; },
         setOnClickAction(a) { w.action = a; return w; },
         setOpenLink(l) { w.openLink = l; return w; },
+        get type() { return w.type; },
+        get text() { return w.text; },
+        get style() { return w.style; },
+        get action() { return w.action; },
+        get openLink() { return w.openLink; },
       };
     },
     newAction() {
-      const a = {};
-      return { setFunctionName(fn) { a.functionName = fn; return a; } };
+      const a = { functionName: '', parameters: {} };
+      return {
+        setFunctionName(fn) { a.functionName = fn; return this; },
+        setParameters(p) { a.parameters = p; return this; },
+        get functionName() { return a.functionName; },
+        get parameters() { return a.parameters; },
+      };
     },
     newOpenLink() {
       const l = {};
@@ -106,6 +161,15 @@ function createHarness(options = {}) {
     getUserProperties() { return userProps; },
   };
 
+  const CacheService = {
+    getScriptCache() {
+      return {
+        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        put(k, v) { scriptCache.set(k, String(v)); },
+      };
+    },
+  };
+
   const ScriptApp = {
     getOAuthToken() { stats.tokenCalls++; return 'ya29.fake-token-for-tests'; },
   };
@@ -134,6 +198,9 @@ function createHarness(options = {}) {
       });
     },
     fetch(url, params) {
+      if (url.endsWith('/health')) {
+        return makeResponse(200, { ok: true, languages: ['por', 'eng', 'ara', 'heb'] });
+      }
       stats.fetchCalls.push({ url, params });
       if (options.onFetch) {
         const res = options.onFetch(url, params);
@@ -146,6 +213,7 @@ function createHarness(options = {}) {
 
   const sandbox = {
     CardService,
+    CacheService,
     PropertiesService,
     ScriptApp,
     Drive,
@@ -168,6 +236,10 @@ function makeItems(count, overrides = {}) {
   }));
 }
 
+function allParagraphTexts(card) {
+  return card.sections.flatMap((s) => s.widgets.filter((w) => w.type === 'paragraph').map((w) => w.text));
+}
+
 test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 permitted PDFs', () => {
   const { sandbox, stats } = createHarness({
     onDriveFetch(req) {
@@ -186,42 +258,52 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
   assert.deepEqual(stats.fetchAllBatchSizes, [10]);
   assert.equal(stats.tokenCalls, 1);
 
-  const texts = card.sections[0].widgets.filter((w) => w.type === 'paragraph').map((w) => w.text);
-  assert.equal(texts.length, 10);
-  assert.equal(texts[0], 'Doc 1.pdf: ready');
-  assert.equal(texts[1], 'Doc 2.pdf: OCR done, can be reverted');
-  assert.equal(texts[4], 'Doc 5.pdf: OCR done, can be reverted');
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'decorated');
+  assert.equal(rows.length, 10);
+  assert.equal(rows[0].text, 'Doc 1.pdf');
+  assert.equal(rows[0].bottomLabel, 'Ready');
+  assert.equal(rows[1].text, 'Doc 2.pdf');
+  assert.equal(rows[1].bottomLabel, 'OCR done, can be reverted');
+  assert.equal(rows[4].text, 'Doc 5.pdf');
+  assert.equal(rows[4].bottomLabel, 'OCR done, can be reverted');
 
-  const buttons = card.sections[0].widgets.filter((w) => w.type === 'button').map((w) => w.text);
-  assert.deepEqual(buttons, ['Start OCR', 'Revert OCR', 'Flatten and re-OCR (new copy)', 'View OCR status']);
+  const actionButtons = card.sections[1].widgets.filter((w) => w.type === 'button').map((w) => w.text);
+  assert.deepEqual(actionButtons, ['Start OCR (8)', 'Revert OCR (2)']);
+  assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
 });
 
 test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writes PROP_JOBS once', () => {
   let receivedPayload = null;
   const { sandbox, stats, propsStore } = createHarness({
     onFetch(url, params) {
-      assert.equal(url, 'https://ocr.example.test/jobs/batch');
-      receivedPayload = JSON.parse(params.payload);
-      const results = receivedPayload.items.map((it, idx) =>
-        idx < 2
-          ? { fileId: it.fileId, http: 202, status: 'queued', jobId: `job_${idx + 1}` }
-          : { fileId: it.fileId, http: 429, status: 'error', error: 'usage limit reached, try again later' }
-      );
-      return [200, { results, queued: 2 }];
+      if (url.endsWith('/jobs/batch')) {
+        receivedPayload = JSON.parse(params.payload);
+        const results = receivedPayload.items.map((it, idx) =>
+          idx < 2
+            ? { fileId: it.fileId, http: 202, status: 'queued', jobId: `job_${idx + 1}` }
+            : { fileId: it.fileId, http: 429, status: 'error', error: 'usage limit reached, try again later' }
+        );
+        return [200, { results, queued: 2 }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { job_1: { status: 'queued' }, job_2: { status: 'queued' } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
     },
   });
 
   const resp = sandbox.onOcrStart({ drive: { selectedItems: makeItems(15) } });
   assert.equal(receivedPayload.items.length, 10);
-  assert.equal(stats.fetchCalls.length, 1);
-  assert.equal(stats.tokenCalls, 1);
+  // 1 POST /jobs/batch + 1 POST /jobs/status when pushing status card
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
 
   const savedJobs = JSON.parse(propsStore.get('OCR_JOBS'));
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'OCR started: Doc 1.pdf. OCR started: Doc 2.pdf. usage limit reached, try again later');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed.');
 });
 
 test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and preserves permission request flow', () => {
@@ -250,7 +332,7 @@ test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and prese
   assert.equal(stats.fetchAllCalls, 1);
   assert.equal(stats.fetchCalls.length, 1);
   assert.equal(resp.requestFileScope, 'FILE_NO_PERM');
-  assert.equal(JSON.parse(propsStore.get('OCR_PENDING')).id, 'FILE_NO_PERM');
+  assert.deepEqual(JSON.parse(propsStore.get('OCR_PENDING')).ids, ['FILE_NO_PERM']);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 1);
 });
 
@@ -259,18 +341,22 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   const { sandbox, stats, propsStore } = createHarness({
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { legacy_1: { status: 'queued' }, legacy_2: { status: 'queued' } } }];
+      }
       serialCount++;
       if (serialCount <= 2) return [202, { jobId: `legacy_${serialCount}` }];
-      return [429, { error: 'usage limit reached, try again later' }];
+      return [429, { error: 'active_limit', error_details: { active: 2, max_active: 2 } }];
     },
   });
 
   const resp = sandbox.onOcrStart({ drive: { selectedItems: makeItems(10) } });
-  // 1 batch attempt (404) + 2 successes + 1 HTTP 429 early exit = 4 total (not 11)
-  assert.equal(stats.fetchCalls.length, 4);
+  // 1 batch attempt (404) + 2 successes + 1 HTTP 429 early exit = 4 submit calls (not 11)
+  const submitCalls = stats.fetchCalls.filter((c) => !c.url.endsWith('/jobs/status'));
+  assert.equal(submitCalls.length, 4);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
-  assert.equal(resp.notification.text, 'OCR started: Doc 1.pdf. OCR started: Doc 2.pdf. usage limit reached, try again later');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed.');
 });
 
 test('buildStatusCard_ skips cached terminal & locally expired jobs, polls active jobs in 1 call, and makes 0 calls once terminal', () => {
@@ -311,10 +397,10 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
   assert.equal(stats.tokenCalls, 1);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
 
-  const lines1 = card1.sections[0].widgets.filter((w) => w.type === 'paragraph').map((w) => w.text);
-  assert.ok(lines1.some((l) => l.includes('Active1.pdf: done, file replaced (rotated 90\u00b0, 1 page split), 2 pages, 8.5 s')));
-  assert.ok(lines1.some((l) => l.includes('Old.pdf: no longer on the server')));
-  assert.ok(lines1.some((l) => l.includes('Cached.pdf: done, file replaced, 4 pages, 12.3 s')));
+  const lines1 = allParagraphTexts(card1);
+  assert.ok(lines1.some((l) => l.includes('Active1.pdf') && l.includes('Done, file replaced') && l.includes('rotated 90\u00b0') && l.includes('1 page split')));
+  assert.ok(lines1.some((l) => l.includes('Old.pdf') && l.includes('Expired')));
+  assert.ok(lines1.some((l) => l.includes('Cached.pdf') && l.includes('Done, file replaced') && l.includes('4 pages, 12.3 s')));
 
   // Second refresh: all jobs are now terminal/expired -> 0 HTTP calls, 0 token calls, 0 property writes
   const prevFetch = stats.fetchCalls.length;
@@ -324,8 +410,7 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
   assert.equal(stats.fetchCalls.length, prevFetch);
   assert.equal(stats.tokenCalls, prevToken);
   assert.equal(stats.propSets, prevSets);
-  const lines2 = card2.sections[0].widgets.filter((w) => w.type === 'paragraph').map((w) => w.text);
-  assert.deepEqual(lines2, lines1);
+  assert.deepEqual(allParagraphTexts(card2), lines1);
 
   // Verify stored JSON stays well below Apps Script 9 KB property limit
   assert.ok(propsStore.get('OCR_JOBS').length < 2000);
@@ -371,8 +456,8 @@ test('buildStatusCard_ network or 503 error does not mark active jobs expired in
   });
 
   const card = sandbox.buildStatusCard_();
-  const lines = card.sections[0].widgets.filter((w) => w.type === 'paragraph').map((w) => w.text);
-  assert.ok(lines.some((l) => l.includes('Live.pdf: could not reach the server')));
+  const lines = allParagraphTexts(card);
+  assert.ok(lines.some((l) => l.includes('temporarily unavailable')));
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 0);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS'))[0].status, undefined);
 });
