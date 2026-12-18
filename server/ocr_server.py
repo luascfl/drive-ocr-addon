@@ -45,7 +45,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 VERSION = "0.1.5"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
@@ -645,7 +645,13 @@ def identify(token):
     if not TOKENINFO_SEM.acquire(timeout=TOKENINFO_WAIT):
         raise AuthError(503, retry_after=5)
     try:
-        with urllib.request.urlopen(f"{TOKENINFO}?access_token={quote(token)}", timeout=10) as r:
+        req = urllib.request.Request(
+            TOKENINFO,
+            data=urlencode({"access_token": token}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
             info = json.loads(r.read())
     except urllib.error.HTTPError:
         _neg_cache_put(h, time.time())

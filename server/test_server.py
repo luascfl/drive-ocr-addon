@@ -36,6 +36,7 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 class FakeGoogle(BaseHTTPRequestHandler):
     files = {}      # id -> {meta, data}
     uploads = []    # (token, metadata, bytes)
+    tokeninfo_requests = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
 
@@ -56,12 +57,6 @@ class FakeGoogle(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path == "/tokeninfo":
-            d = self._decode(parse_qs(u.query).get("access_token", [""])[0])
-            if not d:
-                return self._reply(400, b'{"error":"invalid_token"}')
-            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
-                                                "access_type": "online"}).encode())
         d = self._decode((self.headers.get("Authorization") or "")[7:])
         if not d:
             return self._reply(401, b"{}")
@@ -126,7 +121,22 @@ class FakeGoogle(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"id": m.group(1), "headRevisionId": f["head"], "md5Checksum": hashlib.md5(pdf).hexdigest()}).encode())
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        u = urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if u.path == "/tokeninfo":
+            text = body.decode("utf-8", "replace")
+            FakeGoogle.tokeninfo_requests.append({
+                "method": "POST",
+                "path": self.path,
+                "query": u.query,
+                "content_type": self.headers.get("Content-Type", ""),
+                "body": text,
+            })
+            d = self._decode(parse_qs(text).get("access_token", [""])[0])
+            if not d:
+                return self._reply(400, b'{"error":"invalid_token"}')
+            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
+                                                "access_type": "online"}).encode())
         boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
         parts = body.split(b"--" + boundary)
         meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
@@ -183,6 +193,7 @@ class JobFlow(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
         S.IDENT_NEG_CACHE.clear()
         S.IP_LIMITER.clear()
@@ -795,27 +806,33 @@ class SlowTokenInfo(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        u = urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if u.path != "/tokeninfo":
+            return self._reply(404, b"{}")
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.tokeninfo_calls += 1
+            SlowTokenInfo.in_flight += 1
+            if SlowTokenInfo.in_flight > SlowTokenInfo.peak_in_flight:
+                SlowTokenInfo.peak_in_flight = SlowTokenInfo.in_flight
+        try:
+            if SlowTokenInfo.delay:
+                time.sleep(SlowTokenInfo.delay)
+            if SlowTokenInfo.fail_mode == "503":
+                return self._reply(200, b"not-json")  # triggers ValueError -> 503
+            text = body.decode("utf-8", "replace")
+            d = FakeGoogle._decode(parse_qs(text).get("access_token", [""])[0])
+            if not d:
+                return self._reply(400, b'{"error":"invalid_token"}')
+            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999",
+                                                "expires_in": "3500", "access_type": "online"}).encode())
+        finally:
+            with SlowTokenInfo.lock:
+                SlowTokenInfo.in_flight -= 1
+
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path == "/tokeninfo":
-            with SlowTokenInfo.lock:
-                SlowTokenInfo.tokeninfo_calls += 1
-                SlowTokenInfo.in_flight += 1
-                if SlowTokenInfo.in_flight > SlowTokenInfo.peak_in_flight:
-                    SlowTokenInfo.peak_in_flight = SlowTokenInfo.in_flight
-            try:
-                if SlowTokenInfo.delay:
-                    time.sleep(SlowTokenInfo.delay)
-                if SlowTokenInfo.fail_mode == "503":
-                    return self._reply(200, b"not-json")  # triggers ValueError -> 503
-                d = FakeGoogle._decode(parse_qs(u.query).get("access_token", [""])[0])
-                if not d:
-                    return self._reply(400, b'{"error":"invalid_token"}')
-                return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999",
-                                                    "expires_in": "3500", "access_type": "online"}).encode())
-            finally:
-                with SlowTokenInfo.lock:
-                    SlowTokenInfo.in_flight -= 1
         d = FakeGoogle._decode((self.headers.get("Authorization") or "")[7:])
         if not d:
             return self._reply(401, b"{}")
@@ -1055,6 +1072,67 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(statuses, [200] * 9)
         self.assertLessEqual(peak, 3)
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+
+class TokenInfoPostTest(unittest.TestCase):
+    """Verifies that /tokeninfo receives OAuth tokens in a POST form body with no query string."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.tokeninfo_requests = []
+        S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
+        self.logs.clear()
+
+    def test_tokeninfo_receives_post_form_body_and_empty_query_string(self):
+        token = tok("ana+1=2&3")
+        code, _ = call(self.base, "GET", "/jobs/testjob1", token=token)
+        self.assertEqual(code, 404)  # authenticated successfully, job does not exist
+        self.assertEqual(len(FakeGoogle.tokeninfo_requests), 1)
+        rec = FakeGoogle.tokeninfo_requests[0]
+        parsed = urlparse(rec["path"])
+        self.assertEqual(rec["method"], "POST")
+        self.assertEqual(parsed.path, "/tokeninfo")
+        self.assertEqual(parsed.query, "")
+        self.assertNotIn(token, parsed.query)
+        self.assertEqual(rec["content_type"], "application/x-www-form-urlencoded")
+        self.assertEqual(parse_qs(rec["body"]).get("access_token"), [token])
+
+    def test_tokeninfo_error_and_unreachable_handling_unchanged(self):
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token="ya29.invalid-token-format-xxxx")[0], 401)
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("ana", aud="999-wrong.apps.googleusercontent.com"))[0], 401)
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("ana", scope="https://www.googleapis.com/auth/drive.readonly"))[0], 401)
+        old = S.TOKENINFO
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("bia"))[0], 503)
+        finally:
+            S.TOKENINFO = old
 
 
 if __name__ == "__main__":
