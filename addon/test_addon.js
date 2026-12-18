@@ -113,10 +113,12 @@ function createHarness(options) {
       };
     },
     newAction() {
-      const a = { functionName: '' };
+      const a = { functionName: '', parameters: {} };
       return {
         setFunctionName(fn) { a.functionName = fn; return this; },
+        setParameters(p) { a.parameters = p; return this; },
         get functionName() { return a.functionName; },
+        get parameters() { return a.parameters; },
       };
     },
     newOpenLink() {
@@ -489,7 +491,7 @@ test('View OCR status footer action navigates to buildStatusCard_ without regres
   const res = h.ctx.onOcrStatus();
   assert.equal(res.navigation.op, 'pushCard');
   assert.equal(res.navigation.card.header.title, 'OCR status');
-  assert.match(res.navigation.card.sections[0].widgets[0].text, /Report\.pdf: done, file replaced/);
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /Report\.pdf.*Done, file replaced/);
 });
 
 test('HTML special characters in file names are escaped in card widgets', () => {

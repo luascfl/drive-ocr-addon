@@ -167,6 +167,16 @@ def call(base, method, path, body=None, token=None):
         return e.code, json.loads(e.read() or b"{}")
 
 
+_WORKER_STARTED = False
+
+
+def _ensure_worker():
+    global _WORKER_STARTED
+    if not _WORKER_STARTED:
+        S.start_worker()
+        _WORKER_STARTED = True
+
+
 @unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
 class JobFlow(unittest.TestCase):
     @classmethod
@@ -182,7 +192,7 @@ class JobFlow(unittest.TestCase):
         S.INSTALLED_LANGS = None
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
-        S.start_worker()
+        _ensure_worker()
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
@@ -1730,6 +1740,180 @@ class LanguageSupport(unittest.TestCase):
         self.assertEqual(code, 400, body)
         code, body = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_LANG_02", "lang": "por+fra"}, token=t)
         self.assertEqual(code, 400, body)
+
+
+class StructuredErrorTests(unittest.TestCase):
+    """Tests for structured error_details, 429 quota differentiation, and privacy invariants (no external OCR binaries needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = {
+            "TOKEN": S.TOKEN,
+            "ALLOWED_AUD": S.ALLOWED_AUD,
+            "TOKENINFO": S.TOKENINFO,
+            "DRIVE_API": S.DRIVE_API,
+            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
+            "log": S.log,
+            "MAX_PAGES": S.MAX_PAGES,
+            "MAX_BYTES": S.MAX_BYTES,
+            "USER_ACTIVE_MAX": S.USER_ACTIVE_MAX,
+            "USER_DAILY_MAX": S.USER_DAILY_MAX,
+            "run": S.run,
+        }
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        _ensure_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        for k, v in cls._saved.items():
+            setattr(S, k, v)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.JOBS.clear()
+        S.MAX_PAGES = self._saved["MAX_PAGES"]
+        S.MAX_BYTES = self._saved["MAX_BYTES"]
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.run = self._saved["run"]
+        self.logs.clear()
+
+    def tearDown(self):
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+        S.MAX_PAGES = self._saved["MAX_PAGES"]
+        S.MAX_BYTES = self._saved["MAX_BYTES"]
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.run = self._saved["run"]
+
+    def add(self, fid, data=b"%PDF-1.4\n%%EOF\n", **meta):
+        m = {"id": fid, "name": "Scan_livro.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+
+    def submit(self, token, fid, **extra):
+        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+    def wait(self, jid, token, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_too_many_pages_returns_error_details_with_active_limit(self):
+        self.add("FILE_PAGES_01")
+        t = tok("ana")
+        for limit, pages in ((60, 74), (100, 120)):
+            S.MAX_PAGES = limit
+            S.run = lambda cmd, _p=pages, **kw: subprocess.CompletedProcess(cmd, 0, stdout=f"Encrypted:      no\nPages:          {_p}\n", stderr="")
+            code, body = self.submit(t, "FILE_PAGES_01")
+            self.assertEqual(code, 202)
+            st = self.wait(body["jobId"], t)
+            self.assertEqual(st["status"], "error")
+            self.assertEqual(st["error"], "too_many_pages")
+            self.assertEqual(st["error_details"], {"pages": pages, "max_pages": limit})
+
+    def test_too_large_via_metadata_and_download_returns_error_details(self):
+        t = tok("ana")
+        # 1) Metadata check in process_job
+        S.MAX_BYTES = 50 * 1024 * 1024
+        self.add("FILE_BIG_META_01", size=str(62 * 1024 * 1024))
+        code, body = self.submit(t, "FILE_BIG_META_01")
+        self.assertEqual(code, 202)
+        st = self.wait(body["jobId"], t)
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["error"], "too_large")
+        self.assertEqual(st["error_details"], {"size_mb": 62.0, "max_mb": 50})
+
+        # 2) Streaming download check in drive_download when metadata underreports size
+        S.MAX_BYTES = 1 * 1024 * 1024
+        big_data = b"%PDF-1.4\n" + (b"0" * (1536 * 1024))  # 1.5 MB
+        self.add("FILE_BIG_DL_01", data=big_data, size="100")
+        code, body = self.submit(t, "FILE_BIG_DL_01")
+        self.assertEqual(code, 202)
+        st = self.wait(body["jobId"], t)
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["error"], "too_large")
+        self.assertEqual(st["error_details"], {"size_mb": 1.5, "max_mb": 1})
+
+    def test_429_distinguishes_active_limit_and_daily_limit(self):
+        S.MAX_PAGES = 60
+        S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
+        self.add("FILE_QUOTA_01")
+        ana = tok("ana")
+        FakeGoogle.gate = threading.Event()
+        ids = []
+        for _ in range(S.USER_ACTIVE_MAX):
+            c, r = self.submit(ana, "FILE_QUOTA_01")
+            self.assertEqual(c, 202)
+            ids.append(r["jobId"])
+
+        # Third concurrent job hits active_limit
+        c, r = self.submit(ana, "FILE_QUOTA_01")
+        self.assertEqual(c, 429)
+        self.assertEqual(r["error"], "active_limit")
+        self.assertEqual(r["error_details"], {"active": 2, "max_active": 2})
+
+        # Let active jobs finish, then hit daily_limit
+        FakeGoogle.gate.set()
+        for jid in ids:
+            self.wait(jid, ana)
+        S.USER_DAILY_MAX = 2
+        c, r = self.submit(ana, "FILE_QUOTA_01")
+        self.assertEqual(c, 429)
+        self.assertEqual(r["error"], "daily_limit")
+        self.assertEqual(r["error_details"], {"used": 2, "max_daily": 2})
+
+    def test_structured_errors_and_logs_never_leak_pii_or_tokens(self):
+        S.MAX_PAGES = 60
+        S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
+        self.add("SECRET_FILE_ID_999", name="Salario_Confidencial_Joao.pdf")
+        t = tok("joao_silva")
+        S.USER_DAILY_MAX = 1
+        c1, r1 = self.submit(t, "SECRET_FILE_ID_999")
+        self.assertEqual(c1, 202)
+        st = self.wait(r1["jobId"], t)
+        self.assertEqual(st["error"], "too_many_pages")
+        c2, r2 = self.submit(t, "SECRET_FILE_ID_999")
+        self.assertEqual(c2, 429)
+        self.assertEqual(r2["error"], "daily_limit")
+
+        combined = json.dumps(st) + json.dumps(r2) + json.dumps(self.logs)
+        for secret in (t, "Salario_Confidencial_Joao", "SECRET_FILE_ID_999", "perm_joao_silva", "joao_silva"):
+            self.assertNotIn(secret, combined)
+        self.assertIsNone(S.JOBS[r1["jobId"]]["_token"])
+
+    def test_non_detail_errors_omit_error_details(self):
+        t = tok("ana")
+        self.add("FILE_NOTPDF_01", mimeType="text/plain")
+        st1 = self.wait(self.submit(t, "FILE_NOTPDF_01")[1]["jobId"], t)
+        self.assertEqual((st1["status"], st1["error"]), ("error", "not_pdf"))
+        self.assertNotIn("error_details", st1)
+
+        self.add("FILE_NOPARENTS_01", parents=None)
+        st2 = self.wait(self.submit(t, "FILE_NOPARENTS_01", action="flatten")[1]["jobId"], t)
+        self.assertEqual((st2["status"], st2["error"]), ("error", "no_parents"))
+        self.assertNotIn("error_details", st2)
 
 
 if __name__ == "__main__":
