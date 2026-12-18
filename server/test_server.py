@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -36,6 +37,8 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 class FakeGoogle(BaseHTTPRequestHandler):
     files = {}      # id -> {meta, data}
     uploads = []    # (token, metadata, bytes)
+    pins = []       # (revision, keep)
+    requests = []   # (method, raw_path)
     tokeninfo_requests = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
@@ -56,6 +59,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return m.groups() if m else None
 
     def do_GET(self):
+        FakeGoogle.requests.append(("GET", self.path))
         u = urlparse(self.path)
         d = self._decode((self.headers.get("Authorization") or "")[7:])
         if not d:
@@ -85,6 +89,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return self._reply(200, json.dumps(meta).encode())
 
     def do_PATCH(self):
+        FakeGoogle.requests.append(("PATCH", self.path))
         body = self.rfile.read(int(self.headers["Content-Length"]))
         path = urlparse(self.path).path
         m = re.match(r"/drive/v3/files/([^/?]+)/revisions/([^/?]+)", path)
@@ -121,6 +126,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"id": m.group(1), "headRevisionId": f["head"], "md5Checksum": hashlib.md5(pdf).hexdigest()}).encode())
 
     def do_POST(self):
+        FakeGoogle.requests.append(("POST", self.path))
         u = urlparse(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if u.path == "/tokeninfo":
@@ -193,6 +199,7 @@ class JobFlow(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
         S.IDENT_NEG_CACHE.clear()
@@ -1103,6 +1110,7 @@ class TokenInfoPostTest(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
         S.IDENT_NEG_CACHE.clear()
@@ -1133,6 +1141,192 @@ class TokenInfoPostTest(unittest.TestCase):
             self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("bia"))[0], 503)
         finally:
             S.TOKENINFO = old
+
+
+class RevisionValidationTest(unittest.TestCase):
+    """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
+
+    SHARED_PDF = b"%PDF-1.4\n%shared ocr pdf\n"
+    ORIG_PDF = b"%PDF-1.4\n%original pdf\n"
+    CANARY_PDF = b"%PDF-1.4\n%secret canary pdf\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        S.start_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        self.logs.clear()
+
+    def _add(self, fid, data, head="rev1", revisions=None, props=None):
+        FakeGoogle.files[fid] = {
+            "meta": {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))},
+            "data": data,
+            "revisions": dict(revisions or {head: data}),
+            "head": head,
+            "pinned": set(),
+            "props": dict(props or {}),
+        }
+
+    def _wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_revert_rejects_traversal_and_malformed_revision_ids(self):
+        malicious_revs = (
+            "../../canaryTargetFileId123",
+            "../canaryTargetFileId123",
+            ".",
+            "..",
+            "rev1/extra",
+            "rev1\\extra",
+            "rev1?alt=media",
+            "rev1#frag",
+            "rev1%2f..",
+            "rev1\n",
+        )
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for bad_rev in malicious_revs:
+            with self.subTest(bad_rev=bad_rev):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("canaryTargetFileId123", self.CANARY_PDF)
+                self._add("sharedFileId123456", self.SHARED_PDF, head="rev2",
+                          revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
+                          props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"))
+                for method, raw_path in FakeGoogle.requests:
+                    norm = posixpath.normpath(urlparse(raw_path).path)
+                    self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+                    if method in ("GET", "PATCH"):
+                        self.assertNotIn("/revisions/", raw_path)
+                self.assertEqual(FakeGoogle.uploads, [])
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.SHARED_PDF)
+
+    def test_revert_accepts_valid_drive_revision_ids(self):
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for rev_id in ("1", "42", "0B_abc-123", "rev2"):
+            with self.subTest(rev_id=rev_id):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("sharedFileId123456", self.SHARED_PDF, head="head1",
+                          revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
+                          props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
+                FakeGoogle.files["sharedFileId123456"]["pinned"].add(rev_id)
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["action"]), ("done", "revert"), st)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.ORIG_PDF)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["props"], {})
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["pinned"], set())
+
+    def test_replace_skips_unpinning_malformed_old_prev_revision(self):
+        self._add("canaryTargetFileId123", self.CANARY_PDF)
+        self._add("sharedFileId123456", self.ORIG_PDF, head="rev1",
+                  revisions={"rev1": self.ORIG_PDF},
+                  props={"ocrPrevRev": "../../canaryTargetFileId123"})
+        old_ocr_pdf = S.ocr_pdf
+
+        def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as f:
+                f.write(self.SHARED_PDF)
+            return out, 1, [], "overlay", 0
+
+        S.ocr_pdf = fake_ocr_pdf
+        try:
+            t = tok("ana")
+            code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "replace"}, token=t)
+            self.assertEqual(code, 202)
+            st = self._wait(r["jobId"], t)
+        finally:
+            S.ocr_pdf = old_ocr_pdf
+        self.assertEqual(st["status"], "done", st)
+        self.assertEqual(FakeGoogle.pins, [("rev1", True)])
+        for _, raw_path in FakeGoogle.requests:
+            norm = posixpath.normpath(urlparse(raw_path).path)
+            self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+            self.assertNotIn("canaryTargetFileId123", raw_path)
+
+    def test_drive_helpers_reject_invalid_revision_ids_directly(self):
+        t = tok("ana")
+        dest = os.path.join(self.tmp, "dl.pdf")
+        for bad_rev in ("../../canaryTargetFileId123", ".", "..", "", "rev1/foo", "rev1\\foo", "rev1?x=1", "rev1\n"):
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_download("sharedFileId123456", t, dest, revision=bad_rev)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_revision_pin("sharedFileId123456", bad_rev, t, False)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+        with self.assertRaises(S.JobError) as ctx:
+            S.drive_revision_pin("sharedFileId123456", None, t, False)
+        self.assertEqual(ctx.exception.code, "revision_unavailable")
+        self.assertEqual(FakeGoogle.requests, [])
+
+    def test_drive_urls_percent_encode_slashes_in_path_segments(self):
+        t = tok("ana")
+        pdf_path = os.path.join(self.tmp, "upload.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(self.ORIG_PDF)
+        for fn in (
+            lambda: S.drive_meta("dir/file123456", t),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf")),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf"), revision="rev1"),
+            lambda: S.drive_replace("dir/file123456", pdf_path, t, {}),
+            lambda: S.drive_revision_pin("dir/file123456", "rev1", t, True),
+        ):
+            FakeGoogle.requests.clear()
+            with self.assertRaises(S.JobError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "drive_not_found")
+            self.assertEqual(len(FakeGoogle.requests), 1)
+            raw_path = FakeGoogle.requests[0][1]
+            self.assertIn("dir%2Ffile123456", raw_path)
+            self.assertNotIn("dir/file123456", raw_path)
 
 
 if __name__ == "__main__":

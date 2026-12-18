@@ -63,6 +63,7 @@ DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/up
 JOB_TTL = 3600
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
+REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -517,14 +518,20 @@ def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
         raise JobError("drive_unreachable")
 
 
+def valid_revision_id(revision):
+    return isinstance(revision, str) and bool(REV_RE.fullmatch(revision)) and revision not in (".", "..")
+
+
 def drive_meta(file_id, token):
-    url = f"{DRIVE_API}/files/{quote(file_id)}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
     with _drive(url, token) as r:
         return json.loads(r.read())
 
 
 def drive_download(file_id, token, dest, revision=None):
-    path = f"/files/{quote(file_id)}/revisions/{quote(revision)}" if revision else f"/files/{quote(file_id)}"
+    if revision is not None and not valid_revision_id(revision):
+        raise JobError("revision_unavailable")
+    path = f"/files/{quote(file_id, safe='')}/revisions/{quote(revision, safe='')}" if revision else f"/files/{quote(file_id, safe='')}"
     url = f"{DRIVE_API}{path}?alt=media&supportsAllDrives=true"
     total = 0
     with _drive(url, token, timeout=300) as r, open(dest, "wb") as f:
@@ -560,14 +567,16 @@ def drive_replace(file_id, path, token, app_properties):
     meta = json.dumps({"appProperties": app_properties}).encode()
     body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
             + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
-    url = f"{DRIVE_UPLOAD}/files/{quote(file_id)}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
+    url = f"{DRIVE_UPLOAD}/files/{quote(file_id, safe='')}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
     with _drive(url, token, method="PATCH", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
         return json.loads(r.read()), len(pdf)
 
 
 def drive_revision_pin(file_id, revision, token, keep):
     """Marks a revision keepForever (or not). Needed so the original outlives Drive's purge of old versions."""
-    url = f"{DRIVE_API}/files/{quote(file_id)}/revisions/{quote(revision)}?fields=id,keepForever"
+    if not valid_revision_id(revision):
+        raise JobError("revision_unavailable")
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}/revisions/{quote(revision, safe='')}?fields=id,keepForever"
     with _drive(url, token, method="PATCH", data=json.dumps({"keepForever": bool(keep)}).encode(),
                 headers={"Content-Type": "application/json"}) as r:
         return json.loads(r.read())
@@ -694,6 +703,8 @@ def revert_job(job, meta, token, work):
     prev = props.get("ocrPrevRev")
     if not prev:
         raise JobError("nothing_to_revert")
+    if not valid_revision_id(prev):
+        raise JobError("revision_unavailable")
     if props.get("ocrMd5") != meta.get("md5Checksum"):
         raise JobError("file_changed")
     dest = os.path.join(work, "prev.pdf")
@@ -765,7 +776,7 @@ def process_job(job):
             if fresh.get("md5Checksum") != meta.get("md5Checksum"):
                 raise JobError("file_changed")  # someone edited the file while it was being processed
             prev_rev = fresh.get("headRevisionId")
-            if not prev_rev:
+            if not valid_revision_id(prev_rev):
                 raise JobError("revision_unavailable")
             try:
                 # pin the original revision so Revert still works after Drive's ~30-day purge of old versions
@@ -786,7 +797,7 @@ def process_job(job):
             if replaced.get("id") != job["_file_id"]:
                 raise JobError("replace_failed")
             old_prev = (fresh.get("appProperties") or {}).get("ocrPrevRev")
-            if old_prev and old_prev != prev_rev:  # an earlier OCR of this file left its original pinned
+            if valid_revision_id(old_prev) and old_prev != prev_rev:  # an earlier OCR of this file left its original pinned
                 try:
                     drive_revision_pin(job["_file_id"], old_prev, token, False)
                 except JobError:
