@@ -56,6 +56,7 @@ OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orien
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
+CHUNK_SIZE = 65536
 JOB_TTL = 3600
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
@@ -416,6 +417,38 @@ def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
         raise JobError("drive_unreachable")
 
 
+def _file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK_SIZE):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _drive_multipart(url, token, method, metadata, path):
+    boundary = secrets.token_hex(16)
+    b = boundary.encode()
+    meta = json.dumps(metadata).encode()
+    prefix = (b"--" + b + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta
+              + b"\r\n--" + b + b"\r\nContent-Type: application/pdf\r\n\r\n")
+    suffix = b"\r\n--" + b + b"--"
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+
+        def body():
+            yield prefix
+            while chunk := f.read(CHUNK_SIZE):
+                yield chunk
+            yield suffix
+
+        headers = {
+            "Content-Type": "multipart/related; boundary=" + boundary,
+            "Content-Length": str(len(prefix) + size + len(suffix)),
+        }
+        with _drive(url, token, method=method, data=body(), headers=headers, timeout=300) as r:
+            return json.loads(r.read()), size
+
+
 def drive_meta(file_id, token):
     url = f"{DRIVE_API}/files/{quote(file_id)}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
     with _drive(url, token) as r:
@@ -428,7 +461,7 @@ def drive_download(file_id, token, dest, revision=None):
     total = 0
     with _drive(url, token, timeout=300) as r, open(dest, "wb") as f:
         while True:
-            chunk = r.read(65536)
+            chunk = r.read(CHUNK_SIZE)
             if not chunk:
                 break
             total += len(chunk)
@@ -439,29 +472,15 @@ def drive_download(file_id, token, dest, revision=None):
 
 
 def drive_upload(name, parents, path, token):
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"name": name, "parents": parents, "mimeType": "application/pdf"}).encode()
-    with open(path, "rb") as f:
-        pdf = f.read()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files?uploadType=multipart&fields=id,parents&supportsAllDrives=true"
-    with _drive(url, token, method="POST", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "POST", {"name": name, "parents": parents, "mimeType": "application/pdf"}, path)
 
 
 def drive_replace(file_id, path, token, app_properties):
     """Replaces the content of an existing file (same id, name and parents) and sets its appProperties (None deletes
     a key). One multipart call, so content and properties change together."""
-    with open(path, "rb") as f:
-        pdf = f.read()
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"appProperties": app_properties}).encode()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files/{quote(file_id)}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
-    with _drive(url, token, method="PATCH", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "PATCH", {"appProperties": app_properties}, path)
 
 
 def drive_revision_pin(file_id, revision, token, keep):
@@ -607,8 +626,7 @@ def process_job(job):
                 drive_revision_pin(job["_file_id"], prev_rev, token, True)
             except JobError as e:
                 raise JobError("revision_unavailable") from e  # never replace what cannot be restored
-            with open(out, "rb") as f:
-                new_md5 = hashlib.md5(f.read()).hexdigest()
+            new_md5 = _file_md5(out)
             props = {"ocrPrevRev": prev_rev, "ocrMd5": new_md5, "ocrAt": time.strftime("%Y-%m-%d")}
             try:
                 replaced, size_out = drive_replace(job["_file_id"], out, token, props)
@@ -701,6 +719,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_file(self, code, f, size, ctype="application/pdf", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        shutil.copyfileobj(f, self.wfile, CHUNK_SIZE)
+
     def _json(self, code, obj, extra=None):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode(), extra=extra)
 
@@ -775,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
             remaining = size
             with open(src, "wb") as f:
                 while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
+                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
                     if not chunk:
                         break
                     f.write(chunk)
@@ -783,11 +810,12 @@ class Handler(BaseHTTPRequestHandler):
             if remaining:
                 return self._json(400, {"error": "incomplete body"})
             out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
-            data = open(out, "rb").read()
-            total = round(time.time() - t0, 2)
-            log(ev="ok", bytes_in=size, bytes_out=len(data), pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
-                ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
-            self._send(200, data, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
+            with open(out, "rb") as f:
+                out_size = os.fstat(f.fileno()).st_size
+                total = round(time.time() - t0, 2)
+                log(ev="ok", bytes_in=size, bytes_out=out_size, pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
+                    ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
+                self._send_file(200, f, out_size, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
         except ValueError as e:
             log(ev="rejected", reason=str(e)[:80])
             self._json(422, {"error": str(e)})
