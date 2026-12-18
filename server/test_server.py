@@ -2,9 +2,12 @@
 
 Run: python3 -m unittest server.test_server -v   (needs tesseract, poppler-utils and ImageMagick `convert`)
 """
+import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -35,6 +38,9 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 class FakeGoogle(BaseHTTPRequestHandler):
     files = {}      # id -> {meta, data}
     uploads = []    # (token, metadata, bytes)
+    pins = []       # (revision, keep)
+    requests = []   # (method, raw_path)
+    tokeninfo_requests = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
 
@@ -54,13 +60,8 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return m.groups() if m else None
 
     def do_GET(self):
+        FakeGoogle.requests.append(("GET", self.path))
         u = urlparse(self.path)
-        if u.path == "/tokeninfo":
-            d = self._decode(parse_qs(u.query).get("access_token", [""])[0])
-            if not d:
-                return self._reply(400, b'{"error":"invalid_token"}')
-            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
-                                                "access_type": "online"}).encode())
         d = self._decode((self.headers.get("Authorization") or "")[7:])
         if not d:
             return self._reply(401, b"{}")
@@ -89,6 +90,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
         return self._reply(200, json.dumps(meta).encode())
 
     def do_PATCH(self):
+        FakeGoogle.requests.append(("PATCH", self.path))
         body = self.rfile.read(int(self.headers["Content-Length"]))
         path = urlparse(self.path).path
         m = re.match(r"/drive/v3/files/([^/?]+)/revisions/([^/?]+)", path)
@@ -125,7 +127,23 @@ class FakeGoogle(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"id": m.group(1), "headRevisionId": f["head"], "md5Checksum": hashlib.md5(pdf).hexdigest()}).encode())
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        FakeGoogle.requests.append(("POST", self.path))
+        u = urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if u.path == "/tokeninfo":
+            text = body.decode("utf-8", "replace")
+            FakeGoogle.tokeninfo_requests.append({
+                "method": "POST",
+                "path": self.path,
+                "query": u.query,
+                "content_type": self.headers.get("Content-Type", ""),
+                "body": text,
+            })
+            d = self._decode(parse_qs(text).get("access_token", [""])[0])
+            if not d:
+                return self._reply(400, b'{"error":"invalid_token"}')
+            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
+                                                "access_type": "online"}).encode())
         boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
         parts = body.split(b"--" + boundary)
         meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
@@ -182,7 +200,11 @@ class JobFlow(unittest.TestCase):
     def setUp(self):
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
         S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
         S.USER_JOBS.clear()
         S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
         self.logs.clear()
@@ -947,6 +969,540 @@ class JobFlow(unittest.TestCase):
         finally:
             S.page_sizes = orig_sizes
             S.detect_rotation = orig_rot
+
+
+class SlowTokenInfo(BaseHTTPRequestHandler):
+    delay = 0.0
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    tokeninfo_calls = 0
+    fail_mode = None  # None, "503"
+
+    def log_message(self, *a):
+        pass
+
+    def _reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if u.path != "/tokeninfo":
+            return self._reply(404, b"{}")
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.tokeninfo_calls += 1
+            SlowTokenInfo.in_flight += 1
+            if SlowTokenInfo.in_flight > SlowTokenInfo.peak_in_flight:
+                SlowTokenInfo.peak_in_flight = SlowTokenInfo.in_flight
+        try:
+            if SlowTokenInfo.delay:
+                time.sleep(SlowTokenInfo.delay)
+            if SlowTokenInfo.fail_mode == "503":
+                return self._reply(200, b"not-json")  # triggers ValueError -> 503
+            text = body.decode("utf-8", "replace")
+            d = FakeGoogle._decode(parse_qs(text).get("access_token", [""])[0])
+            if not d:
+                return self._reply(400, b'{"error":"invalid_token"}')
+            return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999",
+                                                "expires_in": "3500", "access_type": "online"}).encode())
+        finally:
+            with SlowTokenInfo.lock:
+                SlowTokenInfo.in_flight -= 1
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        d = FakeGoogle._decode((self.headers.get("Authorization") or "")[7:])
+        if not d:
+            return self._reply(401, b"{}")
+        if u.path == "/drive/v3/about":
+            return self._reply(200, json.dumps({"user": {"permissionId": "perm_" + d[0]}}).encode())
+        return self._reply(404, b"{}")
+
+
+class ConcurrencyAndRateLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.orig_state = (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        )
+        cls.mock_google = ThreadingHTTPServer(("127.0.0.1", 0), SlowTokenInfo)
+        threading.Thread(target=cls.mock_google.serve_forever, daemon=True).start()
+        gport = cls.mock_google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{gport}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{gport}/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=10.0)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.port = cls.srv.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.mock_google.shutdown()
+        cls.mock_google.server_close()
+        (
+            S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+        ) = cls.orig_state
+
+    def setUp(self):
+        with SlowTokenInfo.lock:
+            SlowTokenInfo.delay = 0.0
+            SlowTokenInfo.in_flight = 0
+            SlowTokenInfo.peak_in_flight = 0
+            SlowTokenInfo.tokeninfo_calls = 0
+            SlowTokenInfo.fail_mode = None
+        S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.JOBS.clear()
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IDENT_CACHE_MAX = 1024
+        S.IDENT_NEG_CACHE_MAX = 1024
+        S.IDENT_NEG_TTL = 30
+        S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
+        self.logs.clear()
+
+    def _request(self, method, path, headers=None, timeout=10.0):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), json.loads(raw or b"{}")
+        finally:
+            conn.close()
+
+    def test_extract_client_ip_trusts_xff_only_from_loopback(self):
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, 203.0.113.5"), "203.0.113.5")
+        self.assertEqual(S.extract_client_ip("::1", "198.51.100.1, 203.0.113.9, 127.0.0.1"), "203.0.113.9")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "198.51.100.1, not-an-ip"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", "127.0.0.1, ::1"), "127.0.0.1")
+        self.assertEqual(S.extract_client_ip("127.0.0.1", ""), "127.0.0.1")
+        # Non-loopback peer must ignore X-Forwarded-For to prevent spoofing
+        self.assertEqual(S.extract_client_ip("203.0.113.7", "198.51.100.1"), "203.0.113.7")
+
+    def test_ip_rate_limiter_enforces_burst_refill_and_cap(self):
+        limiter = S.IPRateLimiter(burst=3, rate=10.0, max_entries=5)
+        for _ in range(3):
+            ok, retry = limiter.allow("203.0.113.1")
+            self.assertTrue(ok)
+            self.assertEqual(retry, 0)
+        ok, retry = limiter.allow("203.0.113.1")
+        self.assertFalse(ok)
+        self.assertGreaterEqual(retry, 1)
+        # Different IP has its own bucket
+        self.assertTrue(limiter.allow("203.0.113.2")[0])
+        # Wait for refill
+        time.sleep(0.15)
+        self.assertTrue(limiter.allow("203.0.113.1")[0])
+        # Bounded table size under high-cardinality IPs
+        for i in range(20):
+            limiter.allow(f"198.51.100.{i}")
+        self.assertLessEqual(len(limiter), 5)
+
+    def test_negative_cache_avoids_repeated_tokeninfo_and_skips_503(self):
+        bad_token = "invalid-token-repeat-0001"
+        code1, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        code2, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        self.assertEqual((code1, code2), (401, 401))
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+
+        # Transient 503 must not be negatively cached
+        SlowTokenInfo.fail_mode = "503"
+        transient_token = "invalid-token-repeat-0002"
+        code3, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code3, 503)
+        SlowTokenInfo.fail_mode = None
+        code4, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {transient_token}"})
+        self.assertEqual(code4, 401)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 3)
+
+    def test_ident_and_negative_cache_size_caps(self):
+        S.IDENT_CACHE_MAX = 4
+        S.IDENT_NEG_CACHE_MAX = 4
+        now = time.time()
+        for i in range(10):
+            S._ident_cache_put(f"pos_{i}", f"user_{i}", now + 300, now)
+            S._neg_cache_put(f"neg_{i}", now)
+        self.assertLessEqual(len(S.IDENT_CACHE), 4)
+        self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
+
+    def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
+        # Prime a valid cached user and job before the burst
+        valid_token = tok("legit")
+        user_key = S.identify(valid_token)
+        S.JOBS["validjob01"] = {"id": "validjob01", "status": "queued", "created": time.time(), "_user": user_key}
+
+        SlowTokenInfo.delay = 1.5
+        SlowTokenInfo.tokeninfo_calls = 0
+        SlowTokenInfo.peak_in_flight = 0
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.25
+        S.IP_LIMITER = S.IPRateLimiter(burst=8, rate=0.5, max_entries=1024)
+
+        def send_invalid(idx):
+            token = f"invalid-token-canary-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            futs = [pool.submit(send_invalid, i) for i in range(1, 21)]
+            # Wait briefly so the semaphore is saturated, then verify /health and cached valid-token responsiveness
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            h_code, _, h_body = self._request("GET", "/health", timeout=2.0)
+            j_code, _, j_body = self._request("GET", "/jobs/validjob01", {"Authorization": f"Bearer {valid_token}"}, timeout=2.0)
+            elapsed = time.monotonic() - t0
+            results = [f.result() for f in futs]
+
+        self.assertEqual(h_code, 200)
+        self.assertTrue(h_body.get("ok"))
+        self.assertEqual(j_code, 200)
+        self.assertEqual(j_body.get("status"), "queued")
+        self.assertLess(elapsed, 1.0)
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 4)
+        self.assertIn(429, codes)
+        self.assertIn(503, codes)
+        for code, headers, _ in results:
+            if code in (429, 503):
+                self.assertIn("Retry-After", headers)
+        # Privacy: no raw tokens or client IPs in logs
+        dumped = json.dumps(self.logs)
+        self.assertNotIn("invalid-token-canary-", dumped)
+        self.assertNotIn("127.0.0.1", dumped)
+
+    def test_distinct_xff_ips_trigger_tokeninfo_semaphore_503(self):
+        SlowTokenInfo.delay = 1.0
+        S.TOKENINFO_SEM = threading.Semaphore(3)
+        S.TOKENINFO_WAIT = 0.2
+
+        def send_from_ip(idx):
+            token = f"invalid-token-unique-{idx:04d}"
+            return self._request("GET", "/jobs/testjob01", {
+                "Authorization": f"Bearer {token}",
+                "X-Forwarded-For": f"203.0.113.{idx}",
+            }, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send_from_ip, range(1, 11)))
+
+        codes = [r[0] for r in results]
+        self.assertLessEqual(SlowTokenInfo.peak_in_flight, 3)
+        self.assertGreaterEqual(codes.count(503), 1)
+        for code, headers, _ in results:
+            if code == 503:
+                self.assertIn("Retry-After", headers)
+
+    def test_bounded_http_server_caps_workers_and_sets_socket_timeout(self):
+        seen_timeouts = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        class ProbeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                nonlocal active, peak
+                with lock:
+                    seen_timeouts.append(self.connection.gettimeout())
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.15)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                finally:
+                    with lock:
+                        active -= 1
+
+        srv = S.BoundedHTTPServer(("127.0.0.1", 0), ProbeHandler, max_workers=3, socket_timeout=7.5)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def hit(_):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5.0)
+                try:
+                    conn.request("GET", "/")
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+                statuses = list(pool.map(hit, range(9)))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(statuses, [200] * 9)
+        self.assertLessEqual(peak, 3)
+        self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+
+class TokenInfoPostTest(unittest.TestCase):
+    """Verifies that /tokeninfo receives OAuth tokens in a POST form body with no query string."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
+        S.IDENT_CACHE.clear()
+        S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
+        self.logs.clear()
+
+    def test_tokeninfo_receives_post_form_body_and_empty_query_string(self):
+        token = tok("ana+1=2&3")
+        code, _ = call(self.base, "GET", "/jobs/testjob1", token=token)
+        self.assertEqual(code, 404)  # authenticated successfully, job does not exist
+        self.assertEqual(len(FakeGoogle.tokeninfo_requests), 1)
+        rec = FakeGoogle.tokeninfo_requests[0]
+        parsed = urlparse(rec["path"])
+        self.assertEqual(rec["method"], "POST")
+        self.assertEqual(parsed.path, "/tokeninfo")
+        self.assertEqual(parsed.query, "")
+        self.assertNotIn(token, parsed.query)
+        self.assertEqual(rec["content_type"], "application/x-www-form-urlencoded")
+        self.assertEqual(parse_qs(rec["body"]).get("access_token"), [token])
+
+    def test_tokeninfo_error_and_unreachable_handling_unchanged(self):
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token="ya29.invalid-token-format-xxxx")[0], 401)
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("ana", aud="999-wrong.apps.googleusercontent.com"))[0], 401)
+        self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("ana", scope="https://www.googleapis.com/auth/drive.readonly"))[0], 401)
+        old = S.TOKENINFO
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("bia"))[0], 503)
+        finally:
+            S.TOKENINFO = old
+
+
+class RevisionValidationTest(unittest.TestCase):
+    """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
+
+    SHARED_PDF = b"%PDF-1.4\n%shared ocr pdf\n"
+    ORIG_PDF = b"%PDF-1.4\n%original pdf\n"
+    CANARY_PDF = b"%PDF-1.4\n%secret canary pdf\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        S.start_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
+        S.IDENT_CACHE.clear()
+        S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        self.logs.clear()
+
+    def _add(self, fid, data, head="rev1", revisions=None, props=None):
+        FakeGoogle.files[fid] = {
+            "meta": {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))},
+            "data": data,
+            "revisions": dict(revisions or {head: data}),
+            "head": head,
+            "pinned": set(),
+            "props": dict(props or {}),
+        }
+
+    def _wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_revert_rejects_traversal_and_malformed_revision_ids(self):
+        malicious_revs = (
+            "../../canaryTargetFileId123",
+            "../canaryTargetFileId123",
+            ".",
+            "..",
+            "rev1/extra",
+            "rev1\\extra",
+            "rev1?alt=media",
+            "rev1#frag",
+            "rev1%2f..",
+            "rev1\n",
+        )
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for bad_rev in malicious_revs:
+            with self.subTest(bad_rev=bad_rev):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("canaryTargetFileId123", self.CANARY_PDF)
+                self._add("sharedFileId123456", self.SHARED_PDF, head="rev2",
+                          revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
+                          props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"))
+                for method, raw_path in FakeGoogle.requests:
+                    norm = posixpath.normpath(urlparse(raw_path).path)
+                    self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+                    if method in ("GET", "PATCH"):
+                        self.assertNotIn("/revisions/", raw_path)
+                self.assertEqual(FakeGoogle.uploads, [])
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.SHARED_PDF)
+
+    def test_revert_accepts_valid_drive_revision_ids(self):
+        shared_md5 = hashlib.md5(self.SHARED_PDF).hexdigest()
+        t = tok("ana")
+        for rev_id in ("1", "42", "0B_abc-123", "rev2"):
+            with self.subTest(rev_id=rev_id):
+                FakeGoogle.files.clear()
+                FakeGoogle.uploads.clear()
+                FakeGoogle.pins.clear()
+                FakeGoogle.requests.clear()
+                self._add("sharedFileId123456", self.SHARED_PDF, head="head1",
+                          revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
+                          props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
+                FakeGoogle.files["sharedFileId123456"]["pinned"].add(rev_id)
+                code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
+                self.assertEqual(code, 202)
+                st = self._wait(r["jobId"], t)
+                self.assertEqual((st["status"], st["action"]), ("done", "revert"), st)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.ORIG_PDF)
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["props"], {})
+                self.assertEqual(FakeGoogle.files["sharedFileId123456"]["pinned"], set())
+
+    def test_replace_skips_unpinning_malformed_old_prev_revision(self):
+        self._add("canaryTargetFileId123", self.CANARY_PDF)
+        self._add("sharedFileId123456", self.ORIG_PDF, head="rev1",
+                  revisions={"rev1": self.ORIG_PDF},
+                  props={"ocrPrevRev": "../../canaryTargetFileId123"})
+        old_ocr_pdf = S.ocr_pdf
+
+        def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as f:
+                f.write(self.SHARED_PDF)
+            return out, 1, [], "overlay", 0
+
+        S.ocr_pdf = fake_ocr_pdf
+        try:
+            t = tok("ana")
+            code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "replace"}, token=t)
+            self.assertEqual(code, 202)
+            st = self._wait(r["jobId"], t)
+        finally:
+            S.ocr_pdf = old_ocr_pdf
+        self.assertEqual(st["status"], "done", st)
+        self.assertEqual(FakeGoogle.pins, [("rev1", True)])
+        for _, raw_path in FakeGoogle.requests:
+            norm = posixpath.normpath(urlparse(raw_path).path)
+            self.assertNotEqual(norm, "/drive/v3/files/canaryTargetFileId123")
+            self.assertNotIn("canaryTargetFileId123", raw_path)
+
+    def test_drive_helpers_reject_invalid_revision_ids_directly(self):
+        t = tok("ana")
+        dest = os.path.join(self.tmp, "dl.pdf")
+        for bad_rev in ("../../canaryTargetFileId123", ".", "..", "", "rev1/foo", "rev1\\foo", "rev1?x=1", "rev1\n"):
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_download("sharedFileId123456", t, dest, revision=bad_rev)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_revision_pin("sharedFileId123456", bad_rev, t, False)
+            self.assertEqual(ctx.exception.code, "revision_unavailable")
+        with self.assertRaises(S.JobError) as ctx:
+            S.drive_revision_pin("sharedFileId123456", None, t, False)
+        self.assertEqual(ctx.exception.code, "revision_unavailable")
+        self.assertEqual(FakeGoogle.requests, [])
+
+    def test_drive_urls_percent_encode_slashes_in_path_segments(self):
+        t = tok("ana")
+        pdf_path = os.path.join(self.tmp, "upload.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(self.ORIG_PDF)
+        for fn in (
+            lambda: S.drive_meta("dir/file123456", t),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf")),
+            lambda: S.drive_download("dir/file123456", t, os.path.join(self.tmp, "out.pdf"), revision="rev1"),
+            lambda: S.drive_replace("dir/file123456", pdf_path, t, {}),
+            lambda: S.drive_revision_pin("dir/file123456", "rev1", t, True),
+        ):
+            FakeGoogle.requests.clear()
+            with self.assertRaises(S.JobError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "drive_not_found")
+            self.assertEqual(len(FakeGoogle.requests), 1)
+            raw_path = FakeGoogle.requests[0][1]
+            self.assertIn("dir%2Ffile123456", raw_path)
+            self.assertNotIn("dir/file123456", raw_path)
 
 
 if __name__ == "__main__":
