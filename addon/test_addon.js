@@ -515,6 +515,209 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
 });
 
+test('Start OCR (1) on 1 ready PDF and 1 revertible PDF sends exactly 1 POST /jobs request', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_ready: { md5Checksum: 'plain', appProperties: {} },
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_ready', 'NewScan.pdf', true),
+    pdfItem('f_rev', 'AlreadyOcrd.pdf', true),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const startBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (1)');
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
+  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'replace');
+  assert.equal(res.notification.text, 'Started OCR for 1 PDF. 1 skipped.');
+});
+
+test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert request and zero requestFileScope prompts', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'Done.pdf', true),
+    pdfItem('f_ungranted_1', 'Locked1.pdf', false),
+    pdfItem('f_ungranted_2', 'Locked2.pdf', false),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const revertBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+
+  const res = h.ctx.onOcrRevert({ drive: { selectedItems: sel } });
+  assert.equal(res.type, 'ActionResponse');
+  assert.equal(h.propsStore.OCR_PENDING, undefined, 'revert must not queue ungranted files');
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_rev');
+  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'revert');
+  assert.equal(res.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
+});
+
+test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 PDFs can run at once', () => {
+  const h = createHarness({
+    onHealth() {
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
+      };
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+    pdfItem('f4', 'Four.pdf', true),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const actions = card.sections[1];
+  const paragraphs = actions.widgets.filter((w) => w.type === 'TextParagraph');
+  const capNotice = paragraphs.find((w) => /up to 2 PDFs can run at once/i.test(w.text));
+  assert.ok(capNotice, 'expected inline concurrency notice in Primary Actions');
+  assert.match(capNotice.text, /#93000a/);
+  assert.ok(!capNotice.text.includes('active_limit'), 'must not expose internal error code');
+
+  // Verify fallback to 2 when /health omits max_active_jobs and accounts for already-active jobs
+  const hActive = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([{ jobId: 'j1', fileId: 'other', title: 'Other.pdf', action: 'replace', startedAt: 1700000000000 }]),
+    },
+  });
+  const card2 = hActive.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'One.pdf', true), pdfItem('f2', 'Two.pdf', true)] },
+  });
+  const capNotice2 = card2.sections[1].widgets.find((w) => w.type === 'TextParagraph' && /up to 2 PDFs can run at once/i.test(w.text));
+  assert.ok(capNotice2, 'expected concurrency notice when toStart + active jobs exceeds limit');
+  assert.match(capNotice2.text, /1 already running/);
+});
+
+test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR status with top red failure notice', () => {
+  let jobPostCount = 0;
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        jobPostCount++;
+        if (jobPostCount <= 2) {
+          return {
+            getResponseCode() { return 202; },
+            getContentText() { return JSON.stringify({ jobId: 'job-' + jobPostCount }); },
+          };
+        }
+        return {
+          getResponseCode() { return 429; },
+          getContentText() {
+            return JSON.stringify({
+              error: 'active_limit',
+              error_details: { active: 2, max_active: 2 },
+            });
+          },
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const body = JSON.parse(params.payload);
+        const jobs = {};
+        (body.jobIds || []).forEach((id) => { jobs[id] = { status: 'queued', queue_pos: 1, age_s: 1 }; });
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ jobs }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+    pdfItem('f4', 'Four.pdf', true),
+  ];
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(res.navigation.op, 'pushCard');
+  const statusCard = res.navigation.card;
+  assert.equal(statusCard.header.title, 'OCR status');
+  const topNotice = statusCard.sections[0].widgets[0].text;
+  assert.match(topNotice, /#93000a/);
+  assert.match(topNotice, /2 PDFs could not be started/);
+  assert.match(topNotice, /Active job limit reached \(2 of 2 running\)/);
+  assert.ok(!topNotice.includes('active_limit'), 'must not expose internal error code');
+  assert.match(res.notification.text, /Started OCR for 2 PDFs\./);
+  assert.match(res.notification.text, /2 failed \(Active job limit reached \(2 of 2 running\)/);
+});
+
+test('Batch with 0 started and 3 failed displays notification with 3 failed and quota error reason', () => {
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode() { return 429; },
+          getContentText() {
+            return JSON.stringify({
+              error: 'active_limit',
+              error_details: { active: 2, max_active: 2 },
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+  ];
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(res.navigation, null);
+  assert.match(res.notification.text, /3 failed/);
+  assert.match(res.notification.text, /Active job limit reached \(2 of 2 running\)/);
+  assert.ok(!res.notification.text.includes('active_limit'), 'must not expose internal error code');
+});
+
+test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules for replace and revert', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+      f_ready: { md5Checksum: 'plain', appProperties: {} },
+    },
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f_rev', 'f_ready'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'AlreadyOcrd.pdf', true),
+    pdfItem('f_ready', 'NewScan.pdf', true),
+  ];
+  h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
+
+  // Verify onOcrContinue skips ungranted files for revert instead of re-requesting access
+  const h2 = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f_locked'], action: 'revert', lang: 'por+eng', t: 1700000000000 }),
+    },
+  });
+  const contRes = h2.ctx.onOcrContinue({ drive: { selectedItems: [pdfItem('f_locked', 'Locked.pdf', false)] } });
+  assert.equal(contRes.type, 'ActionResponse');
+  assert.equal(h2.propsStore.OCR_PENDING, undefined);
+  assert.equal(contRes.notification.text, '1 skipped.');
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
