@@ -2223,5 +2223,406 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
 
 
+class OcrLockAndRevertLaneTests(unittest.TestCase):
+    """Regression tests for CPU-scoped OCR_LOCK, dedicated revert lane, per-lane queue_pos, and /health."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = {
+            "TOKEN": S.TOKEN,
+            "ALLOWED_AUD": S.ALLOWED_AUD,
+            "TOKENINFO": S.TOKENINFO,
+            "DRIVE_API": S.DRIVE_API,
+            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
+            "INSTALLED_LANGS": S.INSTALLED_LANGS,
+            "log": S.log,
+            "ocr_pdf": S.ocr_pdf,
+            "drive_replace": S.drive_replace,
+            "drive_download": S.drive_download,
+        }
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        ensure_worker()
+        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=15.0)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.google.shutdown()
+        cls.srv.shutdown()
+        for k, v in cls._saved.items():
+            setattr(S, k, v)
+
+    def setUp(self):
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.USER_JOBS.clear()
+        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        S.INSTALLED_LANGS = ["eng", "por"]
+        S.ocr_pdf = _ORIG_OCR_PDF
+        S.drive_replace = self._saved["drive_replace"]
+        S.drive_download = self._saved["drive_download"]
+        self.logs.clear()
+
+    def tearDown(self):
+        S.ocr_pdf = _ORIG_OCR_PDF
+        S.drive_replace = self._saved["drive_replace"]
+        S.drive_download = self._saved["drive_download"]
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+            FakeGoogle.gate = None
+
+    @staticmethod
+    def _fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+        out = os.path.join(work, "out.pdf")
+        with open(out, "wb") as fh:
+            fh.write(b"%PDF-1.4\n%fast_ocr\n")
+        return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
+
+    def add(self, fid, data=b"%PDF-1.4\n%fake\n", revertable=False, orig=b"%PDF-1.4\n%orig\n"):
+        entry = {
+            "meta": {"id": fid, "name": fid + ".pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))},
+            "data": data,
+            "revisions": {"rev1": data},
+            "head": "rev1",
+            "pinned": set(),
+            "props": {},
+        }
+        if revertable:
+            entry["revisions"]["rev0"] = orig
+            entry["pinned"].add("rev0")
+            entry["props"] = {"ocrPrevRev": "rev0", "ocrMd5": hashlib.md5(data).hexdigest(), "ocrAt": "2026-12-18"}
+        FakeGoogle.files[fid] = entry
+
+    def submit(self, token, fid, **extra):
+        return call(self.base, "POST", "/jobs", {"fileId": fid, "lang": "eng", **extra}, token=token)
+
+    def wait(self, jid, token, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            self.assertEqual(code, 200)
+            if st["status"] in ("done", "error"):
+                return st
+            time.sleep(0.02)
+        self.fail(f"job {jid} did not finish in {timeout}s")
+
+    def _post_process(self, pdf_bytes=b"%PDF-1.4\n%sync\n", query="lang=eng"):
+        req = urllib.request.Request(
+            f"{self.base}/process?{query}",
+            method="POST",
+            data=pdf_bytes,
+            headers={"Authorization": "Bearer " + SERVICE_TOKEN, "Content-Type": "application/pdf"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_revert_completes_without_waiting_for_active_ocr_job(self):
+        ocr_started = threading.Event()
+        ocr_calls = 0
+        ocr_done = threading.Event()
+
+        def slow_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            nonlocal ocr_calls
+            ocr_calls += 1
+            ocr_started.set()
+            time.sleep(1.5)
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%ocr_done\n")
+            ocr_done.set()
+            return out, 1, [{"render_s": 0.01, "ocr_s": 1.5}], "full", 0
+
+        S.ocr_pdf = slow_ocr
+        orig = b"%PDF-1.4\n%original_before_ocr\n"
+        self.add("FILE_OCR_SLOW_01")
+        self.add("FILE_REV_FAST_01", revertable=True, orig=orig)
+        t_ocr, t_rev = tok("ocr_user"), tok("rev_user")
+
+        c_ocr, r_ocr = self.submit(t_ocr, "FILE_OCR_SLOW_01", action="flatten")
+        self.assertEqual(c_ocr, 202)
+        self.assertTrue(ocr_started.wait(5), "OCR job did not enter ocr_pdf")
+
+        t0 = time.monotonic()
+        c_rev, r_rev = self.submit(t_rev, "FILE_REV_FAST_01", action="revert")
+        self.assertEqual(c_rev, 202)
+        st_rev = self.wait(r_rev["jobId"], t_rev, timeout=5)
+        rev_elapsed = time.monotonic() - t0
+
+        self.assertEqual(st_rev["status"], "done")
+        self.assertFalse(ocr_done.is_set(), "revert should finish before the 1.5s OCR job completes")
+        self.assertLess(rev_elapsed, 1.0)
+        self.assertEqual(ocr_calls, 1, "revert must not invoke or contend on ocr_pdf")
+        self.assertEqual(FakeGoogle.files["FILE_REV_FAST_01"]["data"], orig)
+
+        st_ocr = self.wait(r_ocr["jobId"], t_ocr, timeout=10)
+        self.assertEqual(st_ocr["status"], "done")
+        self.assertEqual(call(self.base, "GET", "/health")[1]["busy"], False)
+
+    def test_process_succeeds_during_drive_download_replace_and_revert_stalls(self):
+        S.ocr_pdf = self._fast_ocr
+
+        # 1. Async OCR job stalled in drive_download -> /process succeeds, /health busy=True
+        dl_gate = threading.Event()
+        FakeGoogle.gate = dl_gate
+        self.add("FILE_STALL_DL_01")
+        t1 = tok("u_dl")
+        jid1 = self.submit(t1, "FILE_STALL_DL_01", action="flatten")[1]["jobId"]
+        end = time.time() + 5
+        while time.time() < end:
+            _, st = call(self.base, "GET", f"/jobs/{jid1}", token=t1)
+            if st.get("status") == "running" and st.get("stage") == "downloading":
+                time.sleep(0.05)
+                break
+            time.sleep(0.01)
+        self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+        code_dl, body_dl = self._post_process()
+        self.assertEqual(code_dl, 200, body_dl)
+        dl_gate.set()
+        FakeGoogle.gate = None
+        self.assertEqual(self.wait(jid1, t1)["status"], "done")
+
+        # 2. Async replace job stalled in drive_replace -> /process succeeds, /health busy=True
+        replace_entered = threading.Event()
+        replace_gate = threading.Event()
+        orig_replace = self._saved["drive_replace"]
+
+        def gated_replace(*args, **kwargs):
+            replace_entered.set()
+            replace_gate.wait(10)
+            return orig_replace(*args, **kwargs)
+
+        S.drive_replace = gated_replace
+        self.add("FILE_STALL_UP_01")
+        t2 = tok("u_up")
+        jid2 = self.submit(t2, "FILE_STALL_UP_01", action="replace")[1]["jobId"]
+        self.assertTrue(replace_entered.wait(5), "replace job did not enter drive_replace")
+        self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+        code_up, body_up = self._post_process()
+        self.assertEqual(code_up, 200, body_up)
+        replace_gate.set()
+        self.assertEqual(self.wait(jid2, t2)["status"], "done")
+
+        # 3. Revert job stalled in drive_replace -> /process succeeds, /health busy=True
+        replace_entered.clear()
+        replace_gate.clear()
+        self.add("FILE_STALL_REV_01", revertable=True)
+        t3 = tok("u_rev")
+        jid3 = self.submit(t3, "FILE_STALL_REV_01", action="revert")[1]["jobId"]
+        self.assertTrue(replace_entered.wait(5), "revert job did not enter drive_replace")
+        self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+        code_rev, body_rev = self._post_process()
+        self.assertEqual(code_rev, 200, body_rev)
+        replace_gate.set()
+        self.assertEqual(self.wait(jid3, t3)["status"], "done")
+        S.drive_replace = orig_replace
+
+        # 4. Async OCR job actively inside ocr_pdf() -> /process MUST still return 503
+        ocr_entered = threading.Event()
+        ocr_gate = threading.Event()
+
+        def gated_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            ocr_entered.set()
+            ocr_gate.wait(10)
+            return self._fast_ocr(src, work, langs, dpi, psm, overlay, action, prep_info, on_progress)
+
+        S.ocr_pdf = gated_ocr
+        self.add("FILE_IN_OCR_01")
+        t4 = tok("u_in_ocr")
+        jid4 = self.submit(t4, "FILE_IN_OCR_01", action="flatten")[1]["jobId"]
+        self.assertTrue(ocr_entered.wait(5), "job did not enter ocr_pdf")
+        self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+        code_busy, body_busy = self._post_process()
+        self.assertEqual(code_busy, 503, body_busy)
+        ocr_gate.set()
+        self.assertEqual(self.wait(jid4, t4)["status"], "done")
+
+        # 5. Idle health check
+        health = call(self.base, "GET", "/health")[1]
+        self.assertEqual((health["busy"], health["queued"]), (False, 0))
+
+    def test_slow_process_body_read_and_response_write_do_not_hold_ocr_lock_but_report_busy(self):
+        S.ocr_pdf = self._fast_ocr
+
+        # 1. Slow /process client body read does not block concurrent /process
+        part1, part2 = b"%PDF-1.4\n%slow_", b"body\n"
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=15)
+        conn.putrequest("POST", "/process?lang=eng")
+        conn.putheader("Authorization", "Bearer " + SERVICE_TOKEN)
+        conn.putheader("Content-Type", "application/pdf")
+        conn.putheader("Content-Length", str(len(part1) + len(part2)))
+        conn.endheaders()
+        conn.send(part1)
+        end = time.time() + 5
+        while time.time() < end and not call(self.base, "GET", "/health")[1]["busy"]:
+            time.sleep(0.01)
+        self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+
+        code_conc, body_conc = self._post_process()
+        self.assertEqual(code_conc, 200, body_conc)
+
+        conn.send(part2)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        resp.read()
+        conn.close()
+
+        # 2. Slow /process response write keeps /health busy=True while OCR_LOCK is already free
+        send_entered = threading.Event()
+        send_gate = threading.Event()
+        orig_send = S.Handler._send
+        gated_once = {"armed": True}
+
+        def gated_send(handler_self, code, body=b"", ctype="application/json", extra=None):
+            if code == 200 and ctype == "application/pdf" and gated_once["armed"]:
+                gated_once["armed"] = False
+                send_entered.set()
+                send_gate.wait(10)
+            return orig_send(handler_self, code, body, ctype, extra)
+
+        S.Handler._send = gated_send
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(self._post_process)
+                self.assertTrue(send_entered.wait(5), "first /process did not reach response write")
+                self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+                code2, body2 = self._post_process()
+                self.assertEqual(code2, 200, body2)
+                send_gate.set()
+                code1, body1 = fut1.result(timeout=10)
+                self.assertEqual(code1, 200, body1)
+        finally:
+            send_gate.set()
+            S.Handler._send = orig_send
+
+        end = time.time() + 2
+        while time.time() < end:
+            health = call(self.base, "GET", "/health")[1]
+            if not health["busy"] and health["queued"] == 0:
+                break
+            time.sleep(0.01)
+        self.assertEqual((health["busy"], health["queued"]), (False, 0))
+
+    def test_per_lane_queue_pos_health_queued_total_and_revert_queue_isolation(self):
+        S.ocr_pdf = self._fast_ocr
+        ocr_dl_entered = threading.Event()
+        ocr_dl_gate = threading.Event()
+        rev_dl_entered = threading.Event()
+        rev_dl_gate = threading.Event()
+        orig_dl = self._saved["drive_download"]
+
+        def gated_dl(file_id, token, dest, revision=None):
+            if revision is not None:
+                rev_dl_entered.set()
+                rev_dl_gate.wait(10)
+            else:
+                ocr_dl_entered.set()
+                ocr_dl_gate.wait(10)
+            return orig_dl(file_id, token, dest, revision=revision)
+
+        S.drive_download = gated_dl
+        self.add("FILE_LANE_OCR_01")
+        self.add("FILE_LANE_REV_01", revertable=True)
+        self.add("FILE_LANE_REV_02", revertable=True)
+        self.add("FILE_LANE_REV_03", revertable=True)
+
+        # Start 1 running OCR job and 1 running revert job
+        t_o1, t_o2, t_o3 = tok("lo1"), tok("lo2"), tok("lo3")
+        t_r1, t_r2, t_r3 = tok("lr1"), tok("lr2"), tok("lr3")
+        o1 = self.submit(t_o1, "FILE_LANE_OCR_01", action="flatten")[1]["jobId"]
+        r1 = self.submit(t_r1, "FILE_LANE_REV_01", action="revert")[1]["jobId"]
+        self.assertTrue(ocr_dl_entered.wait(5))
+        self.assertTrue(rev_dl_entered.wait(5))
+
+        # Queue 2 OCR jobs and 2 revert jobs
+        c_o2, res_o2 = self.submit(t_o2, "FILE_LANE_OCR_01", action="flatten")
+        c_o3, res_o3 = self.submit(t_o3, "FILE_LANE_OCR_01", action="flatten")
+        c_r2, res_r2 = self.submit(t_r2, "FILE_LANE_REV_02", action="revert")
+        c_r3, res_r3 = self.submit(t_r3, "FILE_LANE_REV_03", action="revert")
+        self.assertEqual((c_o2, c_o3, c_r2, c_r3), (202, 202, 202, 202))
+        self.assertEqual((res_o2["queued"], res_o3["queued"]), (1, 2))
+        self.assertEqual((res_r2["queued"], res_r3["queued"]), (1, 2))
+
+        # /health reports busy=True and queued=4 (sum of both queues)
+        health = call(self.base, "GET", "/health")[1]
+        self.assertEqual((health["busy"], health["queued"]), (True, 4))
+
+        # GET /jobs/<id> and POST /jobs/status compute queue_pos per lane
+        _, st_o2 = call(self.base, "GET", f"/jobs/{res_o2['jobId']}", token=t_o2)
+        _, st_o3 = call(self.base, "GET", f"/jobs/{res_o3['jobId']}", token=t_o3)
+        _, st_r2 = call(self.base, "GET", f"/jobs/{res_r2['jobId']}", token=t_r2)
+        _, st_r3 = call(self.base, "GET", f"/jobs/{res_r3['jobId']}", token=t_r3)
+        self.assertEqual((st_o2["queue_pos"], st_o3["queue_pos"]), (1, 2))
+        self.assertEqual((st_r2["queue_pos"], st_r3["queue_pos"]), (1, 2))
+
+        _, batch_r2 = call(self.base, "POST", "/jobs/status", {"jobIds": [res_r2["jobId"]]}, token=t_r2)
+        _, batch_r3 = call(self.base, "POST", "/jobs/status", {"jobIds": [res_r3["jobId"]]}, token=t_r3)
+        self.assertEqual(batch_r2["jobs"][res_r2["jobId"]]["queue_pos"], 1)
+        self.assertEqual(batch_r3["jobs"][res_r3["jobId"]]["queue_pos"], 2)
+
+        # Release both gates and verify all jobs finish cleanly
+        ocr_dl_gate.set()
+        rev_dl_gate.set()
+        for jid, t in ((o1, t_o1), (res_o2["jobId"], t_o2), (res_o3["jobId"], t_o3),
+                       (r1, t_r1), (res_r2["jobId"], t_r2), (res_r3["jobId"], t_r3)):
+            self.assertEqual(self.wait(jid, t)["status"], "done")
+
+        health_idle = call(self.base, "GET", "/health")[1]
+        self.assertEqual((health_idle["busy"], health_idle["queued"]), (False, 0))
+
+    def test_full_ocr_queue_does_not_block_revert_and_user_active_limit_spans_lanes(self):
+        S.ocr_pdf = self._fast_ocr
+        ocr_gate = threading.Event()
+        FakeGoogle.gate = ocr_gate
+        self.add("FILE_FULL_OCR_01")
+        self.add("FILE_FULL_REV_01", revertable=True)
+
+        # Fill OCR queue completely (1 running + QUEUE_MAX queued)
+        ocr_jobs = []
+        for i in range(S.QUEUE_MAX + 2):
+            t = tok(f"full_o_{i}")
+            c, r = self.submit(t, "FILE_FULL_OCR_01", action="flatten")
+            if c == 202:
+                ocr_jobs.append((r["jobId"], t))
+            else:
+                self.assertEqual(c, 503)
+                break
+        else:
+            self.fail("expected OCR queue to fill and return 503")
+
+        # Even with OCR queue full, a revert job is accepted and finishes immediately
+        t_rev = tok("full_rev_user")
+        c_rev, r_rev = self.submit(t_rev, "FILE_FULL_REV_01", action="revert")
+        self.assertEqual(c_rev, 202, r_rev)
+        self.assertEqual(self.wait(r_rev["jobId"], t_rev, timeout=5)["status"], "done")
+
+        # Per-user active limit still spans OCR and revert lanes
+        S.USER_ACTIVE_MAX = 1
+        t_same = ocr_jobs[0][1]
+        c_lim, r_lim = self.submit(t_same, "FILE_FULL_REV_01", action="revert")
+        self.assertEqual(c_lim, 429)
+        self.assertEqual(r_lim["error"], "active_limit")
+
+        ocr_gate.set()
+        FakeGoogle.gate = None
+        for jid, t in ocr_jobs:
+            self.assertEqual(self.wait(jid, t)["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()
