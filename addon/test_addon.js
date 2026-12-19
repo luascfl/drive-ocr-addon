@@ -189,6 +189,10 @@ function createHarness(options) {
       return {
         get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
         put(k, v) { scriptCache.set(k, String(v)); },
+        remove(k) {
+          if (opts.cacheRemoveThrows) throw new Error('cache unavailable');
+          scriptCache.delete(k);
+        },
       };
     },
   };
@@ -261,6 +265,7 @@ function createHarness(options) {
   return {
     ctx: sandbox,
     propsStore,
+    scriptCache,
     fetchCalls,
     advanceTime(ms) { nowMs += ms; },
   };
@@ -513,6 +518,180 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   });
   const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
+});
+
+test('page_too_large formats page-specific detail and falls back cleanly without details', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-old',
+          fileId: 'f-old',
+          title: 'Legacy_Map.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'page_too_large',
+        },
+        {
+          jobId: 'j-page3',
+          fileId: 'f-page3',
+          title: 'Blueprint_Map.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'page_too_large',
+          error_details: { page: 3 },
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.equal(paragraphs.length, 2);
+  assert.match(paragraphs[0].text, /Blueprint_Map\.pdf/);
+  assert.match(paragraphs[0].text, /Failed: Page too large/);
+  assert.match(paragraphs[0].text, /Page 3 exceeds the maximum allowed dimensions\. Resize or split the PDF and try again\./);
+  assert.match(paragraphs[1].text, /Legacy_Map\.pdf/);
+  assert.match(paragraphs[1].text, /Failed: Page too large/);
+  assert.match(paragraphs[1].text, /A page exceeds the maximum allowed dimensions\. Resize or split the PDF and try again\./);
+
+  const buttons = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 0, 'page_too_large should not render a recovery button');
+});
+
+test('ocr_timeout formats plain-language error and renders Retry button only when fileId is present', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-no-file',
+          title: 'Missing_Id.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'ocr_timeout',
+        },
+        {
+          jobId: 'j-timeout',
+          fileId: 'f-ledger',
+          title: 'Archive_Ledger.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'ocr_timeout',
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.match(paragraphs[0].text, /Archive_Ledger\.pdf/);
+  assert.match(paragraphs[0].text, /Failed: OCR timed out/);
+  assert.match(paragraphs[0].text, /Processing took too long to finish\. Try again, or split a large PDF into smaller files\./);
+
+  const retryBtns = recent.widgets.filter((w) => w.type === 'TextButton' && w.text === 'Retry');
+  assert.equal(retryBtns.length, 1, 'expected Retry button only for job with fileId');
+  assert.equal(retryBtns[0].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, retryBtns[0].action.parameters), {
+    fileId: 'f-ledger',
+    title: 'Archive_Ledger.pdf',
+    action: 'flatten',
+    origAction: 'flatten',
+  });
+});
+
+test('startJob_ handles HTTP 400 unsupported language by clearing language cache and throwing plain-language error', () => {
+  const h = createHarness({
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+      };
+    },
+  });
+  h.scriptCache.set('OCR_SERVER_LANGS', JSON.stringify(['por', 'eng', 'fra']));
+
+  assert.throws(
+    () => h.ctx.startJob_(pdfItem('f1', 'Scan.pdf', true), 'replace', 'fra'),
+    (err) => {
+      assert.match(err.message, /language/i);
+      assert.doesNotMatch(err.message, /HTTP 400/);
+      return true;
+    },
+  );
+  assert.equal(h.scriptCache.has('OCR_SERVER_LANGS'), false, 'expected LANG_CACHE_KEY to be removed from ScriptCache');
+
+  // Cache removal failure must not mask the user-facing error message
+  const hThrow = createHarness({
+    cacheRemoveThrows: true,
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+      };
+    },
+  });
+  assert.throws(
+    () => hThrow.ctx.startJob_(pdfItem('f1', 'Scan.pdf', true), 'replace', 'fra'),
+    (err) => {
+      assert.match(err.message, /language/i);
+      assert.doesNotMatch(err.message, /cache unavailable/);
+      return true;
+    },
+  );
+
+  // Other HTTP 400 validation errors return a plain-language message instead of Server error (HTTP 400)
+  const hOther = createHarness({
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'invalid fileId' }); },
+      };
+    },
+  });
+  assert.throws(
+    () => hOther.ctx.startJob_(pdfItem('bad', 'Scan.pdf', true), 'replace', 'por+eng'),
+    (err) => {
+      assert.doesNotMatch(err.message, /Server error \(HTTP 400\)/);
+      assert.match(err.message, /rejected/i);
+      return true;
+    },
+  );
+});
+
+test('Completed recent jobs format duration with formatDuration_ and omit Saved in add-on history', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-done',
+          fileId: 'f-q',
+          title: 'Quarterly_Scan_2026.pdf',
+          action: 'replace',
+          status: 'done',
+          pages: 14,
+          run_s: 756,
+          rotated: 90,
+          result_id: 'f-q',
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent);
+  const para = recent.widgets.find((w) => w.type === 'TextParagraph');
+  assert.match(para.text, /Quarterly_Scan_2026\.pdf/);
+  assert.match(para.text, /Done, file replaced/);
+  assert.match(para.text, /14 pages, 12 min 36 s, rotated 90°/);
+  assert.doesNotMatch(para.text, /756 s/);
+  assert.doesNotMatch(para.text, /Saved in add-on history/);
 });
 
 let passed = 0;
