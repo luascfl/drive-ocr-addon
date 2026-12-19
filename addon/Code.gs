@@ -118,7 +118,6 @@ var OCR_ERRORS = {
   }
 };
 
-var OCR_STATUS = { queued: 'Waiting in the queue', running: 'Processing', done: 'Done', error: 'Failed' };
 var OCR_STAGES = {
   downloading: 'Downloading PDF',
   preparing: 'Preparing pages',
@@ -743,10 +742,10 @@ function onOcrCancelQueue(e) {
     .build();
 }
 
-function buildRecoveryButton_(job, st) {
-  var code = st.error;
+function buildRecoveryButton_(job) {
+  var code = job.error;
   var title = String(job.title || 'PDF');
-  var origAction = String(st.action || job.action || 'replace');
+  var origAction = String(job.action || 'replace');
   if (code === 'already_searchable' || code === 'overlay_unavailable') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText('Flatten and re-OCR')
@@ -816,7 +815,7 @@ function formatActiveJobHtml_(job, st) {
     }
     return lines.join('<br>');
   }
-  lines.push(escapeHtml_(OCR_STATUS[st.status] || st.status || 'Processing'));
+  lines.push(escapeHtml_(st.status || 'Processing'));
   return lines.join('<br>');
 }
 
@@ -936,7 +935,7 @@ function buildStatusCard_(notice) {
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
-          var recoverBtn = buildRecoveryButton_(j, j);
+          var recoverBtn = buildRecoveryButton_(j);
           if (recoverBtn) recentSection.addWidget(recoverBtn);
         } else if (j.result_id && j.status === 'done') {
           recentSection.addWidget(CardService.newTextButton().setText('Open file')
