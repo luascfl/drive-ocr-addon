@@ -81,7 +81,7 @@ JOBS_LOCK = threading.Lock()
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
 IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
-IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> expiry; in memory only
+IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> (True, expiry); in memory only
 KEY_SALT = secrets.token_bytes(32)  # changes on every start: user keys are not comparable across runs
 IDENT_TTL = 300
 IDENT_CACHE_MAX = int(os.environ.get("OCR_IDENT_CACHE_MAX", "1024"))
@@ -775,50 +775,49 @@ class AuthError(Exception):
         self.retry_after = retry_after
 
 
-def _ident_cache_get(h, now):
+def _ttl_cache_prune_locked(cache, now):
+    """Deletes expired entries from a TTL cache; caller must hold JOBS_LOCK."""
+    for k in [k for k, (_, exp) in cache.items() if exp <= now]:
+        del cache[k]
+
+
+def _ttl_cache_get(cache, key, now):
     with JOBS_LOCK:
-        hit = IDENT_CACHE.get(h)
-        if not hit:
+        hit = cache.get(key)
+        if hit is None:
             return None
-        if hit[1] <= now:
-            IDENT_CACHE.pop(h, None)
+        value, exp = hit
+        if exp <= now:
+            cache.pop(key, None)
             return None
-        IDENT_CACHE.move_to_end(h)
-        return hit[0]
+        cache.move_to_end(key)
+        return value
+
+
+def _ttl_cache_put(cache, max_size, key, value, exp, now):
+    with JOBS_LOCK:
+        if len(cache) >= max_size and key not in cache:
+            _ttl_cache_prune_locked(cache, now)
+            while len(cache) >= max_size and cache:
+                cache.popitem(last=False)
+        cache[key] = (value, exp)
+        cache.move_to_end(key)
+
+
+def _ident_cache_get(h, now):
+    return _ttl_cache_get(IDENT_CACHE, h, now)
 
 
 def _ident_cache_put(h, key, exp, now):
-    with JOBS_LOCK:
-        if len(IDENT_CACHE) >= IDENT_CACHE_MAX and h not in IDENT_CACHE:
-            for k in [k for k, (_, e) in IDENT_CACHE.items() if e <= now]:
-                del IDENT_CACHE[k]
-            while len(IDENT_CACHE) >= IDENT_CACHE_MAX and IDENT_CACHE:
-                IDENT_CACHE.popitem(last=False)
-        IDENT_CACHE[h] = (key, exp)
-        IDENT_CACHE.move_to_end(h)
+    _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
 
 
 def _neg_cache_hit(h, now):
-    with JOBS_LOCK:
-        exp = IDENT_NEG_CACHE.get(h)
-        if exp is None:
-            return False
-        if exp <= now:
-            IDENT_NEG_CACHE.pop(h, None)
-            return False
-        IDENT_NEG_CACHE.move_to_end(h)
-        return True
+    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
 
 
 def _neg_cache_put(h, now):
-    with JOBS_LOCK:
-        if len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and h not in IDENT_NEG_CACHE:
-            for k in [k for k, e in IDENT_NEG_CACHE.items() if e <= now]:
-                del IDENT_NEG_CACHE[k]
-            while len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and IDENT_NEG_CACHE:
-                IDENT_NEG_CACHE.popitem(last=False)
-        IDENT_NEG_CACHE[h] = now + IDENT_NEG_TTL
-        IDENT_NEG_CACHE.move_to_end(h)
+    _ttl_cache_put(IDENT_NEG_CACHE, IDENT_NEG_CACHE_MAX, h, True, now + IDENT_NEG_TTL, now)
 
 
 def identify(token):
@@ -1053,10 +1052,8 @@ def prune_jobs():
             del JOBS[jid]
         for u in [u for u, ts in USER_JOBS.items() if not any(now - t < 86400 for t in ts)]:
             del USER_JOBS[u]
-        for h in [h for h, (_, exp) in IDENT_CACHE.items() if exp <= now]:
-            del IDENT_CACHE[h]
-        for h in [h for h, exp in IDENT_NEG_CACHE.items() if exp <= now]:
-            del IDENT_NEG_CACHE[h]
+        _ttl_cache_prune_locked(IDENT_CACHE, now)
+        _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
 
 

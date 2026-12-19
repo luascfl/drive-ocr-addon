@@ -1318,6 +1318,77 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertLessEqual(len(S.IDENT_CACHE), 4)
         self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
 
+    def test_token_caches_enforce_expiry_boundary(self):
+        S.IDENT_NEG_TTL = 30
+        now = 1000.0
+        S._ident_cache_put("pos_tok", "user_1", now + 10.0, now)
+        S._neg_cache_put("neg_tok", now)
+
+        # Just before expiry: both hit
+        self.assertEqual(S._ident_cache_get("pos_tok", now + 9.9), "user_1")
+        self.assertTrue(S._neg_cache_hit("neg_tok", now + 29.9))
+
+        # Exact expiry boundary (exp <= now): both miss and evict the expired entry
+        self.assertIsNone(S._ident_cache_get("pos_tok", now + 10.0))
+        self.assertNotIn("pos_tok", S.IDENT_CACHE)
+        self.assertFalse(S._neg_cache_hit("neg_tok", now + 30.0))
+        self.assertNotIn("neg_tok", S.IDENT_NEG_CACHE)
+
+    def test_token_caches_lru_eviction_and_expired_sweep(self):
+        S.IDENT_CACHE_MAX = 2
+        S.IDENT_NEG_CACHE_MAX = 2
+        S.IDENT_NEG_TTL = 30
+        now = 2000.0
+
+        # Positive cache: move_to_end on get keeps 'a' over 'b'
+        S._ident_cache_put("a", "ua", now + 100, now)
+        S._ident_cache_put("b", "ub", now + 100, now)
+        self.assertEqual(S._ident_cache_get("a", now + 1), "ua")
+        S._ident_cache_put("c", "uc", now + 100, now + 1)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "c"])
+
+        # Updating an existing key at capacity does not evict the other live entry
+        S._ident_cache_put("a", "ua_new", now + 200, now + 2)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["c", "a"])
+        self.assertEqual(S._ident_cache_get("a", now + 2), "ua_new")
+
+        # Expired entry is swept before LRU eviction so a live entry is not displaced
+        S._ident_cache_put("c", "uc_exp", now + 5, now + 2)
+        S._ident_cache_put("d", "ud", now + 200, now + 5)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "d"])
+
+        # Negative cache: move_to_end on hit keeps 'na' over 'nb'
+        S._neg_cache_put("na", now)
+        S._neg_cache_put("nb", now)
+        self.assertTrue(S._neg_cache_hit("na", now + 1))
+        S._neg_cache_put("nc", now + 1)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+
+        # Updating an existing negative key at capacity does not evict the other entry
+        S._neg_cache_put("na", now + 5)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["nc", "na"])
+
+        # Touch 'nc' so live 'na' (expires at now + 35) is LRU while 'nc' (expires at now + 31) is MRU
+        self.assertTrue(S._neg_cache_hit("nc", now + 6))
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+        S._neg_cache_put("nd", now + 31)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nd"])
+
+    def test_prune_jobs_clears_expired_token_cache_entries(self):
+        S.IDENT_NEG_TTL = 30
+        now = time.time()
+        S._ident_cache_put("pos_expired", "u_old", now - 1.0, now - 10.0)
+        S._ident_cache_put("pos_live", "u_live", now + 300.0, now)
+        S._neg_cache_put("neg_expired", now - 31.0)
+        S._neg_cache_put("neg_live", now)
+
+        S.prune_jobs()
+
+        self.assertNotIn("pos_expired", S.IDENT_CACHE)
+        self.assertIn("pos_live", S.IDENT_CACHE)
+        self.assertNotIn("neg_expired", S.IDENT_NEG_CACHE)
+        self.assertIn("neg_live", S.IDENT_NEG_CACHE)
+
     def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
         # Prime a valid cached user and job before the burst
         valid_token = tok("legit")
