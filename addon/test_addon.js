@@ -515,6 +515,97 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
 });
 
+test('Failed recent jobs render recovery buttons with expected action parameters', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-err-default',
+          fileId: 'f-retry',
+          title: 'RetryMe.pdf',
+          status: 'error',
+          error: 'drive_error',
+          startedAt: 1700000000000,
+        },
+        {
+          jobId: 'j-err-searchable',
+          fileId: 'f-flat',
+          title: 'Searchable.pdf',
+          status: 'error',
+          error: 'already_searchable',
+          action: 'replace',
+          startedAt: 1700000001000,
+        },
+      ]),
+    },
+  });
+
+  const res = h.ctx.onOcrStatus();
+  assert.equal(res.navigation.op, 'pushCard');
+  assert.equal(h.fetchCalls.length, 0, 'cached terminal jobs should not trigger network polling');
+
+  const recentSection = res.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recentSection, 'expected Recent jobs section');
+
+  const buttons = recentSection.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 2);
+
+  // Recent jobs are rendered newest-first
+  const flattenBtn = buttons[0];
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR');
+  assert.equal(flattenBtn.style, 'FILLED');
+  assert.equal(flattenBtn.action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, flattenBtn.action.parameters), {
+    fileId: 'f-flat',
+    title: 'Searchable.pdf',
+    action: 'flatten',
+    origAction: 'replace',
+  });
+
+  const retryBtn = buttons[1];
+  assert.equal(retryBtn.text, 'Retry');
+  assert.equal(retryBtn.action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, retryBtn.action.parameters), {
+    fileId: 'f-retry',
+    title: 'RetryMe.pdf',
+    action: 'replace',
+    origAction: 'replace',
+  });
+});
+
+test('Active job with unknown or empty non-terminal status renders escaped status or Processing fallback', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-empty', title: 'Empty.pdf', startedAt: 1700000000000 },
+        { jobId: 'j-custom', title: 'Custom.pdf', startedAt: 1700000001000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: {
+                'j-empty': { status: '' },
+                'j-custom': { status: 'paused <1>' },
+              },
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const res = h.ctx.onOcrStatus();
+  const activeSection = res.navigation.card.sections.find((s) => s.header === 'Active jobs');
+  assert.ok(activeSection, 'expected Active jobs section');
+  assert.equal(activeSection.widgets[0].text, '<b>Custom.pdf</b><br>paused &lt;1&gt;');
+  assert.equal(activeSection.widgets[1].text, '<b>Empty.pdf</b><br>Processing');
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
