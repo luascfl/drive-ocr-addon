@@ -515,6 +515,75 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
 });
 
+test('Status card helpers omit <font color> tags while preserving semantic labels', () => {
+  const h = createHarness();
+
+  const activeHtml = h.ctx.formatActiveJobHtml_(
+    { title: 'Scan.pdf' },
+    { status: 'running', stage: 'ocr', pages_done: 2, pages_total: 10, run_s: 15 }
+  );
+  assert.doesNotMatch(activeHtml, /<font/i);
+  assert.match(activeHtml, /<b>Scan\.pdf<\/b>/);
+  assert.match(activeHtml, /Stage: Running OCR/);
+
+  const doneHtml = h.ctx.formatRecentJobHtml_({
+    title: 'Book.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 5,
+    run_s: 12,
+  });
+  assert.doesNotMatch(doneHtml, /<font/i);
+  assert.match(doneHtml, /<b>Book\.pdf<\/b>/);
+  assert.match(doneHtml, /Done, file replaced/);
+  assert.match(doneHtml, /Saved in add-on history/);
+
+  const errHtml = h.ctx.formatRecentJobHtml_({
+    title: 'Broken.pdf',
+    status: 'error',
+    error: 'already_has_text',
+  });
+  assert.doesNotMatch(errHtml, /<font/i);
+  assert.match(errHtml, /<b>Broken\.pdf<\/b>/);
+  assert.match(errHtml, /Failed:/);
+});
+
+test('buildStatusCard_ emits no <font> tags across notice, banner, active, and recent sections', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-done', title: 'Done.pdf', action: 'replace', status: 'done', pages: 2, run_s: 5, startedAt: 1700000000000 },
+        { jobId: 'j-err', title: 'Err.pdf', action: 'replace', status: 'error', error: 'already_has_text', startedAt: 1700000001000 },
+        { jobId: 'j-active', title: 'Live.pdf', action: 'replace', startedAt: 1700000002000 },
+      ]),
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 503; },
+          getContentText() { return JSON.stringify({ error: 'unavailable' }); },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_('Notice message');
+  const paragraphTexts = card.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'TextParagraph')
+    .map((w) => w.text);
+
+  assert.ok(paragraphTexts.length >= 5, 'expected notice, banner, active, and recent paragraphs');
+  paragraphTexts.forEach((text) => {
+    assert.doesNotMatch(text, /<font/i, `unexpected <font> tag in: ${text}`);
+  });
+  assert.ok(paragraphTexts.some((t) => t === 'Notice message'));
+  assert.ok(paragraphTexts.some((t) => /<b>OCR server is temporarily unavailable/.test(t)));
+  assert.ok(paragraphTexts.some((t) => /Done\.pdf/.test(t) && /Done/.test(t)));
+  assert.ok(paragraphTexts.some((t) => /Err\.pdf/.test(t) && /Failed:/.test(t)));
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
