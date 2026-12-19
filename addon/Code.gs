@@ -64,6 +64,14 @@ var OCR_ERRORS = {
     title: 'Too many pages',
     detail: 'This PDF exceeds the page limit. Split the PDF and try again.'
   },
+  page_too_large: {
+    title: 'Page too large',
+    detail: 'A page exceeds the maximum allowed dimensions. Resize or split the PDF and try again.'
+  },
+  ocr_timeout: {
+    title: 'OCR timed out',
+    detail: 'Processing took too long to finish. Try again, or split a large PDF into smaller files.'
+  },
   invalid_pdf: {
     title: 'Invalid PDF',
     detail: 'The file is corrupted or password-protected. Remove any password protection and try again.'
@@ -189,6 +197,8 @@ function formatJobError_(code, details) {
     detail = d.pages + ' pages exceeds the ' + d.max_pages + '-page limit. Split the PDF and try again.';
   } else if (code === 'too_large' && d.size_mb !== undefined && d.max_mb !== undefined) {
     detail = d.size_mb + ' MB exceeds the ' + d.max_mb + ' MB limit. Compress or split the PDF and try again.';
+  } else if (code === 'page_too_large' && d.page !== undefined && d.page !== null) {
+    detail = 'Page ' + d.page + ' exceeds the maximum allowed dimensions. Resize or split the PDF and try again.';
   }
   return { title: title, detail: detail };
 }
@@ -421,6 +431,13 @@ function startJob_(item, action, lang) {
   });
   var code = res.getResponseCode();
   var body = parseJsonSafe_(res.getContentText());
+  if (code === 400) {
+    if (body && body.error === 'unsupported language') {
+      try { CacheService.getScriptCache().remove(LANG_CACHE_KEY); } catch (e) { /* ignore */ }
+      throw new Error('Selected OCR language is no longer available on the server. Reopen the add-on to refresh available languages.');
+    }
+    throw new Error('The request was rejected by the OCR server. Check your selection and try again.');
+  }
   if (code === 401) {
     var authErr = new Error('Authorization expired or missing. Re-authorize OCR for Drive and try again.');
     authErr.isAuthError = true;
@@ -754,7 +771,7 @@ function buildRecoveryButton_(job, st) {
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
   }
-  if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed') {
+  if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText('Retry')
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
@@ -827,14 +844,13 @@ function formatRecentJobHtml_(job) {
     var doneLabel = OCR_DONE[action] || 'Done';
     var meta = [];
     if (job.pages) meta.push(job.pages + (job.pages === 1 ? ' page' : ' pages'));
-    if (job.run_s !== undefined) meta.push(job.run_s + ' s');
+    if (job.run_s !== undefined) meta.push(formatDuration_(job.run_s));
     if (action === 'replace') {
       if (job.rotated) meta.push('rotated ' + job.rotated + '\u00b0');
       if (job.split) meta.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
     }
     lines.push('<font color="#006e2b">' + escapeHtml_(doneLabel) + '</font>');
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
-    lines.push('<font color="#414754">Saved in add-on history</font>');
   } else if (job.status === 'error') {
     var errInfo = formatJobError_(job.error, job.error_details);
     lines.push('<font color="#ba1a1a">Failed: ' + escapeHtml_(errInfo.title) + '</font>');
