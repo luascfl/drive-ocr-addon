@@ -515,6 +515,91 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
 });
 
+test('Recent jobs Open and recovery buttons include distinct PDF names and preserve full title in action parameters', () => {
+  const longTitle = 'Quarterly_Financial_Report_2026_Final_Reviewed.pdf';
+  const expectedShortLongTitle = 'Quarterly_Financial_Report_20...';
+  assert.equal(expectedShortLongTitle.length, 32);
+
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j1', fileId: 'f1', title: 'Invoice_Jan.pdf', action: 'replace', status: 'done', result_id: 'res-1', startedAt: 1700000000000 },
+        { jobId: 'j2', fileId: 'f2', title: 'Contract_Feb.pdf', action: 'replace', status: 'done', result_id: 'res-2', startedAt: 1700000001000 },
+        { jobId: 'j3', fileId: 'f3', title: longTitle, action: 'replace', status: 'error', error: 'already_searchable', startedAt: 1700000002000 },
+        { jobId: 'j4', fileId: 'f4', title: 'Scan_04.pdf', action: 'replace', status: 'error', error: 'drive_unreachable', startedAt: 1700000003000 },
+        { jobId: 'j5', fileId: 'f5', title: 'Locked_05.pdf', action: 'replace', status: 'error', error: 'drive_not_found', startedAt: 1700000004000 },
+        { jobId: 'j6', fileId: 'f6', title: 'Expired_06.pdf', action: 'replace', status: 'error', error: 'drive_auth', startedAt: 1700000005000 },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recentSection = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recentSection, 'expected Recent jobs section');
+
+  const buttons = recentSection.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 6);
+
+  // Recent jobs are rendered in reverse chronological order (j6 -> j1)
+  assert.equal(buttons[0].text, 'Re-authorize for Expired_06.pdf');
+  assert.equal(buttons[0].action.functionName, 'onOcrRecover');
+  assert.equal(buttons[0].action.parameters.title, 'Expired_06.pdf');
+
+  assert.equal(buttons[1].text, 'Grant access to Locked_05.pdf');
+  assert.equal(buttons[1].action.functionName, 'onOcrRecover');
+  assert.equal(buttons[1].action.parameters.title, 'Locked_05.pdf');
+
+  assert.equal(buttons[2].text, 'Retry Scan_04.pdf');
+  assert.equal(buttons[2].action.functionName, 'onOcrRecover');
+  assert.equal(buttons[2].action.parameters.title, 'Scan_04.pdf');
+
+  assert.equal(buttons[3].text, 'Flatten and re-OCR ' + expectedShortLongTitle);
+  assert.equal(buttons[3].style, 'FILLED');
+  assert.equal(buttons[3].action.functionName, 'onOcrRecover');
+  assert.equal(buttons[3].action.parameters.title, longTitle);
+
+  assert.equal(buttons[4].text, 'Open Contract_Feb.pdf');
+  assert.equal(buttons[4].openLink.url, 'https://drive.google.com/file/d/res-2/view');
+
+  assert.equal(buttons[5].text, 'Open Invoice_Jan.pdf');
+  assert.equal(buttons[5].openLink.url, 'https://drive.google.com/file/d/res-1/view');
+});
+
+test('Recent jobs button labels normalize whitespace/control chars, fall back to PDF, and keep special characters unescaped', () => {
+  const exact32 = '1234567890123456789012345678.pdf';
+  assert.equal(exact32.length, 32);
+
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j1', fileId: 'f1', title: '', action: 'replace', status: 'done', result_id: 'res-1', startedAt: 1700000000000 },
+        { jobId: 'j2', fileId: 'f2', title: '   \n\t\r\u0000  ', action: 'replace', status: 'error', error: 'drive_error', startedAt: 1700000001000 },
+        { jobId: 'j3', fileId: 'f3', title: null, action: 'replace', status: 'error', error: 'drive_not_found', startedAt: 1700000002000 },
+        { jobId: 'j4', fileId: 'f4', title: 'A & B <Draft>\n\t2026.pdf', action: 'replace', status: 'done', result_id: 'res-4', startedAt: 1700000003000 },
+        { jobId: 'j5', fileId: 'f5', title: exact32, action: 'replace', status: 'done', result_id: 'res-5', startedAt: 1700000004000 },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recentSection = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recentSection, 'expected Recent jobs section');
+
+  const buttons = recentSection.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 5);
+
+  // Reverse chronological order (j5 -> j1)
+  assert.equal(buttons[0].text, 'Open ' + exact32);
+  assert.equal(buttons[1].text, 'Open A & B <Draft> 2026.pdf');
+  assert.equal(buttons[2].text, 'Grant access to PDF');
+  assert.equal(buttons[3].text, 'Retry PDF');
+  assert.equal(buttons[4].text, 'Open PDF');
+
+  // Adjacent TextParagraph still HTML-escapes special characters
+  const paragraphs = recentSection.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.match(paragraphs[1].text, /A &amp; B &lt;Draft&gt;/);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

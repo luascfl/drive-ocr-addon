@@ -41,6 +41,7 @@ var MAX_SELECTION = 10;
 var PENDING_TTL_MS = 5 * 60 * 1000;
 var JOB_TTL_MS = 60 * 60 * 1000;
 var MAX_TITLE_LEN = 120;
+var MAX_BUTTON_TITLE_LEN = 32;
 var PDF = 'application/pdf';
 
 var OCR_ERRORS = {
@@ -332,6 +333,14 @@ function escapeHtml_(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/** Formats a file title for plain-text CardService.TextButton labels. */
+function formatButtonFileName_(title) {
+  var clean = String(title == null ? '' : title).replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim();
+  if (!clean) return 'PDF';
+  if (clean.length <= MAX_BUTTON_TITLE_LEN) return clean;
+  return clean.slice(0, MAX_BUTTON_TITLE_LEN - 3).replace(/\s+$/, '') + '...';
 }
 
 /** True when the file is the result of an OCR by this add-on and has not been edited since. */
@@ -746,28 +755,29 @@ function onOcrCancelQueue(e) {
 function buildRecoveryButton_(job, st) {
   var code = st.error;
   var title = String(job.title || 'PDF');
+  var shortTitle = formatButtonFileName_(job.title);
   var origAction = String(st.action || job.action || 'replace');
   if (code === 'already_searchable' || code === 'overlay_unavailable') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Flatten and re-OCR')
+    return CardService.newTextButton().setText('Flatten and re-OCR ' + shortTitle)
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
   }
   if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Retry')
+    return CardService.newTextButton().setText('Retry ' + shortTitle)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: origAction, origAction: origAction }));
   }
   if (code === 'drive_not_found') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Grant file access')
+    return CardService.newTextButton().setText('Grant access to ' + shortTitle)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'grant', origAction: origAction }));
   }
   if (code === 'drive_auth') {
-    return CardService.newTextButton().setText('Re-authorize')
+    return CardService.newTextButton().setText('Re-authorize for ' + shortTitle)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId || ''), title: title, action: 'reauthorize', origAction: origAction }));
   }
@@ -939,7 +949,7 @@ function buildStatusCard_(notice) {
           var recoverBtn = buildRecoveryButton_(j, j);
           if (recoverBtn) recentSection.addWidget(recoverBtn);
         } else if (j.result_id && j.status === 'done') {
-          recentSection.addWidget(CardService.newTextButton().setText('Open file')
+          recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
         }
       });
