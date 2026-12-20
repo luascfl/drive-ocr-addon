@@ -192,9 +192,9 @@ def log(**kw):
     print(json.dumps(kw, ensure_ascii=False), flush=True)
 
 
-def run(cmd, **kw):
+def run(cmd, *, check=False, **kw):
     timeout = kw.pop("timeout", CMD_TIMEOUT)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=check, **kw)
 
 
 def installed_languages():
@@ -255,16 +255,16 @@ def overlay_safe(src, pages):
     r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
     if r.returncode != 0:
         return False
-    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.M)
-    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.M)
-    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.M)
+    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.MULTILINE)
+    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
+    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
     return (len(rots) == len(media) == len(crop) == pages and all(x in ("0", "90", "180", "270") for x in rots)
             and media == crop)
 
 
 def page_count(path):
     r = run(["pdfinfo", path])
-    m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M) if r.returncode == 0 else None
+    m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.MULTILINE) if r.returncode == 0 else None
     return int(m.group(1)) if m else None
 
 
@@ -424,8 +424,8 @@ def detect_rotation(src, work, pages):
             continue
         r = run(["tesseract", base + ".pgm", "stdout", "--psm", "0"], env=env)
         os.remove(base + ".pgm")
-        rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.M)
-        conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.M)
+        rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.MULTILINE)
+        conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.MULTILINE)
         if rot and conf and float(conf.group(1)) >= OSD_MIN_CONF:
             votes.append(int(rot.group(1)) % 360)
     if not votes:
@@ -439,7 +439,7 @@ def page_sizes(path, pages):
     r = run(["pdfinfo", "-f", "1", "-l", str(pages), path])
     if r.returncode != 0:
         return []
-    return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.M)]
+    return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.MULTILINE)]
 
 
 def _check_dims(w, h, dpi, page_idx):
@@ -464,7 +464,7 @@ def validate_page_sizes(src, pages, dpi):
     for pno, x0, y0, x1, y1 in re.findall(
         r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
         r.stdout,
-        re.M,
+        re.MULTILINE,
     ):
         _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
 
@@ -510,7 +510,7 @@ def prepare_pdf(src, work, pages, info):
         rot = 0
     if rot:
         rotated = os.path.join(work, "rotated.pdf")
-        r = run(["qpdf", "--rotate=+%d" % rot, src, "--", rotated])
+        r = run(["qpdf", f"--rotate=+{rot}", src, "--", rotated])
         if r.returncode in (0, 3) and os.path.exists(rotated) and page_count(rotated) == pages:
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
@@ -576,9 +576,9 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     info = run(["pdfinfo", src])
     if info.returncode != 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
-    if re.search(r"^Encrypted:\s+yes", info.stdout, re.M):
+    if re.search(r"^Encrypted:\s+yes", info.stdout, re.MULTILINE):
         raise PdfRejected("invalid_pdf", "PDF is encrypted")
-    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.MULTILINE)
     if not m or int(m.group(1)) <= 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
     pages = int(m.group(1))
@@ -944,7 +944,7 @@ def process_job(job):
         _set_progress(job, stage="preparing")
         prep = {}
         try:
-            out, pages, per_page, mode, skipped = ocr_pdf(
+            out, pages, _per_page, mode, skipped = ocr_pdf(
                 src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep,
                 on_progress=lambda **kw: _set_progress(job, **kw),
             )
@@ -991,7 +991,7 @@ def process_job(job):
                     pass
             job["result_id"] = replaced["id"]
         else:
-            base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.I)
+            base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
             created, size_out = drive_upload(base + " (flatten).pdf", parents, out, token)
             if created.get("parents") != parents:
                 raise JobError("created_elsewhere")
@@ -1205,7 +1205,8 @@ class Handler(BaseHTTPRequestHandler):
             if remaining:
                 return self._json(400, {"error": "incomplete body"})
             out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
-            data = open(out, "rb").read()
+            with open(out, "rb") as f:
+                data = f.read()
             total = round(time.time() - t0, 2)
             log(ev="ok", bytes_in=size, bytes_out=len(data), pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
                 ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
