@@ -194,6 +194,22 @@ function createHarness(options) {
   };
 
   const UrlFetchApp = {
+    fetchAll(reqs) {
+      return (reqs || []).map((req) => {
+        const m = String(req.url || '').match(/\/drive\/v3\/files\/([^/?]+)/);
+        const id = m ? decodeURIComponent(m[1]) : '';
+        if (driveFiles[id]) {
+          return {
+            getResponseCode() { return 200; },
+            getContentText() { return JSON.stringify(driveFiles[id]); },
+          };
+        }
+        return {
+          getResponseCode() { return 404; },
+          getContentText() { return '{}'; },
+        };
+      });
+    },
     fetch(url, params) {
       if (url.endsWith('/health')) {
         if (opts.onHealth) return opts.onHealth(url, params);
@@ -204,6 +220,17 @@ function createHarness(options) {
       }
       fetchCalls.push({ url, params });
       if (opts.onFetch) return opts.onFetch(url, params);
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => {
+          jobCounter++;
+          return { fileId: item.fileId, http: 202, status: 'queued', jobId: 'job-' + jobCounter };
+        });
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: results.length }); },
+        };
+      }
       if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
         const body = JSON.parse(params.payload);
         const jobs = {};
@@ -394,8 +421,9 @@ test('Selection > 10 items shows truncation banner and runAction_ processes at m
   assert.equal(rows.length, 10);
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: twelve } });
-  const startCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(startCalls.length, 10);
+  const batchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(batchCalls.length, 1);
+  assert.equal(JSON.parse(batchCalls[0].params.payload).items.length, 10);
   assert.equal(res.notification.text, 'Started OCR for 10 PDFs.');
 });
 

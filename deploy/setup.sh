@@ -78,9 +78,19 @@ if [ "${SETUP_SKIP_CADDY:-0}" != "1" ]; then
     HOST="${IP//./-}.nip.io"
   fi
   if ! command -v caddy >/dev/null; then
-    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
-      | sed 's#^deb #deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] #' > /etc/apt/sources.list.d/caddy.list
+    CADDY_GPG_FPR="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
+    CADDY_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+    CADDY_KEY_TMP="$(mktemp)"
+    trap 'rm -f "${CADDY_KEY_TMP:-}"' EXIT
+    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$CADDY_KEY_TMP"
+    CADDY_ACTUAL_FPR="$(gpg --batch --show-keys --with-colons "$CADDY_KEY_TMP" | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')"
+    if [ "$CADDY_ACTUAL_FPR" != "$CADDY_GPG_FPR" ]; then
+      echo "Caddy GPG key fingerprint mismatch: got '${CADDY_ACTUAL_FPR}', expected '${CADDY_GPG_FPR}'" >&2
+      exit 1
+    fi
+    gpg --batch --dearmor --yes -o "$CADDY_KEYRING" "$CADDY_KEY_TMP"
+    rm -f "$CADDY_KEY_TMP"
+    printf 'deb [signed-by=%s] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n' "$CADDY_KEYRING" > /etc/apt/sources.list.d/caddy.list
     apt-get update -qq && apt-get install -y -qq caddy >/dev/null
   fi
   cat > /etc/caddy/Caddyfile <<EOF
