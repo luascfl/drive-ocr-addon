@@ -79,10 +79,15 @@ INSTALLED_LANGS = None
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
-BUSY = threading.Semaphore(1)  # one OCR CPU: the worker and /process do not run together
+OCR_LOCK = threading.Semaphore(1)  # one OCR CPU: ocr_pdf() runs at most one at a time
+BUSY = OCR_LOCK  # backwards-compatible alias
+ACTIVE_WORK = 0  # in-flight OCR jobs, revert jobs, and /process requests (under JOBS_LOCK)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
+REVERT_QUEUE = queue.Queue(maxsize=QUEUE_MAX)
+_WORKERS_LOCK = threading.Lock()
+_WORKERS_STARTED = False
 USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
 IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
 IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> (True, expiry); in memory only
@@ -1020,14 +1025,16 @@ def process_job(job):
         t_dl = time.time()
         job["bytes_in"] = drive_download(job["_file_id"], token, src)
         job["download_s"] = round(time.time() - t_dl, 2)
-        t_ocr = time.time()
         _set_progress(job, stage="preparing")
         prep = {}
         try:
-            out, pages, _per_page, mode, skipped = ocr_pdf(
-                src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep,
-                on_progress=lambda **kw: _set_progress(job, **kw),
-            )
+            with OCR_LOCK:
+                t_ocr = time.time()
+                out, pages, _per_page, mode, skipped = ocr_pdf(
+                    src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep,
+                    on_progress=lambda **kw: _set_progress(job, **kw),
+                )
+                ocr_elapsed = round(time.time() - t_ocr, 2)
         except ValueError as e:
             if isinstance(e, PdfRejected):
                 raise JobError(e.code, details=e.details) from e
@@ -1035,7 +1042,7 @@ def process_job(job):
         with JOBS_LOCK:
             job["pages"], job["mode"], job["skipped"] = pages, mode, skipped
             job["rotated"], job["split"] = prep.get("rotated", 0), prep.get("split", 0)
-            job["ocr_s"] = round(time.time() - t_ocr, 2)
+            job["ocr_s"] = ocr_elapsed
         _set_progress(job, stage="uploading")
         t_up = time.time()
         if action == "replace":
@@ -1081,10 +1088,38 @@ def process_job(job):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def worker():
+class _ActiveWork:
+    """Tracks in-flight OCR jobs, revert jobs, and /process requests for /health."""
+
+    def __enter__(self):
+        global ACTIVE_WORK
+        with JOBS_LOCK:
+            ACTIVE_WORK += 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global ACTIVE_WORK
+        with JOBS_LOCK:
+            ACTIVE_WORK = max(0, ACTIVE_WORK - 1)
+        return False
+
+
+def _active_work():
+    return _ActiveWork()
+
+
+def _job_lane(action):
+    return "revert" if action == "revert" else "ocr"
+
+
+def _job_queue(action):
+    return REVERT_QUEUE if action == "revert" else QUEUE
+
+
+def _run_worker(job_queue):
     while True:
-        job = QUEUE.get()
-        with BUSY:
+        job = job_queue.get()
+        with _active_work():
             with JOBS_LOCK:
                 job["status"], job["started"] = "running", time.time()
             try:
@@ -1107,11 +1142,25 @@ def worker():
         log(ev="job", status=job["status"], error=job.get("error"), pages=job.get("pages"), skipped=job.get("skipped"), mode=job.get("mode"), bytes_in=job.get("bytes_in"),
             bytes_out=job.get("bytes_out"), download_s=job.get("download_s"), ocr_s=job.get("ocr_s"), upload_s=job.get("upload_s"),
             wait_s=round(job["started"] - job["created"], 2), total_s=round(job["finished"] - job["created"], 2))
-        QUEUE.task_done()
+        job_queue.task_done()
+
+
+def worker():
+    _run_worker(QUEUE)
+
+
+def revert_worker():
+    _run_worker(REVERT_QUEUE)
 
 
 def start_worker():
-    threading.Thread(target=worker, daemon=True).start()
+    global _WORKERS_STARTED
+    with _WORKERS_LOCK:
+        if _WORKERS_STARTED:
+            return
+        threading.Thread(target=worker, name="ocr-worker", daemon=True).start()
+        threading.Thread(target=revert_worker, name="revert-worker", daemon=True).start()
+        _WORKERS_STARTED = True
 
 
 def prune_jobs():
@@ -1124,6 +1173,24 @@ def prune_jobs():
         _ttl_cache_prune_locked(IDENT_CACHE, now)
         _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
+
+
+def _queued_positions_locked(lane=None):
+    """Computes 1-based queue positions per lane; caller must hold JOBS_LOCK."""
+    by_lane = collections.defaultdict(list)
+    for j in JOBS.values():
+        if j.get("status") != "queued":
+            continue
+        j_lane = _job_lane(j.get("action"))
+        if lane is not None and j_lane != lane:
+            continue
+        by_lane[j_lane].append(j)
+    positions = {}
+    for items in by_lane.values():
+        items.sort(key=lambda j: (j["created"], j["id"]))
+        for idx, j in enumerate(items, 1):
+            positions[j["id"]] = idx
+    return positions
 
 
 def _public_state_locked(job, queued_positions=None):
@@ -1140,11 +1207,7 @@ def _public_state_locked(job, queued_positions=None):
         out["run_s"] = round((job.get("finished") or now) - job["started"], 1)
     if job.get("status") == "queued":
         if queued_positions is None:
-            queued = sorted(
-                (j for j in JOBS.values() if j.get("status") == "queued"),
-                key=lambda j: (j["created"], j["id"]),
-            )
-            queued_positions = {j["id"]: idx for idx, j in enumerate(queued, 1)}
+            queued_positions = _queued_positions_locked(lane=_job_lane(job.get("action")))
         pos = queued_positions.get(job.get("id"))
         if pos is not None:
             out["queue_pos"] = pos
@@ -1215,11 +1278,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/health":
+            with JOBS_LOCK:
+                busy = ACTIVE_WORK > 0 or OCR_LOCK._value == 0
+                queued = QUEUE.qsize() + REVERT_QUEUE.qsize()
             return self._json(200, {
                 "ok": True,
                 "version": VERSION,
-                "busy": BUSY._value == 0,
-                "queued": QUEUE.qsize(),
+                "busy": busy,
+                "queued": queued,
                 "languages": list(get_installed_languages()),
                 "max_active_jobs": USER_ACTIVE_MAX,
             })
@@ -1272,29 +1338,33 @@ class Handler(BaseHTTPRequestHandler):
         psm = q.get("psm", [None])[0]
         if psm is not None and psm not in {"3", "4", "6"}:
             return self._json(400, {"error": "invalid psm"})
-        if not BUSY.acquire(blocking=False):
-            return self._json(503, {"error": "busy, try again shortly"}, extra={"Retry-After": "30"})
         work = tempfile.mkdtemp(prefix="ocr_")
         t0 = time.time()
         try:
-            src = os.path.join(work, "in.pdf")
-            remaining = size
-            with open(src, "wb") as f:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    remaining -= len(chunk)
-            if remaining:
-                return self._json(400, {"error": "incomplete body"})
-            out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
-            with open(out, "rb") as f:
-                out_size = os.fstat(f.fileno()).st_size
-                total = round(time.time() - t0, 2)
-                log(ev="ok", bytes_in=size, bytes_out=out_size, pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
-                    ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
-                self._send_file(200, f, out_size, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
+            with _active_work():
+                src = os.path.join(work, "in.pdf")
+                remaining = size
+                with open(src, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+                if remaining:
+                    return self._json(400, {"error": "incomplete body"})
+                if not OCR_LOCK.acquire(blocking=False):
+                    return self._json(503, {"error": "busy, try again shortly"}, extra={"Retry-After": "30"})
+                try:
+                    out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
+                finally:
+                    OCR_LOCK.release()
+                with open(out, "rb") as f:
+                    out_size = os.fstat(f.fileno()).st_size
+                    total = round(time.time() - t0, 2)
+                    log(ev="ok", bytes_in=size, bytes_out=out_size, pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
+                        ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
+                    self._send_file(200, f, out_size, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
         except ValueError as e:
             log(ev="rejected", reason=str(e)[:80])
             self._json(422, {"error": str(e)})
@@ -1303,7 +1373,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": "processing failed"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
-            BUSY.release()
 
     def _post_job(self):
         who = self._user()
@@ -1350,14 +1419,15 @@ class Handler(BaseHTTPRequestHandler):
                 }, extra={"Retry-After": "300"})
             USER_JOBS[user] = recent + [now]
             JOBS[job["id"]] = job
+        target_queue = _job_queue(action)
         try:
-            QUEUE.put_nowait(job)
+            target_queue.put_nowait(job)
         except queue.Full:
             with JOBS_LOCK:
                 JOBS.pop(job["id"], None)
                 USER_JOBS[user].remove(now)
             return self._json(503, {"error": "queue is full, try again shortly"}, extra={"Retry-After": "60"})
-        self._json(202, {"jobId": job["id"], "status": "queued", "queued": QUEUE.qsize()})
+        self._json(202, {"jobId": job["id"], "status": "queued", "queued": target_queue.qsize()})
 
     def _post_jobs_status(self):
         who = self._user()
@@ -1381,11 +1451,7 @@ class Handler(BaseHTTPRequestHandler):
         prune_jobs()
         out = {}
         with JOBS_LOCK:
-            queued = sorted(
-                (j for j in JOBS.values() if j.get("status") == "queued"),
-                key=lambda j: (j["created"], j["id"]),
-            )
-            queued_positions = {j["id"]: idx for idx, j in enumerate(queued, 1)}
+            queued_positions = _queued_positions_locked()
             for jid in job_ids:
                 job = JOBS.get(jid)
                 if not job or job["_user"] != user:
@@ -1459,7 +1525,7 @@ class Handler(BaseHTTPRequestHandler):
                        "psm": psm, "_file_id": file_id, "_token": utoken, "_user": user}
                 JOBS[job["id"]] = job
                 try:
-                    QUEUE.put_nowait(job)
+                    _job_queue(action).put_nowait(job)
                 except queue.Full:
                     JOBS.pop(job["id"], None)
                     results.append({"fileId": file_id, "http": 503, "status": "error", "error": "queue is full, try again shortly"})
@@ -1468,7 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
                 active += 1
                 results.append({"fileId": file_id, "http": 202, "status": "queued", "jobId": job["id"]})
             USER_JOBS[user] = recent
-        self._json(200, {"results": results, "queued": QUEUE.qsize()})
+        self._json(200, {"results": results, "queued": QUEUE.qsize() + REVERT_QUEUE.qsize()})
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):
