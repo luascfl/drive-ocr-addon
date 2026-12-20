@@ -344,13 +344,42 @@ function escapeHtml_(s) {
     .replace(/'/g, '&#39;');
 }
 
+/** Fetches md5Checksum and appProperties for permitted PDFs in one parallel wave via Drive v3 REST API. */
+function fetchOurResults_(ids) {
+  var out = {};
+  if (!ids || !ids.length) return out;
+  var token = ScriptApp.getOAuthToken();
+  var reqs = ids.map(function (id) {
+    return {
+      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?fields=md5Checksum,appProperties&supportsAllDrives=true',
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true
+    };
+  });
+  try {
+    var responses = UrlFetchApp.fetchAll(reqs);
+    for (var i = 0; i < ids.length; i++) {
+      try {
+        var res = responses[i];
+        if (res && res.getResponseCode() === 200) {
+          var f = JSON.parse(res.getContentText());
+          var p = f.appProperties || {};
+          out[ids[i]] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum);
+        } else {
+          out[ids[i]] = false;
+        }
+      } catch (err) { out[ids[i]] = false; }
+    }
+  } catch (err) {
+    for (var j = 0; j < ids.length; j++) out[ids[j]] = false;
+  }
+  return out;
+}
+
 /** True when the file is the result of an OCR by this add-on and has not been edited since. */
 function isOurResult_(id) {
-  try {
-    var f = Drive.Files.get(id, { fields: 'md5Checksum,appProperties' });
-    var p = f.appProperties || {};
-    return !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum);
-  } catch (err) { return false; }
+  return !!fetchOurResults_([id])[id];
 }
 
 function loadPending_() {
@@ -399,6 +428,12 @@ function savePending_(ids, action, lang) {
 
 function clearPending_() { PropertiesService.getUserProperties().deleteProperty(PROP_PENDING); }
 
+function appendJobs_(newJobs) {
+  if (!newJobs || !newJobs.length) return;
+  var jobs = loadJobs_();
+  saveJobs_(jobs.concat(newJobs));
+}
+
 function actionStartedLabel_(action) {
   return { replace: 'OCR started', flatten: 'Flatten started', revert: 'Revert started' }[action] || 'OCR started';
 }
@@ -446,16 +481,109 @@ function startJob_(item, action, lang) {
   if (code === 429) throw new Error(formatQuotaError_(body));
   if (code === 503) throw new Error('The server queue is full. Try again in a minute.');
   if (code !== 202) throw new Error('Server error (HTTP ' + code + ')');
-  var jobs = loadJobs_();
-  jobs.push({
+  appendJobs_([{
     jobId: body.jobId,
     fileId: item.id,
     title: String(item.title || '').slice(0, MAX_TITLE_LEN),
     action: action,
     startedAt: Date.now()
-  });
-  saveJobs_(jobs);
+  }]);
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
+}
+
+/** Sends a batch of jobs in one request (falls back to serial /jobs with early stop on 401/429/503 if server returns 404). */
+function startJobsBatch_(items, action, lang) {
+  var out = { newJobs: [], started: 0, failed: 0, lastError: '', authFailed: false };
+  if (!items || !items.length) return out;
+  var activeLang = lang || getUserLang_();
+  var token = ScriptApp.getOAuthToken();
+  var now = Date.now();
+  try {
+    var res = UrlFetchApp.fetch(OCR_URL + '/jobs/batch', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + token },
+      payload: JSON.stringify({
+        items: items.map(function (it) { return { fileId: it.id, action: action, lang: activeLang }; })
+      })
+    });
+    var code = res.getResponseCode();
+    if (code === 200 || code === 202) {
+      var results = parseJsonSafe_(res.getContentText()).results || [];
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i], r = results[i] || {};
+        if (r.http === 202 && r.jobId) {
+          out.newJobs.push({
+            jobId: r.jobId,
+            fileId: it.id,
+            title: String(it.title || '').slice(0, MAX_TITLE_LEN),
+            action: action,
+            startedAt: now
+          });
+          out.started++;
+        } else if (r.http === 429) {
+          out.failed++;
+          out.lastError = formatQuotaError_({ error: r.error_code || r.error, error_details: r.error_details });
+        } else if (r.http === 503) {
+          out.failed++;
+          out.lastError = 'The server queue is full. Try again in a minute.';
+        } else {
+          out.failed++;
+          out.lastError = String(r.error || ('Server error (HTTP ' + (r.http || code) + ')')).slice(0, 140);
+        }
+      }
+      return out;
+    }
+    if (code === 401) {
+      out.authFailed = true;
+      return out;
+    }
+    if (code === 404) {
+      for (var j = 0; j < items.length; j++) {
+        var item = items[j];
+        var sres = UrlFetchApp.fetch(OCR_URL + '/jobs', {
+          method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+          headers: { Authorization: 'Bearer ' + token },
+          payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
+        });
+        var scode = sres.getResponseCode();
+        var sbody = parseJsonSafe_(sres.getContentText());
+        if (scode === 202 && sbody.jobId) {
+          out.newJobs.push({
+            jobId: sbody.jobId,
+            fileId: item.id,
+            title: String(item.title || '').slice(0, MAX_TITLE_LEN),
+            action: action,
+            startedAt: Date.now()
+          });
+          out.started++;
+        } else if (scode === 401) {
+          out.authFailed = true;
+          break;
+        } else if (scode === 429) {
+          out.failed += items.length - j;
+          out.lastError = formatQuotaError_(sbody);
+          break;
+        } else if (scode === 503) {
+          out.failed += items.length - j;
+          out.lastError = 'The server queue is full. Try again in a minute.';
+          break;
+        } else {
+          out.failed++;
+          out.lastError = 'Server error (HTTP ' + scode + ')';
+        }
+      }
+      return out;
+    }
+    var errBody = parseJsonSafe_(res.getContentText());
+    out.failed = items.length;
+    if (code === 429) out.lastError = formatQuotaError_(errBody);
+    else if (code === 503) out.lastError = 'The server queue is full. Try again in a minute.';
+    else out.lastError = 'Server error (HTTP ' + code + ')';
+  } catch (err) {
+    out.failed = items.length;
+    out.lastError = String((err && err.message) || err).slice(0, 140);
+  }
+  return out;
 }
 
 function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction) {
@@ -470,6 +598,14 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
   var activeFiles = activeFileIds_(loadJobs_());
+
+  var permittedIds = [];
+  items.forEach(function (it) {
+    if (it.mimeType === PDF && !startedIds[it.id] && !activeFiles[it.id] && it.addonHasFileScopePermission === true) {
+      permittedIds.push(it.id);
+    }
+  });
+  var ourResults = fetchOurResults_(permittedIds);
 
   var readyCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, pdfs = 0;
   var rows = items.map(function (it) {
@@ -488,7 +624,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       } else if (it.addonHasFileScopePermission !== true) {
         note = 'Needs permission';
         needAccessCount++;
-      } else if (isOurResult_(it.id)) {
+      } else if (ourResults[it.id]) {
         note = 'OCR done, can be reverted';
         revertibleCount++;
       } else {
@@ -618,7 +754,6 @@ function onDriveItemsSelected(e) {
   var items = allItems.slice(0, MAX_SELECTION);
   var itemsById = {};
   items.forEach(function (it) { itemsById[it.id] = it; });
-
   var pending = loadPending_();
   var pendingAction = pending ? pending.action : 'replace';
   var startedIds = {};
@@ -666,22 +801,31 @@ function runAction_(e, action) {
   var activeFiles = activeFileIds_(loadJobs_());
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
   var needAccessIds = [];
-  var authFailed = false;
+  var permitted = [];
   items.forEach(function (it) {
-    if (authFailed) return;
     if (it.mimeType !== PDF) { counts.skipped++; return; }
     if (action === 'replace' && activeFiles[it.id]) { counts.skipped++; return; }
     if (it.addonHasFileScopePermission !== true) { needAccessIds.push(it.id); return; }
-    if (action === 'revert' && !isOurResult_(it.id)) { counts.skipped++; return; }
-    try {
-      startJob_(it, action, lang);
-      counts.started++;
-    } catch (err) {
-      if (err && err.isAuthError) { authFailed = true; return; }
-      counts.failed++;
-      counts.lastError = String((err && err.message) || err).slice(0, 140);
-    }
+    permitted.push(it);
   });
+  var eligible = permitted;
+  if (action === 'revert' && permitted.length) {
+    var ourResults = fetchOurResults_(permitted.map(function (it) { return it.id; }));
+    eligible = [];
+    permitted.forEach(function (it) {
+      if (!ourResults[it.id]) counts.skipped++;
+      else eligible.push(it);
+    });
+  }
+  var authFailed = false;
+  if (eligible.length) {
+    var batch = startJobsBatch_(eligible, action, lang);
+    counts.started += batch.started;
+    counts.failed += batch.failed;
+    if (batch.lastError) counts.lastError = batch.lastError;
+    authFailed = batch.authFailed;
+    appendJobs_(batch.newJobs);
+  }
   if (authFailed) {
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
@@ -863,22 +1007,31 @@ function formatRecentJobHtml_(job) {
 
 function buildStatusCard_(notice) {
   var jobs = loadJobs_();
+  var now = Date.now();
   var activeIds = [];
+  var dirty = false;
   jobs.forEach(function (j) {
-    if (!isTerminalStatus_(j.status)) activeIds.push(j.jobId);
+    if (isTerminalStatus_(j.status)) return;
+    if (j.startedAt && (now - j.startedAt > JOB_TTL_MS)) {
+      j.status = 'expired';
+      j.finishedAt = now;
+      dirty = true;
+      return;
+    }
+    activeIds.push(j.jobId);
   });
 
   var liveStates = {};
   var banner = null;
-  var dirty = false;
 
   if (activeIds.length > 0) {
+    var token = ScriptApp.getOAuthToken();
     try {
       var res = UrlFetchApp.fetch(OCR_URL + '/jobs/status', {
         method: 'post',
         contentType: 'application/json',
         muteHttpExceptions: true,
-        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        headers: { Authorization: 'Bearer ' + token },
         payload: JSON.stringify({ jobIds: activeIds })
       });
       var code = res.getResponseCode();
@@ -897,6 +1050,36 @@ function buildStatusCard_(notice) {
             dirty = true;
           } else {
             liveStates[j.jobId] = st;
+          }
+        });
+      } else if (code === 404) {
+        jobs.forEach(function (j) {
+          if (isTerminalStatus_(j.status)) return;
+          try {
+            var sres = UrlFetchApp.fetch(OCR_URL + '/jobs/' + j.jobId, {
+              headers: { Authorization: 'Bearer ' + token },
+              muteHttpExceptions: true
+            });
+            var scode = sres.getResponseCode();
+            if (scode === 200) {
+              var st = parseJsonSafe_(sres.getContentText());
+              if (st.status === 'done' || st.status === 'error') {
+                cacheTerminalJob_(j, st);
+                dirty = true;
+              } else {
+                liveStates[j.jobId] = st;
+              }
+            } else if (scode === 404) {
+              j.status = 'expired';
+              j.finishedAt = Date.now();
+              dirty = true;
+            } else if (scode === 401) {
+              banner = 'Authorization expired. Reopen the add-on or refresh Drive, then try again.';
+            } else {
+              banner = 'Could not refresh job status (HTTP ' + scode + '). Try again shortly.';
+            }
+          } catch (err) {
+            banner = 'Could not reach the OCR server. Check your connection and try again.';
           }
         });
       } else if (code === 401) {
