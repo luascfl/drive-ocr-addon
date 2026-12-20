@@ -1,0 +1,16 @@
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E9",
+    "F",
+    "I",
+    "C4",
+    "UP",
+    "SIM115",
+    "PLW1510",
+    "RUF012",
+    "RUF059",
+    "FURB167",
+]
