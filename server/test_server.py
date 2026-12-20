@@ -4,6 +4,7 @@ Run: python3 -m unittest server.test_server -v   (needs tesseract, poppler-utils
 """
 import concurrent.futures
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -1170,6 +1171,7 @@ class SlowTokenInfo(BaseHTTPRequestHandler):
     in_flight = 0
     peak_in_flight = 0
     tokeninfo_calls = 0
+    about_calls = 0
     fail_mode = None  # None, "503"
 
     def log_message(self, *a):
@@ -1213,6 +1215,8 @@ class SlowTokenInfo(BaseHTTPRequestHandler):
         if not d:
             return self._reply(401, b"{}")
         if u.path == "/drive/v3/about":
+            with SlowTokenInfo.lock:
+                SlowTokenInfo.about_calls += 1
             return self._reply(200, json.dumps({"user": {"permissionId": "perm_" + d[0]}}).encode())
         return self._reply(404, b"{}")
 
@@ -1222,7 +1226,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
     def setUpClass(cls):
         cls.orig_state = (
             S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
-            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IDENT_INFLIGHT_WAIT, S.IP_LIMITER,
             S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
         )
         cls.mock_google = ThreadingHTTPServer(("127.0.0.1", 0), SlowTokenInfo)
@@ -1246,7 +1250,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         cls.mock_google.server_close()
         (
             S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
-            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IP_LIMITER,
+            S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IDENT_INFLIGHT_WAIT, S.IP_LIMITER,
             S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
         ) = cls.orig_state
 
@@ -1256,12 +1260,15 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             SlowTokenInfo.in_flight = 0
             SlowTokenInfo.peak_in_flight = 0
             SlowTokenInfo.tokeninfo_calls = 0
+            SlowTokenInfo.about_calls = 0
             SlowTokenInfo.fail_mode = None
         S.IDENT_CACHE.clear()
         S.IDENT_NEG_CACHE.clear()
+        S.IDENT_INFLIGHT.clear()
         S.JOBS.clear()
         S.TOKENINFO_SEM = threading.Semaphore(4)
         S.TOKENINFO_WAIT = 0.25
+        S.IDENT_INFLIGHT_WAIT = 25.0
         S.IDENT_CACHE_MAX = 1024
         S.IDENT_NEG_CACHE_MAX = 1024
         S.IDENT_NEG_TTL = 30
@@ -1333,6 +1340,77 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertLessEqual(len(S.IDENT_CACHE), 4)
         self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
 
+    def test_token_caches_enforce_expiry_boundary(self):
+        S.IDENT_NEG_TTL = 30
+        now = 1000.0
+        S._ident_cache_put("pos_tok", "user_1", now + 10.0, now)
+        S._neg_cache_put("neg_tok", now)
+
+        # Just before expiry: both hit
+        self.assertEqual(S._ident_cache_get("pos_tok", now + 9.9), "user_1")
+        self.assertTrue(S._neg_cache_hit("neg_tok", now + 29.9))
+
+        # Exact expiry boundary (exp <= now): both miss and evict the expired entry
+        self.assertIsNone(S._ident_cache_get("pos_tok", now + 10.0))
+        self.assertNotIn("pos_tok", S.IDENT_CACHE)
+        self.assertFalse(S._neg_cache_hit("neg_tok", now + 30.0))
+        self.assertNotIn("neg_tok", S.IDENT_NEG_CACHE)
+
+    def test_token_caches_lru_eviction_and_expired_sweep(self):
+        S.IDENT_CACHE_MAX = 2
+        S.IDENT_NEG_CACHE_MAX = 2
+        S.IDENT_NEG_TTL = 30
+        now = 2000.0
+
+        # Positive cache: move_to_end on get keeps 'a' over 'b'
+        S._ident_cache_put("a", "ua", now + 100, now)
+        S._ident_cache_put("b", "ub", now + 100, now)
+        self.assertEqual(S._ident_cache_get("a", now + 1), "ua")
+        S._ident_cache_put("c", "uc", now + 100, now + 1)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "c"])
+
+        # Updating an existing key at capacity does not evict the other live entry
+        S._ident_cache_put("a", "ua_new", now + 200, now + 2)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["c", "a"])
+        self.assertEqual(S._ident_cache_get("a", now + 2), "ua_new")
+
+        # Expired entry is swept before LRU eviction so a live entry is not displaced
+        S._ident_cache_put("c", "uc_exp", now + 5, now + 2)
+        S._ident_cache_put("d", "ud", now + 200, now + 5)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "d"])
+
+        # Negative cache: move_to_end on hit keeps 'na' over 'nb'
+        S._neg_cache_put("na", now)
+        S._neg_cache_put("nb", now)
+        self.assertTrue(S._neg_cache_hit("na", now + 1))
+        S._neg_cache_put("nc", now + 1)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+
+        # Updating an existing negative key at capacity does not evict the other entry
+        S._neg_cache_put("na", now + 5)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["nc", "na"])
+
+        # Touch 'nc' so live 'na' (expires at now + 35) is LRU while 'nc' (expires at now + 31) is MRU
+        self.assertTrue(S._neg_cache_hit("nc", now + 6))
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+        S._neg_cache_put("nd", now + 31)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nd"])
+
+    def test_prune_jobs_clears_expired_token_cache_entries(self):
+        S.IDENT_NEG_TTL = 30
+        now = time.time()
+        S._ident_cache_put("pos_expired", "u_old", now - 1.0, now - 10.0)
+        S._ident_cache_put("pos_live", "u_live", now + 300.0, now)
+        S._neg_cache_put("neg_expired", now - 31.0)
+        S._neg_cache_put("neg_live", now)
+
+        S.prune_jobs()
+
+        self.assertNotIn("pos_expired", S.IDENT_CACHE)
+        self.assertIn("pos_live", S.IDENT_CACHE)
+        self.assertNotIn("neg_expired", S.IDENT_NEG_CACHE)
+        self.assertIn("neg_live", S.IDENT_NEG_CACHE)
+
     def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
         # Prime a valid cached user and job before the burst
         valid_token = tok("legit")
@@ -1399,6 +1477,120 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         for code, headers, _ in results:
             if code == 503:
                 self.assertIn("Retry-After", headers)
+
+    def test_same_token_cold_burst_coalesces_into_single_upstream_check(self):
+        SlowTokenInfo.delay = 0.6
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.5
+        cold_token = tok("burstuser")
+        expected_user = hmac.new(S.KEY_SALT, b"perm_burstuser", "sha256").hexdigest()[:16]
+        S.JOBS["burstjob01"] = {"id": "burstjob01", "status": "queued", "created": time.time(), "_user": expected_user}
+
+        barrier = threading.Barrier(10)
+
+        def send(_):
+            barrier.wait()
+            return self._request("GET", "/jobs/burstjob01", {"Authorization": f"Bearer {cold_token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send, range(10)))
+
+        codes = [r[0] for r in results]
+        self.assertEqual(codes, [200] * 10)
+        self.assertTrue(all(r[2].get("status") == "queued" for r in results))
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+        self.assertEqual(SlowTokenInfo.about_calls, 1)
+        self.assertEqual(S.IDENT_INFLIGHT, {})
+        dumped = json.dumps(self.logs)
+        self.assertNotIn(cold_token, dumped)
+
+    def test_same_token_invalid_burst_coalesces_to_single_upstream_and_401(self):
+        SlowTokenInfo.delay = 0.3
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.2
+        bad_token = "invalid-token-coalesce-0001"
+
+        barrier = threading.Barrier(10)
+
+        def send(_):
+            barrier.wait()
+            return self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send, range(10)))
+
+        self.assertEqual([r[0] for r in results], [401] * 10)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+        self.assertEqual(SlowTokenInfo.about_calls, 0)
+        self.assertEqual(S.IDENT_INFLIGHT, {})
+
+        # Negative cache must serve subsequent requests without hitting tokeninfo again
+        S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
+        code_after, _, _ = self._request("GET", "/jobs/testjob01", {"Authorization": f"Bearer {bad_token}"})
+        self.assertEqual(code_after, 401)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+
+    def test_same_token_transient_503_burst_coalesces_without_negative_caching(self):
+        SlowTokenInfo.delay = 0.3
+        SlowTokenInfo.fail_mode = "503"
+        S.TOKENINFO_SEM = threading.Semaphore(4)
+        S.TOKENINFO_WAIT = 0.2
+        S.IP_LIMITER = S.IPRateLimiter(burst=20, rate=0.5, max_entries=4096)
+        valid_token = tok("transientuser")
+        expected_user = hmac.new(S.KEY_SALT, b"perm_transientuser", "sha256").hexdigest()[:16]
+        S.JOBS["transjob01"] = {"id": "transjob01", "status": "queued", "created": time.time(), "_user": expected_user}
+
+        barrier = threading.Barrier(10)
+
+        def send(_):
+            barrier.wait()
+            return self._request("GET", "/jobs/transjob01", {"Authorization": f"Bearer {valid_token}"}, timeout=10.0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(send, range(10)))
+
+        self.assertEqual([r[0] for r in results], [503] * 10)
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 1)
+        self.assertEqual(SlowTokenInfo.about_calls, 0)
+        self.assertEqual(S.IDENT_INFLIGHT, {})
+
+        # Transient 503 must not be negatively cached; a clean retry must succeed
+        SlowTokenInfo.fail_mode = None
+        SlowTokenInfo.delay = 0.0
+        code_retry, _, body_retry = self._request("GET", "/jobs/transjob01", {"Authorization": f"Bearer {valid_token}"})
+        self.assertEqual(code_retry, 200)
+        self.assertEqual(body_retry.get("status"), "queued")
+        self.assertEqual(SlowTokenInfo.tokeninfo_calls, 2)
+        self.assertEqual(SlowTokenInfo.about_calls, 1)
+
+    def test_inflight_unexpected_exception_cleans_up_without_deadlock(self):
+        started = threading.Event()
+        release = threading.Event()
+        orig_upstream = S._identify_upstream
+
+        def boom(token, h):
+            started.set()
+            release.wait(timeout=5.0)
+            raise RuntimeError("unexpected upstream failure")
+
+        S._identify_upstream = boom
+        try:
+            token = tok("boomuser")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                leader_fut = pool.submit(S.identify, token)
+                self.assertTrue(started.wait(timeout=5.0))
+                waiter_fut = pool.submit(S.identify, token)
+                # Give waiter a moment to attach to the in-flight event
+                time.sleep(0.05)
+                release.set()
+                with self.assertRaises(RuntimeError):
+                    leader_fut.result(timeout=5.0)
+                with self.assertRaises(S.AuthError) as ctx:
+                    waiter_fut.result(timeout=5.0)
+                self.assertEqual(ctx.exception.http, 503)
+            self.assertEqual(S.IDENT_INFLIGHT, {})
+        finally:
+            S._identify_upstream = orig_upstream
 
     def test_bounded_http_server_caps_workers_and_sets_socket_timeout(self):
         seen_timeouts = []
@@ -2197,6 +2389,7 @@ class LanguageSupport(unittest.TestCase):
         code, body = call(self.base, "GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+        self.assertEqual(body["max_active_jobs"], S.USER_ACTIVE_MAX)
 
     def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
         t = tok("lang_user")
@@ -2691,6 +2884,23 @@ class BatchStatusAndProgressTests(unittest.TestCase):
         dumped = json.dumps(res) + json.dumps(self.logs)
         for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
             self.assertNotIn(secret, dumped)
+
+
+class CheckDimsTests(unittest.TestCase):
+    def test_check_dims_attaches_page_detail_on_page_too_large(self):
+        cases = [
+            (0, 792, 300, 1),
+            (612, -10, 300, 2),
+            (S.MAX_PAGE_PT + 1, 792, 300, 3),
+            (612, S.MAX_PAGE_PT + 1, 300, 4),
+            (S.MAX_PAGE_PT, S.MAX_PAGE_PT, 600, 5),
+        ]
+        for w, h, dpi, page_idx in cases:
+            with self.subTest(w=w, h=h, dpi=dpi, page_idx=page_idx):
+                with self.assertRaises(S.PdfRejected) as ctx:
+                    S._check_dims(w, h, dpi, page_idx)
+                self.assertEqual(ctx.exception.code, "page_too_large")
+                self.assertEqual(ctx.exception.details, {"page": page_idx})
 
 
 class CountingFakeGoogle(FakeGoogle):
