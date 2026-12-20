@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server-tests:
+    name: Server tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install OCR and PDF system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            tesseract-ocr \
+            tesseract-ocr-por \
+            tesseract-ocr-eng \
+            tesseract-ocr-osd \
+            poppler-utils \
+            qpdf \
+            python3-pypdf \
+            imagemagick
+
+      - name: Ensure ImageMagick policy permits PDF generation
+        run: |
+          if [ -f /etc/ImageMagick-6/policy.xml ]; then
+            sudo sed -i 's/rights="none" pattern="PDF"/rights="read|write" pattern="PDF"/' /etc/ImageMagick-6/policy.xml
+          fi
+
+      - name: Verify required OCR binaries and Python dependencies
+        run: |
+          for cmd in tesseract pdftoppm pdfunite pdfinfo pdftotext pdfimages qpdf convert; do
+            command -v "$cmd" >/dev/null || { echo "Missing required binary: $cmd" >&2; exit 1; }
+          done
+          python3 -c "import pypdf"
+
+      - name: Run Python server test suite (fail on skip)
+        run: |
+          python3 - <<'PY'
+          import importlib.util  # noqa: F401
+          import sys
+          import unittest
+
+          program = unittest.main(
+              module=None,
+              argv=["unittest", "server.test_server", "-v"],
+              exit=False,
+          )
+          result = program.result
+          if not result.wasSuccessful():
+              sys.exit(1)
+          if result.skipped:
+              print(
+                  f"ERROR: {len(result.skipped)} test(s) were skipped; CI requires zero skips.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if result.testsRun == 0:
+              print("ERROR: no tests were executed.", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+  web-tests:
+    name: Web tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Run Bun web test suite
+        run: bun test web/searchable-pdf.test.mjs
+
+  deploy-tests:
+    name: Deploy contract tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run deploy update contract tests
+        run: bash deploy/test_update.sh
+
+  syntax-checks:
+    name: Syntax checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check Python syntax
+        run: python3 -m py_compile server/*.py scripts/*.py
+
+      - name: Check shell script syntax
+        run: bash -n deploy/*.sh scripts/*.sh
+
+      - name: Check Apps Script manifest JSON
+        run: python3 -m json.tool addon/appsscript.json > /dev/null
+
+      - name: Check web JavaScript module syntax
+        run: |
+          for file in web/*.mjs; do
+            node --check "$file"
+          done

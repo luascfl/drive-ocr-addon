@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+for cmd in ruff python3 bash node; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "pre-commit: required command '$cmd' not found in PATH" >&2
+    exit 1
+  fi
+done
+
+shopt -s nullglob
+
+py_files=(server/*.py scripts/*.py)
+sh_files=(deploy/*.sh scripts/*.sh .githooks/pre-commit)
+mjs_files=(web/*.mjs)
+
+ruff check .
+
+if ((${#py_files[@]} > 0)); then
+  python3 -m py_compile "${py_files[@]}"
+fi
+
+for f in "${sh_files[@]}"; do
+  bash -n "$f"
+done
+
+for f in "${mjs_files[@]}"; do
+  node --check "$f"
+done

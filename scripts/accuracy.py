@@ -3,8 +3,11 @@
 Collapses repeated whitespace and line breaks so OCR paragraph breaks are not penalized.
 Usage: accuracy.py ref.txt ocr.txt [--case-sensitive]
 """
-import argparse, difflib, re, sys
+import argparse
+import difflib
+import re
 from pathlib import Path
+
 
 def edit_distance(seq1, seq2):
     """Computes the exact edit distance (Levenshtein) between two sequences."""
@@ -37,6 +40,9 @@ def calculate_wer(ref, hyp):
         return 0.0 if not h_words else 1.0
     return edit_distance(r_words, h_words) / len(r_words)
 
+def tokenize(text):
+    return re.findall(r"\w+|[^\w\s]", text)
+
 def main():
     ap = argparse.ArgumentParser(description="Calcula CER e WER entre referencia e OCR.")
     ap.add_argument("ref", help="File with the reference ground-truth text")
@@ -55,8 +61,7 @@ def main():
     wer = calculate_wer(ref_text, ocr_text)
 
     # Tokens for the difflib ratio (historical compatibility)
-    tok = lambda t: re.findall(r"\w+|[^\w\s]", t)
-    r_tok, o_tok = tok(ref_text), tok(ocr_text)
+    r_tok, o_tok = tokenize(ref_text), tokenize(ocr_text)
     ratio = difflib.SequenceMatcher(None, r_tok, o_tok, autojunk=False).ratio()
 
     print(f"CER: {cer:.4f} ({cer*100:.2f}%)")
