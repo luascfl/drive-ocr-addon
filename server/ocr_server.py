@@ -1151,11 +1151,6 @@ def _public_state_locked(job, queued_positions=None):
     return out
 
 
-def public_state(job):
-    with JOBS_LOCK:
-        return _public_state_locked(job)
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "ocr/" + VERSION
 
