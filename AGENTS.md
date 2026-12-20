@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for contributors and coding agents working in `drive-ocr-addon`.
+Instructions and guidelines for contributors and coding agents working in `drive-ocr-addon`.
 
 ## Repository layout
 
@@ -10,9 +10,46 @@ Instructions for contributors and coding agents working in `drive-ocr-addon`.
 - `addon/`: Google Workspace Apps Script source (`Code.gs`) and manifest (`appsscript.json`).
 - `scripts/`: Local OCR pipeline, synthetic sample generators, and accuracy tooling.
 
+## Architecture constraints
+
+- `server/ocr_server.py` must stay **Python standard library only** — do not add third-party production dependencies.
+- Keep `VERSION`, `VERSION` in `server/ocr_server.py`, `OCR_VERSION` in `addon/Code.gs`, and `CHANGELOG.md` aligned when cutting a release (`server/test_server.py` and `deploy/update.sh --dry-run` verify version alignment).
+- Never commit real user documents; `samples/*` is ignored except `samples/synthetic/` and `samples/README.md`.
+- Private local notes and agent scratch files stay untracked (`.context/`, `GEMINI.md`, `CLAUDE.md`).
+
+## Git hook activation
+
+Enable the tracked pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+## Static lint and syntax checks (CI parity)
+
+Run the exact same strict checks enforced by `.githooks/pre-commit`, `.github/workflows/lint.yml`, and `.github/workflows/ci.yml`:
+
+```bash
+./.githooks/pre-commit
+```
+
+Or run each check individually:
+
+```bash
+ruff check .
+python3 -m py_compile server/*.py scripts/*.py
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+python3 -m json.tool addon/appsscript.json > /dev/null
+for f in web/*.mjs; do node --check "$f"; done
+```
+
+Notes:
+- Ruff rules are configured strictly in `pyproject.toml`. Do not disable or ignore rules to silence violations.
+- `addon/Code.gs` is intentionally excluded from `node --check` because Node rejects the `.gs` extension.
+
 ## Local verification (CI parity)
 
-All test suites are strictly offline and require no network access or Google credentials. Run all four CI checks locally before pushing changes.
+All test suites are strictly offline and require no network access or Google credentials. Run all checks locally before pushing changes.
 
 ### 1. Python server tests (`server-tests`)
 
@@ -69,16 +106,3 @@ bun test web/searchable-pdf.test.mjs
 ```bash
 bash deploy/test_update.sh
 ```
-
-### 4. Static syntax checks (`syntax-checks`)
-
-```bash
-python3 -m py_compile server/*.py scripts/*.py
-bash -n deploy/*.sh scripts/*.sh
-python3 -m json.tool addon/appsscript.json > /dev/null
-for file in web/*.mjs; do node --check "$file"; done
-```
-
-## Release version alignment
-
-When bumping versions, keep `VERSION`, `VERSION` in `server/ocr_server.py`, and `OCR_VERSION` in `addon/Code.gs` aligned (`server/test_server.py` and `deploy/update.sh --dry-run` verify this).
