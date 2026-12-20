@@ -23,6 +23,8 @@ if ((${#py_files[@]} > 0)); then
   python3 -m py_compile "${py_files[@]}"
 fi
 
+python3 scripts/bump_version.py --check
+
 for f in "${sh_files[@]}"; do
   bash -n "$f"
 done

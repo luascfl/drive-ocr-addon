@@ -111,6 +111,11 @@ jobs:
       - name: Check Python syntax
         run: python3 -m py_compile server/*.py scripts/*.py
 
+      - name: Verify synchronized version and bump script tests
+        run: |
+          python3 scripts/bump_version.py --check
+          python3 -m unittest scripts.test_bump_version -v
+
       - name: Check shell script syntax
         run: bash -n deploy/*.sh scripts/*.sh
 

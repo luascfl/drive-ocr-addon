@@ -13,7 +13,8 @@ Instructions and guidelines for contributors and coding agents working in `drive
 ## Architecture constraints
 
 - `server/ocr_server.py` must stay **Python standard library only** — do not add third-party production dependencies.
-- Keep `VERSION`, `VERSION` in `server/ocr_server.py`, `OCR_VERSION` in `addon/Code.gs`, and `CHANGELOG.md` aligned when cutting a release (`server/test_server.py` and `deploy/update.sh --dry-run` verify version alignment).
+- Keep `VERSION`, `VERSION` in `server/ocr_server.py`, `OCR_VERSION` in `addon/Code.gs`, and `CHANGELOG.md` aligned when cutting a release (`server/test_server.py`, `scripts/bump_version.py --check`, and `deploy/update.sh --dry-run` verify version alignment).
+- Pushes to `main` touching runtime or deploy files trigger `.github/workflows/bump-version.yml`, which runs `scripts/bump_version.py --if-unchanged-since` to automatically bump the patch version across all four files unless the version was already changed in that push. It also supports `workflow_dispatch` for an on-demand patch bump.
 - Never commit real user documents; `samples/*` is ignored except `samples/synthetic/` and `samples/README.md`.
 - Private local notes and agent scratch files stay untracked (`.context/`, `GEMINI.md`, `CLAUDE.md`).
 
