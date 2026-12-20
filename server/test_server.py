@@ -2418,5 +2418,200 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
 
 
+class CountingFakeGoogle(FakeGoogle):
+    tokeninfo_calls = 0
+    about_calls = 0
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/tokeninfo":
+            CountingFakeGoogle.tokeninfo_calls += 1
+        elif path == "/drive/v3/about":
+            CountingFakeGoogle.about_calls += 1
+        return super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/tokeninfo":
+            CountingFakeGoogle.tokeninfo_calls += 1
+        return super().do_POST()
+
+
+class BatchJobApiTests(unittest.TestCase):
+    """Unit and regression tests for POST /jobs/status and POST /jobs/batch (no OCR binaries required)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
+                      S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS)
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), CountingFakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.INSTALLED_LANGS = ("por", "eng", "ara", "heb")
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.google.shutdown()
+        (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
+         S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS) = cls._saved
+
+    def setUp(self):
+        CountingFakeGoogle.tokeninfo_calls = 0
+        CountingFakeGoogle.about_calls = 0
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.USER_JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
+        S.QUEUE_MAX = 5
+        S.QUEUE = S.queue.Queue(maxsize=S.QUEUE_MAX)
+        S.USER_ACTIVE_MAX = 2
+        S.USER_DAILY_MAX = 30
+        self.logs.clear()
+
+    def test_batch_status_polls_10_jobs_with_single_identify_and_isolates_foreign_and_pruned(self):
+        ana, bia = tok("ana"), tok("bia")
+        ana_key = S.identify(ana)
+        bia_key = S.identify(bia)
+        now = time.time()
+        with S.JOBS_LOCK:
+            S.JOBS["job_q_001"] = {"id": "job_q_001", "status": "queued", "created": now, "action": "replace", "_user": ana_key}
+            S.JOBS["job_r_002"] = {"id": "job_r_002", "status": "running", "created": now - 5, "started": now - 2, "action": "replace", "_user": ana_key}
+            S.JOBS["job_d_003"] = {"id": "job_d_003", "status": "done", "created": now - 20, "started": now - 15, "finished": now - 1,
+                                   "action": "replace", "pages": 3, "rotated": 90, "split": 1, "result_id": "FILE_RES_0003", "_user": ana_key}
+            S.JOBS["job_e_004"] = {"id": "job_e_004", "status": "error", "error": "invalid_pdf", "created": now - 10, "action": "flatten", "_user": ana_key}
+            S.JOBS["job_d_005"] = {"id": "job_d_005", "status": "done", "created": now - 12, "action": "revert", "result_id": "FILE_RES_0005", "_user": ana_key}
+            S.JOBS["job_d_006"] = {"id": "job_d_006", "status": "done", "created": now - 14, "action": "flatten", "result_id": "FILE_RES_0006", "_user": ana_key}
+            S.JOBS["job_d_007"] = {"id": "job_d_007", "status": "done", "created": now - 16, "action": "replace", "result_id": "FILE_RES_0007", "_user": ana_key}
+            # Pruned job (older than JOB_TTL and finished)
+            S.JOBS["job_old_08"] = {"id": "job_old_08", "status": "done", "created": now - S.JOB_TTL - 60, "action": "replace", "_user": ana_key}
+            # Another user's job
+            S.JOBS["job_bia_09"] = {"id": "job_bia_09", "status": "done", "created": now - 5, "action": "replace", "result_id": "SECRET_FILE_9", "_user": bia_key}
+            S.IDENT_CACHE.clear()
+        CountingFakeGoogle.tokeninfo_calls = 0
+        CountingFakeGoogle.about_calls = 0
+
+        ids = ["job_q_001", "job_r_002", "job_d_003", "job_e_004", "job_d_005",
+               "job_d_006", "job_d_007", "job_old_08", "job_bia_09", "job_miss10"]
+        code, body = call(self.base, "POST", "/jobs/status", {"jobIds": ids}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(CountingFakeGoogle.tokeninfo_calls, 1)
+        self.assertEqual(CountingFakeGoogle.about_calls, 1)
+
+        jobs = body["jobs"]
+        self.assertEqual(set(jobs.keys()), set(ids))
+        self.assertEqual(jobs["job_q_001"]["status"], "queued")
+        self.assertEqual(jobs["job_r_002"]["status"], "running")
+        self.assertEqual(jobs["job_d_003"]["status"], "done")
+        self.assertEqual(jobs["job_d_003"]["pages"], 3)
+        self.assertEqual(jobs["job_e_004"]["error"], "invalid_pdf")
+        # Pruned, foreign, and missing jobs return identical expired status with no data leakage
+        self.assertEqual(jobs["job_old_08"], {"status": "expired"})
+        self.assertEqual(jobs["job_bia_09"], {"status": "expired"})
+        self.assertEqual(jobs["job_miss10"], {"status": "expired"})
+        self.assertNotIn("SECRET_FILE_9", json.dumps(body))
+
+        # Backward compatibility: GET /jobs/<id> still works
+        self.assertEqual(call(self.base, "GET", "/jobs/job_d_003", token=ana)[0], 200)
+        self.assertEqual(call(self.base, "GET", "/jobs/job_bia_09", token=ana)[0], 404)
+
+    def test_batch_status_validation_and_auth(self):
+        ana = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_0001"]}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=ana), (200, {"jobs": {}}))
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": "not_a_list"}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": [f"job_{i:04d}" for i in range(11)]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["../bad"]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", ["not_a_dict"], token=ana)[0], 400)
+
+        old = S.TOKENINFO
+        S.IDENT_CACHE.clear()
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_0001"]}, token=ana)[0], 503)
+        finally:
+            S.TOKENINFO = old
+
+    def test_batch_submit_10_items_invokes_identify_once_and_enforces_active_limit(self):
+        ana, bia = tok("ana"), tok("bia")
+        items = [{"fileId": f"ARQUIVO_BATCH_{i:02d}", "action": "replace", "lang": "por+eng"} for i in range(10)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(CountingFakeGoogle.tokeninfo_calls, 1)
+        self.assertEqual(CountingFakeGoogle.about_calls, 1)
+
+        results = body["results"]
+        self.assertEqual(len(results), 10)
+        self.assertEqual([r["http"] for r in results], [202, 202] + [429] * 8)
+        self.assertTrue(all(r["status"] == "queued" and r.get("jobId") for r in results[:2]))
+        self.assertTrue(all(r["status"] == "error" and "usage limit" in r["error"] for r in results[2:]))
+        self.assertEqual(S.QUEUE.qsize(), 2)
+        self.assertEqual(len(S.JOBS), 2)
+
+        # Another user is unaffected and legacy POST /jobs still works
+        c2, r2 = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_SINGLE_01"}, token=bia)
+        self.assertEqual(c2, 202)
+        self.assertIn("jobId", r2)
+
+    def test_batch_submit_enforces_daily_limit(self):
+        S.USER_ACTIVE_MAX = 10
+        S.USER_DAILY_MAX = 3
+        S.QUEUE_MAX = 10
+        S.QUEUE = S.queue.Queue(maxsize=10)
+        ana = tok("ana")
+        items = [{"fileId": f"ARQUIVO_DAILY_{i:02d}", "action": "flatten"} for i in range(5)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 429, 429])
+        self.assertEqual(S.QUEUE.qsize(), 3)
+
+    def test_batch_submit_enforces_queue_max_saturation(self):
+        S.USER_ACTIVE_MAX = 10
+        S.USER_DAILY_MAX = 30
+        S.QUEUE_MAX = 3
+        S.QUEUE = S.queue.Queue(maxsize=3)
+        ana = tok("ana")
+        items = [{"fileId": f"ARQUIVO_QUEUE_{i:02d}", "action": "replace"} for i in range(5)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 503, 503])
+        self.assertEqual(S.QUEUE.qsize(), 3)
+        self.assertEqual(len(S.JOBS), 3)
+        ana_key = S.identify(ana)
+        self.assertEqual(len(S.USER_JOBS[ana_key]), 3)  # 503 items do not consume daily quota
+
+    def test_batch_submit_invalid_payloads_and_privacy(self):
+        ana = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001"}]}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": []}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": f"ARQUIVO_00{i:02d}"} for i in range(11)]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": ["not_a_dict"]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "../bad"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "action": "delete"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "lang": "../x"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "psm": "99"}]}, token=ana)[0], 400)
+        self.assertEqual(S.QUEUE.qsize(), 0)
+        # Ensure no tokens, file IDs, or user identifiers leak into logs
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_SECRET_99"}]}, token=ana)
+        self.assertEqual(code, 200)
+        jid = body["results"][0]["jobId"]
+        call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=ana)
+        log_dump = json.dumps(self.logs)
+        for secret in (ana, "ARQUIVO_SECRET_99", "perm_ana", "ana"):
+            self.assertNotIn(secret, log_dump)
+
+
 if __name__ == "__main__":
     unittest.main()
