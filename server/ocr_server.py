@@ -85,7 +85,8 @@ JOBS_LOCK = threading.Lock()
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
 IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
-IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> expiry; in memory only
+IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> (True, expiry); in memory only
+IDENT_INFLIGHT = {}  # sha256(token) -> _IdentFlight; coalesces concurrent verifications of the same token
 KEY_SALT = secrets.token_bytes(32)  # changes on every start: user keys are not comparable across runs
 IDENT_TTL = 300
 IDENT_CACHE_MAX = int(os.environ.get("OCR_IDENT_CACHE_MAX", "1024"))
@@ -95,6 +96,7 @@ ALLOWED_AUD = {a.strip() for a in os.environ.get("OCR_ALLOWED_AUD", "").split(",
 TOKENINFO = os.environ.get("OCR_TOKENINFO_URL", "https://oauth2.googleapis.com/tokeninfo")
 TOKENINFO_CONCURRENCY = int(os.environ.get("OCR_TOKENINFO_CONCURRENCY", "4"))
 TOKENINFO_WAIT = float(os.environ.get("OCR_TOKENINFO_WAIT", "0.5"))
+IDENT_INFLIGHT_WAIT = float(os.environ.get("OCR_IDENT_INFLIGHT_WAIT", "25"))
 TOKENINFO_SEM = threading.Semaphore(TOKENINFO_CONCURRENCY)
 MAX_WORKERS = int(os.environ.get("OCR_MAX_WORKERS", "16"))
 SOCKET_TIMEOUT = float(os.environ.get("OCR_SOCKET_TIMEOUT", "30"))
@@ -448,11 +450,19 @@ def page_sizes(path, pages):
 
 def _check_dims(w, h, dpi, page_idx):
     if w <= 0 or h <= 0:
-        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions")
+        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions", details={"page": page_idx})
     if w > MAX_PAGE_PT or h > MAX_PAGE_PT:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)",
+            details={"page": page_idx},
+        )
     if (w * dpi / 72.0) * (h * dpi / 72.0) > MAX_PIXELS:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum rasterized size")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum rasterized size",
+            details={"page": page_idx},
+        )
 
 
 def validate_page_sizes(src, pages, dpi):
@@ -788,68 +798,66 @@ class AuthError(Exception):
         self.retry_after = retry_after
 
 
-def _ident_cache_get(h, now):
+class _IdentFlight:
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+
+
+def _ttl_cache_prune_locked(cache, now):
+    """Deletes expired entries from a TTL cache; caller must hold JOBS_LOCK."""
+    for k in [k for k, (_, exp) in cache.items() if exp <= now]:
+        del cache[k]
+
+
+def _ttl_cache_get_locked(cache, key, now):
+    """Looks up a TTL cache entry and updates LRU order; caller must hold JOBS_LOCK."""
+    hit = cache.get(key)
+    if hit is None:
+        return None
+    value, exp = hit
+    if exp <= now:
+        cache.pop(key, None)
+        return None
+    cache.move_to_end(key)
+    return value
+
+
+def _ttl_cache_get(cache, key, now):
     with JOBS_LOCK:
-        hit = IDENT_CACHE.get(h)
-        if not hit:
-            return None
-        if hit[1] <= now:
-            IDENT_CACHE.pop(h, None)
-            return None
-        IDENT_CACHE.move_to_end(h)
-        return hit[0]
+        return _ttl_cache_get_locked(cache, key, now)
+
+
+def _ttl_cache_put(cache, max_size, key, value, exp, now):
+    with JOBS_LOCK:
+        if len(cache) >= max_size and key not in cache:
+            _ttl_cache_prune_locked(cache, now)
+            while len(cache) >= max_size and cache:
+                cache.popitem(last=False)
+        cache[key] = (value, exp)
+        cache.move_to_end(key)
+
+
+def _ident_cache_get(h, now):
+    return _ttl_cache_get(IDENT_CACHE, h, now)
 
 
 def _ident_cache_put(h, key, exp, now):
-    with JOBS_LOCK:
-        if len(IDENT_CACHE) >= IDENT_CACHE_MAX and h not in IDENT_CACHE:
-            for k in [k for k, (_, e) in IDENT_CACHE.items() if e <= now]:
-                del IDENT_CACHE[k]
-            while len(IDENT_CACHE) >= IDENT_CACHE_MAX and IDENT_CACHE:
-                IDENT_CACHE.popitem(last=False)
-        IDENT_CACHE[h] = (key, exp)
-        IDENT_CACHE.move_to_end(h)
+    _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
 
 
 def _neg_cache_hit(h, now):
-    with JOBS_LOCK:
-        exp = IDENT_NEG_CACHE.get(h)
-        if exp is None:
-            return False
-        if exp <= now:
-            IDENT_NEG_CACHE.pop(h, None)
-            return False
-        IDENT_NEG_CACHE.move_to_end(h)
-        return True
+    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
 
 
 def _neg_cache_put(h, now):
-    with JOBS_LOCK:
-        if len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and h not in IDENT_NEG_CACHE:
-            for k in [k for k, e in IDENT_NEG_CACHE.items() if e <= now]:
-                del IDENT_NEG_CACHE[k]
-            while len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and IDENT_NEG_CACHE:
-                IDENT_NEG_CACHE.popitem(last=False)
-        IDENT_NEG_CACHE[h] = now + IDENT_NEG_TTL
-        IDENT_NEG_CACHE.move_to_end(h)
+    _ttl_cache_put(IDENT_NEG_CACHE, IDENT_NEG_CACHE_MAX, h, True, now + IDENT_NEG_TTL, now)
 
 
-def identify(token):
-    """Validates the user's OAuth token and returns an anonymous user key.
-
-    1. tokeninfo: the `aud` must be the add-on's client ID (OCR_ALLOWED_AUD) and the scope must include drive.file,
-       so only someone holding a token issued for our add-on gets in. That response carries no user or e-mail.
-    2. Drive about.get (allowed with drive.file): `permissionId` identifies the user. It becomes an HMAC with a
-       random key that exists only in process memory; nothing that identifies the person is stored or logged.
-    The result is cached (in memory only) for up to 5 min or until the token expires.
-    """
-    h = hashlib.sha256(token.encode()).hexdigest()
-    now = time.time()
-    cached = _ident_cache_get(h, now)
-    if cached is not None:
-        return cached
-    if _neg_cache_hit(h, now):
-        raise AuthError(401)
+def _identify_upstream(token, h):
     if not TOKENINFO_SEM.acquire(timeout=TOKENINFO_WAIT):
         raise AuthError(503, retry_after=5)
     try:
@@ -893,6 +901,54 @@ def identify(token):
     now = time.time()
     _ident_cache_put(h, key, now + min(IDENT_TTL, left), now)
     return key
+
+
+def identify(token):
+    """Validates the user's OAuth token and returns an anonymous user key.
+
+    1. tokeninfo: the `aud` must be the add-on's client ID (OCR_ALLOWED_AUD) and the scope must include drive.file,
+       so only someone holding a token issued for our add-on gets in. That response carries no user or e-mail.
+    2. Drive about.get (allowed with drive.file): `permissionId` identifies the user. It becomes an HMAC with a
+       random key that exists only in process memory; nothing that identifies the person is stored or logged.
+    The result is cached (in memory only) for up to 5 min or until the token expires.
+    """
+    h = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    with JOBS_LOCK:
+        cached = _ttl_cache_get_locked(IDENT_CACHE, h, now)
+        if cached is not None:
+            return cached
+        if _ttl_cache_get_locked(IDENT_NEG_CACHE, h, now) is not None:
+            raise AuthError(401)
+        flight = IDENT_INFLIGHT.get(h)
+        if flight is None:
+            flight = _IdentFlight()
+            IDENT_INFLIGHT[h] = flight
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        if not flight.done.wait(timeout=IDENT_INFLIGHT_WAIT):
+            raise AuthError(503, retry_after=5)
+        if flight.error is not None:
+            if isinstance(flight.error, AuthError):
+                raise AuthError(flight.error.http, retry_after=flight.error.retry_after)
+            raise AuthError(503)
+        if flight.result is None:
+            raise AuthError(503)
+        return flight.result
+    try:
+        key = _identify_upstream(token, h)
+        flight.result = key
+        return key
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with JOBS_LOCK:
+            if IDENT_INFLIGHT.get(h) is flight:
+                del IDENT_INFLIGHT[h]
+        flight.done.set()
 
 
 def revert_job(job, meta, token, work):
@@ -1065,10 +1121,8 @@ def prune_jobs():
             del JOBS[jid]
         for u in [u for u, ts in USER_JOBS.items() if not any(now - t < 86400 for t in ts)]:
             del USER_JOBS[u]
-        for h in [h for h, (_, exp) in IDENT_CACHE.items() if exp <= now]:
-            del IDENT_CACHE[h]
-        for h in [h for h, exp in IDENT_NEG_CACHE.items() if exp <= now]:
-            del IDENT_NEG_CACHE[h]
+        _ttl_cache_prune_locked(IDENT_CACHE, now)
+        _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
 
 
@@ -1167,6 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": BUSY._value == 0,
                 "queued": QUEUE.qsize(),
                 "languages": list(get_installed_languages()),
+                "max_active_jobs": USER_ACTIVE_MAX,
             })
         m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]{6,40})", path)
         if m:
