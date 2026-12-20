@@ -2197,6 +2197,7 @@ class LanguageSupport(unittest.TestCase):
         code, body = call(self.base, "GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+        self.assertEqual(body["max_active_jobs"], S.USER_ACTIVE_MAX)
 
     def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
         t = tok("lang_user")

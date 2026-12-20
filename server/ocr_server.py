@@ -1180,6 +1180,7 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": BUSY._value == 0,
                 "queued": QUEUE.qsize(),
                 "languages": list(get_installed_languages()),
+                "max_active_jobs": USER_ACTIVE_MAX,
             })
         m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]{6,40})", path)
         if m:

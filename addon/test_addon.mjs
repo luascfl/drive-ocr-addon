@@ -303,10 +303,10 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed.');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later.).');
 });
 
-test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and preserves permission request flow', () => {
+test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips ungranted PDFs', () => {
   const { sandbox, stats, propsStore } = createHarness({
     onDriveFetch(req) {
       if (req.url.includes('FILE_ID_0001')) {
@@ -315,12 +315,17 @@ test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and prese
       return [200, { md5Checksum: 'm2', appProperties: {} }];
     },
     onFetch(url, params) {
-      assert.equal(url, 'https://ocr.example.test/jobs/batch');
-      const items = JSON.parse(params.payload).items;
-      assert.equal(items.length, 1);
-      assert.equal(items[0].fileId, 'FILE_ID_0001');
-      assert.equal(items[0].action, 'revert');
-      return [200, { results: [{ fileId: 'FILE_ID_0001', http: 202, status: 'queued', jobId: 'rev_job_1' }], queued: 1 }];
+      if (url === 'https://ocr.example.test/jobs/batch') {
+        const items = JSON.parse(params.payload).items;
+        assert.equal(items.length, 1);
+        assert.equal(items[0].fileId, 'FILE_ID_0001');
+        assert.equal(items[0].action, 'revert');
+        return [200, { results: [{ fileId: 'FILE_ID_0001', http: 202, status: 'queued', jobId: 'rev_job_1' }], queued: 1 }];
+      }
+      if (url === 'https://ocr.example.test/jobs/status') {
+        return [200, { jobs: { rev_job_1: { status: 'queued' } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
     },
   });
 
@@ -330,10 +335,11 @@ test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and prese
   ];
   const resp = sandbox.onOcrRevert({ drive: { selectedItems: items } });
   assert.equal(stats.fetchAllCalls, 1);
-  assert.equal(stats.fetchCalls.length, 1);
-  assert.equal(resp.requestFileScope, 'FILE_NO_PERM');
-  assert.deepEqual(JSON.parse(propsStore.get('OCR_PENDING')).ids, ['FILE_NO_PERM']);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(resp.requestFileScope, undefined);
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 1);
+  assert.equal(resp.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
 });
 
 test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS once', () => {
@@ -356,7 +362,10 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   assert.equal(submitCalls.length, 4);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed.');
+  assert.equal(
+    resp.notification.text,
+    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.).'
+  );
 });
 
 test('buildStatusCard_ skips cached terminal & locally expired jobs, polls active jobs in 1 call, and makes 0 calls once terminal', () => {
