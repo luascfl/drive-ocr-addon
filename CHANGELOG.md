@@ -1,6 +1,21 @@
 # Changelog
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
+
+## [0.1.6] - 2026-12-20
+
+### Changed
+- ci: auto-bump release version on main updates
+- fix(addon): align post-merge activeFileActions_, HEALTH_CACHE_KEY, and test_addon.js
+- Narrow OCR lock to ocr_pdf() and add dedicated revert lane
+- Remove unused server wrapper and dead add-on status code
+- Declare light/dark doc colors and inherit host card text colors
+- Add per-token in-flight coalescing to identify()
+- Include PDF names in Recent jobs button labels
+- Consolidate token cache TTL and LRU helpers in server/ocr_server.py
+- Reconcile active job status on Drive card load
+- Align batch action eligibility and surface full failure details
+
 ## [0.1.5] - 2026-10-18
 
 ### Fixed
