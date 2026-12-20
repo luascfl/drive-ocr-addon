@@ -1,4 +1,4 @@
-# Private working context (notes, evidence, state) and agent profile files stay on disk only.
+# Private working context (notes, evidence, state) and local agent profile files stay on disk only.
 .context/
 GEMINI.md
 CLAUDE.md
