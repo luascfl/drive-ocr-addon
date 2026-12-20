@@ -49,14 +49,60 @@ Per user: 2 active jobs and 30 jobs per 24 hours. Per file: 50 MB and 60 pages. 
 
 ## Running the tests
 
-The server tests run against a fake Google (token info, Drive and upload endpoints), so they need no network and no Google account.
+All test suites run offline and need no network and no Google account. GitHub Actions (`.github/workflows/ci.yml`) runs four parallel checks on every pull request and push to `main`:
+
+### Server tests
+
+The server tests run against a fake Google (token info, Drive and upload endpoints):
 
 ```bash
 sudo apt-get install tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-osd poppler-utils qpdf python3-pypdf imagemagick
 python3 -m unittest server.test_server -v
+bun test web/
+./deploy/test_update.sh
 ```
 
-Tests that depend on `qpdf` or `pypdf` are skipped when they are missing. Without `qpdf` the server cannot add a text layer to the original, so Start OCR is refused (`overlay_unavailable`) and only Flatten works; without `pypdf` double-page spreads are not split.
+If `/etc/ImageMagick-6/policy.xml` restricts PDF writes on your machine, allow `PDF` read/write so `synthetic_pdf` can generate test fixtures. Tests that depend on `qpdf` or `pypdf` are skipped locally when they are missing (CI treats any skipped server test as a failure). Without `qpdf` the server cannot add a text layer to the original, so Start OCR is refused (`overlay_unavailable`) and only Flatten works; without `pypdf` double-page spreads are not split.
+
+### Web tests
+
+```bash
+bun test web/searchable-pdf.test.mjs
+```
+
+### Deploy contract tests
+
+```bash
+bash deploy/test_update.sh
+```
+
+### Syntax checks
+
+```bash
+python3 -m py_compile server/*.py scripts/*.py
+bash -n deploy/*.sh scripts/*.sh
+python3 -m json.tool addon/appsscript.json > /dev/null
+for file in web/*.mjs; do node --check "$file"; done
+```
+
+### Pre-commit hook and static checks
+
+Enable the tracked Git pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook (and CI) runs the following strict static checks:
+
+```bash
+ruff check .
+python3 -m py_compile server/*.py scripts/*.py
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+for f in web/*.mjs; do node --check "$f"; done
+```
+
+You can also run all static checks at once with `./.githooks/pre-commit`. `addon/Code.gs` is excluded from `node --check` because Node rejects the `.gs` file extension.
 
 ## Setting up a server
 
