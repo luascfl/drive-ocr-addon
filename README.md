@@ -83,6 +83,25 @@ python3 -m json.tool addon/appsscript.json > /dev/null
 for file in web/*.mjs; do node --check "$file"; done
 ```
 
+### Pre-commit hook and static checks
+
+Enable the tracked Git pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook (and CI) runs the following strict static checks:
+
+```bash
+ruff check .
+python3 -m py_compile server/*.py scripts/*.py
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+for f in web/*.mjs; do node --check "$f"; done
+```
+
+You can also run all static checks at once with `./.githooks/pre-commit`. `addon/Code.gs` is excluded from `node --check` because Node rejects the `.gs` file extension.
+
 ## Setting up a server
 
 On a fresh Ubuntu 24.04 VM, `sudo OCR_ALLOWED_AUD=<client id> ./deploy/setup.sh` installs the packages, a 2 GB swap, the systemd unit, 14-day journal retention and Caddy with an automatic HTTPS certificate (`OCR_HOST` overrides the default `<ip-with-dashes>.nip.io`). It is safe to run again: it keeps an existing token. It was tested in an Ubuntu 24.04 container without systemd and Caddy (packages, files, swap and `/health`, run twice); the systemd, Caddy and firewall parts were taken from the working VM but not re-run on a second VM. The cloud firewall must allow TCP 80 and 443.
@@ -117,7 +136,7 @@ Put an HTTPS reverse proxy in front of it. Other settings: `OCR_REQUIRED_SCOPE` 
 
 The installed add-on version appears below the title on the home, selected-file and job-status cards. Reopen the panel or refresh Drive after updating the script if an old card is still displayed. This label identifies the installed add-on code; the server reports its own version at `/health`. When preparing a release, keep `OCR_VERSION` in `addon/Code.gs`, `VERSION`, and the server's `VERSION` aligned.
 
-Languages: the add-on currently asks for Portuguese and English (`por+eng`). The server accepts any installed Tesseract language code.
+Languages: choose one or more installed OCR languages in the Drive sidebar (Portuguese and English by default, plus Arabic and Hebrew). Your selection is saved per user and validated against the languages reported by the server at `/health`.
 
 ## License
 

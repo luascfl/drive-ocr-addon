@@ -3,7 +3,7 @@
 # It deliberately does not update Apps Script: the add-on source is in addon/Code.gs, but the repository has no
 # Apps Script deployment credential. Paste that file in the editor after this script reports success.
 #
-# usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS]
+# usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
 #
 # Overrides for a recreated VM or a nonstandard workstation:
 #   OCR_IP_FILE, OCR_HOST_FILE, OCR_SSH_KEY, OCR_REMOTE_USER
@@ -23,14 +23,16 @@ REMOTE_USER="${OCR_REMOTE_USER:-ubuntu}"
 CHECK_ONLY=0
 DRY_RUN=0
 WAIT_SECONDS=0
+ALLOW_DIRTY=0
 
 usage() {
   cat <<'EOF'
-usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS]
+usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
 
   --check          inspect the release and server health; never uploads or restarts
   --dry-run        validate local release files and print the deployment plan; no network action
   --wait SECONDS   wait up to SECONDS for busy=false and queued=0 before deploying (default: fail immediately)
+  --allow-dirty    allow deploying from a dirty git working tree (prints a warning)
 EOF
 }
 
@@ -38,6 +40,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --check) CHECK_ONLY=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --allow-dirty) ALLOW_DIRTY=1 ;;
     --wait)
       [ "$#" -ge 2 ] || { echo "--wait needs a number of seconds" >&2; exit 2; }
       WAIT_SECONDS="$2"; shift ;;
@@ -75,6 +78,20 @@ for pattern, contents, label in checks:
     if not re.search(pattern, contents, re.M):
         raise SystemExit(f"{label} does not equal VERSION ({version})")
 PY
+
+if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  DIRTY_STATUS="$(git -C "$ROOT" status --porcelain)"
+  if [ -n "$DIRTY_STATUS" ]; then
+    if [ "$ALLOW_DIRTY" = 1 ]; then
+      echo "Warning: deploying from a dirty git working tree (--allow-dirty)." >&2
+    else
+      echo "git working tree is dirty; commit or stash changes before deploying, or pass --allow-dirty." >&2
+      exit 1
+    fi
+  fi
+fi
+
+LOCAL_SHA256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$SERVER_SRC")"
 
 IP="$(tr -d '[:space:]' < "$IP_FILE")"
 HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
@@ -126,15 +143,38 @@ fi
 echo "Server is idle (currently $REMOTE_VERSION); deploying $VERSION."
 
 REMOTE="$REMOTE_USER@$IP"
-STAMP="$$"
-REMOTE_TMP="/tmp/ocr_server.py.$STAMP"
-REMOTE_BACKUP="/tmp/ocr_server.py.previous.$STAMP"
 SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 "$REMOTE")
 SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
 
+REMOTE_DIR=""
+cleanup_remote_dir() {
+  if [ -n "$REMOTE_DIR" ]; then
+    "${SSH[@]}" "sudo rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_remote_dir EXIT
+
+RAW_REMOTE_DIR="$("${SSH[@]}" 'mktemp -d /tmp/ocr-deploy.XXXXXX')"
+if [[ ! "$RAW_REMOTE_DIR" =~ ^/tmp/ocr-deploy\.[A-Za-z0-9]+$ ]]; then
+  echo "unexpected remote staging directory from mktemp: $RAW_REMOTE_DIR" >&2
+  exit 1
+fi
+REMOTE_DIR="$RAW_REMOTE_DIR"
+REMOTE_TMP="$REMOTE_DIR/ocr_server.py"
+REMOTE_BACKUP="$REMOTE_DIR/ocr_server.py.previous"
+
 "${SCP[@]}" "$SERVER_SRC" "$REMOTE:$REMOTE_TMP"
-# Compile before install. Keep a temporary backup on the VM until systemd reports active; on a failed restart restore it.
+# Verify SHA-256 and compile before install. Keep a backup inside the mktemp staging dir until systemd reports active;
+# on a failed restart restore it, and always remove the staging dir on exit.
+REMOTE_RC=0
 "${SSH[@]}" "set -eu
+  EXPECTED_SHA256='$LOCAL_SHA256'
+  trap \"sudo rm -rf -- '$REMOTE_DIR'\" EXIT
+  ACTUAL_SHA256=\"\$(sha256sum '$REMOTE_TMP' | awk '{print \$1}')\"
+  if [ \"\$ACTUAL_SHA256\" != \"\$EXPECTED_SHA256\" ]; then
+    echo \"SHA-256 mismatch for uploaded ocr_server.py: got \$ACTUAL_SHA256, expected \$EXPECTED_SHA256\" >&2
+    exit 1
+  fi
   python3 -m py_compile '$REMOTE_TMP'
   sudo cp /usr/local/bin/ocr_server.py '$REMOTE_BACKUP'
   sudo install -m 755 '$REMOTE_TMP' /usr/local/bin/ocr_server.py
@@ -143,11 +183,13 @@ SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
     echo 'new server did not become active; restoring previous server' >&2
     sudo install -m 755 '$REMOTE_BACKUP' /usr/local/bin/ocr_server.py
     sudo systemctl restart ocr || true
-    sudo rm -f '$REMOTE_BACKUP'
     exit 1
   fi
-  sudo rm -f '$REMOTE_BACKUP'
-"
+" || REMOTE_RC=$?
+REMOTE_DIR=""
+if [ "$REMOTE_RC" -ne 0 ]; then
+  exit "$REMOTE_RC"
+fi
 
 STATUS="$(health)" || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
