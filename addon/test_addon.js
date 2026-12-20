@@ -1827,6 +1827,250 @@ test('Notification text remains unescaped plain text', () => {
   assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
 });
 
+test('Status card helpers omit <font color> tags while preserving semantic labels', () => {
+  const h = createHarness();
+
+  const activeHtml = h.ctx.formatActiveJobHtml_(
+    { title: 'Scan.pdf' },
+    { status: 'running', stage: 'ocr', pages_done: 2, pages_total: 10, run_s: 15 }
+  );
+  assert.doesNotMatch(activeHtml, /<font/i);
+  assert.match(activeHtml, /<b>Scan\.pdf<\/b>/);
+  assert.match(activeHtml, /Stage: Running OCR/);
+
+  const doneHtml = h.ctx.formatRecentJobHtml_({
+    title: 'Book.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 5,
+    run_s: 12,
+  });
+  assert.doesNotMatch(doneHtml, /<font/i);
+  assert.match(doneHtml, /<b>Book\.pdf<\/b>/);
+  assert.match(doneHtml, /Done, file replaced/);
+  assert.match(doneHtml, /Saved in add-on history/);
+
+  const errHtml = h.ctx.formatRecentJobHtml_({
+    title: 'Broken.pdf',
+    status: 'error',
+    error: 'already_has_text',
+  });
+  assert.doesNotMatch(errHtml, /<font/i);
+  assert.match(errHtml, /<b>Broken\.pdf<\/b>/);
+  assert.match(errHtml, /Failed:/);
+});
+
+test('buildStatusCard_ emits no <font> tags across notice, banner, active, and recent sections', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-done', title: 'Done.pdf', action: 'replace', status: 'done', pages: 2, run_s: 5, startedAt: 1700000000000 },
+        { jobId: 'j-err', title: 'Err.pdf', action: 'replace', status: 'error', error: 'already_has_text', startedAt: 1700000001000 },
+        { jobId: 'j-active', title: 'Live.pdf', action: 'replace', startedAt: 1700000002000 },
+      ]),
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 503; },
+          getContentText() { return JSON.stringify({ error: 'unavailable' }); },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_('Notice message');
+  const paragraphTexts = card.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'TextParagraph')
+    .map((w) => w.text);
+
+  assert.ok(paragraphTexts.length >= 5, 'expected notice, banner, active, and recent paragraphs');
+  paragraphTexts.forEach((text) => {
+    assert.doesNotMatch(text, /<font/i, `unexpected <font> tag in: ${text}`);
+  });
+  assert.ok(paragraphTexts.some((t) => t === 'Notice message'));
+  assert.ok(paragraphTexts.some((t) => /<b>OCR server is temporarily unavailable/.test(t)));
+  assert.ok(paragraphTexts.some((t) => /Done\.pdf/.test(t) && /Done/.test(t)));
+  assert.ok(paragraphTexts.some((t) => /Err\.pdf/.test(t) && /Failed:/.test(t)));
+});
+
+test('escapeHtml_ unit tests', () => {
+  const { ctx } = createHarness();
+  assert.equal(ctx.escapeHtml_(null), '');
+  assert.equal(ctx.escapeHtml_(undefined), '');
+  assert.equal(ctx.escapeHtml_(''), '');
+  assert.equal(ctx.escapeHtml_('R&D report.pdf'), 'R&amp;D report.pdf');
+  assert.equal(
+    ctx.escapeHtml_('<b>Canary</b> <a href="https://example.invalid">link</a>.pdf'),
+    '&lt;b&gt;Canary&lt;/b&gt; &lt;a href=&quot;https://example.invalid&quot;&gt;link&lt;/a&gt;.pdf'
+  );
+  assert.equal(
+    ctx.escapeHtml_("O'Reilly & \"Friends\" <1>.pdf"),
+    'O&#39;Reilly &amp; &quot;Friends&quot; &lt;1&gt;.pdf'
+  );
+  assert.equal(ctx.escapeHtml_(42), '42');
+});
+
+test('Canary HTML strings are single-escaped across all TextParagraph and DecoratedText sinks', () => {
+  const canaryTitle = '<b>Canary</b> <a href="https://example.invalid">link</a>.pdf';
+  const canaryNote = '<b>note</b> <a href="https://example.invalid">click</a>';
+  const canaryError = '<i>err</i> <a href="https://example.invalid">bad</a>';
+
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            jobs: {
+              'job-canary': {
+                status: 'error',
+                note: canaryNote,
+                error: canaryError,
+              },
+            },
+          }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // 1. onDriveItemsSelected without a pending job
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+        {
+          id: 'file-2',
+          title: 'R&D <notes>.txt',
+          mimeType: 'text/plain',
+          addonHasFileScopePermission: false,
+        },
+      ],
+    },
+  });
+
+  // 2. onDriveItemsSelected with a pending job (exercises startJob_ -> started[] -> TextParagraph)
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-1',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  // Verify PROP_JOBS keeps the raw unescaped title (no double-escaping)
+  const storedJobs = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(storedJobs.length, 1);
+  assert.equal(storedJobs[0].title, canaryTitle);
+
+  // 3. onOcrStatus (exercises buildStatusCard_ -> TextParagraph)
+  h.ctx.onOcrStatus();
+
+  const unescapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('<b>Canary</b>') ||
+      p.text.includes('<a href="https://example.invalid">') ||
+      p.text.includes('<b>note</b>') ||
+      p.text.includes('<i>err</i>') ||
+      p.text.includes('<notes>')
+  );
+  const escapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('&lt;b&gt;Canary&lt;/b&gt;') ||
+      p.text.includes('&lt;a href=')
+  );
+
+  assert.equal(unescapedHits.length, 0, 'Found unescaped HTML in TextParagraph: ' + JSON.stringify(unescapedHits));
+  assert.ok(escapedHits.length >= 4, 'Expected escaped canary in item list, started banner, and status card; got ' + escapedHits.length);
+
+  // Verify literal ampersand is escaped once (not double-escaped)
+  const ampParagraph = h.recordedParagraphs.find((p) => p.text.includes('R&amp;D &lt;notes&gt;.txt'));
+  assert.ok(ampParagraph, 'Expected R&D <notes>.txt to be single-escaped');
+  assert.ok(!ampParagraph.text.includes('&amp;amp;'), 'Detected double-escaped ampersand');
+});
+
+test('Error messages in pending start are HTML-escaped', () => {
+  const h = createHarness({
+    onFetch() {
+      throw new Error('<b>Boom</b> <a href="https://example.invalid">x</a>');
+    },
+  });
+
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-err',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-err',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  const errPara = h.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Boom&lt;/b&gt;'));
+  assert.ok(errPara, 'Expected caught error message to be HTML-escaped');
+  assert.ok(!errPara.text.includes('<b>Boom</b>'));
+  assert.ok(!errPara.text.includes('<a href='));
+});
+
+test('Notification text remains unescaped plain text', () => {
+  const canaryError = '<b>Canary</b> & R&D';
+  const h = createHarness({
+    onFetch() {
+      throw new Error(canaryError);
+    },
+  });
+
+  h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-notify',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  assert.equal(h.recordedNotifications.length, 1);
+  assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
