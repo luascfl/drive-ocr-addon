@@ -13,6 +13,8 @@ function createHarness(options) {
   const propsStore = Object.assign({}, opts.initialProps || {});
   const driveFiles = Object.assign({}, opts.driveFiles || {});
   const fetchCalls = [];
+  const recordedParagraphs = [];
+  const recordedNotifications = [];
   let nowMs = opts.nowMs || 1700000000000;
   let jobCounter = 0;
 
@@ -79,7 +81,11 @@ function createHarness(options) {
     newTextParagraph() {
       const w = { type: 'TextParagraph', text: '' };
       return {
-        setText(t) { w.text = t; return this; },
+        setText(t) {
+          w.text = t;
+          recordedParagraphs.push({ text: t });
+          return this;
+        },
         get type() { return w.type; },
         get text() { return w.text; },
       };
@@ -87,7 +93,11 @@ function createHarness(options) {
     newDecoratedText() {
       const w = { type: 'DecoratedText', text: '', bottomLabel: '', topLabel: '', wrapText: false };
       return {
-        setText(t) { w.text = t; return this; },
+        setText(t) {
+          w.text = t;
+          recordedParagraphs.push({ text: t });
+          return this;
+        },
         setBottomLabel(l) { w.bottomLabel = l; return this; },
         setTopLabel(l) { w.topLabel = l; return this; },
         setWrapText(b) { w.wrapText = !!b; return this; },
@@ -131,7 +141,11 @@ function createHarness(options) {
     newNotification() {
       const n = { text: '' };
       return {
-        setText(t) { n.text = t; return this; },
+        setText(t) {
+          n.text = t;
+          recordedNotifications.push(t);
+          return this;
+        },
         get text() { return n.text; },
       };
     },
@@ -189,6 +203,10 @@ function createHarness(options) {
       return {
         get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
         put(k, v) { scriptCache.set(k, String(v)); },
+        remove(k) {
+          if (opts.cacheRemoveThrows) throw new Error('cache unavailable');
+          scriptCache.delete(k);
+        },
       };
     },
   };
@@ -288,7 +306,10 @@ function createHarness(options) {
   return {
     ctx: sandbox,
     propsStore,
+    scriptCache,
     fetchCalls,
+    recordedParagraphs,
+    recordedNotifications,
     advanceTime(ms) { nowMs += ms; },
   };
 }
@@ -541,6 +562,564 @@ test('HTML special characters in file names are escaped in card widgets', () => 
   });
   const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
   assert.equal(row.text, 'A &amp; B &lt;Draft&gt;.pdf');
+});
+
+test('page_too_large formats page-specific detail and falls back cleanly without details', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-old',
+          fileId: 'f-old',
+          title: 'Legacy_Map.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'page_too_large',
+        },
+        {
+          jobId: 'j-page3',
+          fileId: 'f-page3',
+          title: 'Blueprint_Map.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'page_too_large',
+          error_details: { page: 3 },
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.equal(paragraphs.length, 2);
+  assert.match(paragraphs[0].text, /Blueprint_Map\.pdf/);
+  assert.match(paragraphs[0].text, /Failed: Page too large/);
+  assert.match(paragraphs[0].text, /Page 3 exceeds the maximum allowed dimensions\. Resize or split the PDF and try again\./);
+  assert.match(paragraphs[1].text, /Legacy_Map\.pdf/);
+  assert.match(paragraphs[1].text, /Failed: Page too large/);
+  assert.match(paragraphs[1].text, /A page exceeds the maximum allowed dimensions\. Resize or split the PDF and try again\./);
+
+  const buttons = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 0, 'page_too_large should not render a recovery button');
+});
+
+test('ocr_timeout formats plain-language error and renders Retry button only when fileId is present', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-no-file',
+          title: 'Missing_Id.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'ocr_timeout',
+        },
+        {
+          jobId: 'j-timeout',
+          fileId: 'f-ledger',
+          title: 'Archive_Ledger.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'ocr_timeout',
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.match(paragraphs[0].text, /Archive_Ledger\.pdf/);
+  assert.match(paragraphs[0].text, /Failed: OCR timed out/);
+  assert.match(paragraphs[0].text, /Processing took too long to finish\. Try again, or split a large PDF into smaller files\./);
+
+  const retryBtns = recent.widgets.filter((w) => w.type === 'TextButton' && w.text === 'Retry');
+  assert.equal(retryBtns.length, 1, 'expected Retry button only for job with fileId');
+  assert.equal(retryBtns[0].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, retryBtns[0].action.parameters), {
+    fileId: 'f-ledger',
+    title: 'Archive_Ledger.pdf',
+    action: 'flatten',
+    origAction: 'flatten',
+  });
+});
+
+test('startJob_ handles HTTP 400 unsupported language by clearing language cache and throwing plain-language error', () => {
+  const h = createHarness({
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+      };
+    },
+  });
+  h.scriptCache.set('OCR_SERVER_LANGS', JSON.stringify(['por', 'eng', 'fra']));
+
+  assert.throws(
+    () => h.ctx.startJob_(pdfItem('f1', 'Scan.pdf', true), 'replace', 'fra'),
+    (err) => {
+      assert.match(err.message, /language/i);
+      assert.doesNotMatch(err.message, /HTTP 400/);
+      return true;
+    },
+  );
+  assert.equal(h.scriptCache.has('OCR_SERVER_LANGS'), false, 'expected LANG_CACHE_KEY to be removed from ScriptCache');
+
+  // Cache removal failure must not mask the user-facing error message
+  const hThrow = createHarness({
+    cacheRemoveThrows: true,
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+      };
+    },
+  });
+  assert.throws(
+    () => hThrow.ctx.startJob_(pdfItem('f1', 'Scan.pdf', true), 'replace', 'fra'),
+    (err) => {
+      assert.match(err.message, /language/i);
+      assert.doesNotMatch(err.message, /cache unavailable/);
+      return true;
+    },
+  );
+
+  // Other HTTP 400 validation errors return a plain-language message instead of Server error (HTTP 400)
+  const hOther = createHarness({
+    onFetch() {
+      return {
+        getResponseCode() { return 400; },
+        getContentText() { return JSON.stringify({ error: 'invalid fileId' }); },
+      };
+    },
+  });
+  assert.throws(
+    () => hOther.ctx.startJob_(pdfItem('bad', 'Scan.pdf', true), 'replace', 'por+eng'),
+    (err) => {
+      assert.doesNotMatch(err.message, /Server error \(HTTP 400\)/);
+      assert.match(err.message, /rejected/i);
+      return true;
+    },
+  );
+});
+
+test('Completed recent jobs format duration with formatDuration_ and omit Saved in add-on history', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-done',
+          fileId: 'f-q',
+          title: 'Quarterly_Scan_2026.pdf',
+          action: 'replace',
+          status: 'done',
+          pages: 14,
+          run_s: 756,
+          rotated: 90,
+          result_id: 'f-q',
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent);
+  const para = recent.widgets.find((w) => w.type === 'TextParagraph');
+  assert.match(para.text, /Quarterly_Scan_2026\.pdf/);
+  assert.match(para.text, /Done, file replaced/);
+  assert.match(para.text, /14 pages, 12 min 36 s, rotated 90°/);
+  assert.doesNotMatch(para.text, /756 s/);
+  assert.doesNotMatch(para.text, /Saved in add-on history/);
+});
+
+test('escapeHtml_ unit tests', () => {
+  const { ctx } = createHarness();
+  assert.equal(ctx.escapeHtml_(null), '');
+  assert.equal(ctx.escapeHtml_(undefined), '');
+  assert.equal(ctx.escapeHtml_(''), '');
+  assert.equal(ctx.escapeHtml_('R&D report.pdf'), 'R&amp;D report.pdf');
+  assert.equal(
+    ctx.escapeHtml_('<b>Canary</b> <a href="https://example.invalid">link</a>.pdf'),
+    '&lt;b&gt;Canary&lt;/b&gt; &lt;a href=&quot;https://example.invalid&quot;&gt;link&lt;/a&gt;.pdf'
+  );
+  assert.equal(
+    ctx.escapeHtml_("O'Reilly & \"Friends\" <1>.pdf"),
+    'O&#39;Reilly &amp; &quot;Friends&quot; &lt;1&gt;.pdf'
+  );
+  assert.equal(ctx.escapeHtml_(42), '42');
+});
+
+test('Canary HTML strings are single-escaped across all TextParagraph and DecoratedText sinks', () => {
+  const canaryTitle = '<b>Canary</b> <a href="https://example.invalid">link</a>.pdf';
+  const canaryNote = '<b>note</b> <a href="https://example.invalid">click</a>';
+  const canaryError = '<i>err</i> <a href="https://example.invalid">bad</a>';
+
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            jobs: {
+              'job-canary': {
+                status: 'error',
+                note: canaryNote,
+                error: canaryError,
+              },
+            },
+          }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // 1. onDriveItemsSelected without a pending job
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+        {
+          id: 'file-2',
+          title: 'R&D <notes>.txt',
+          mimeType: 'text/plain',
+          addonHasFileScopePermission: false,
+        },
+      ],
+    },
+  });
+
+  // 2. onDriveItemsSelected with a pending job (exercises startJob_ -> started[] -> TextParagraph)
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-1',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  // Verify PROP_JOBS keeps the raw unescaped title (no double-escaping)
+  const storedJobs = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(storedJobs.length, 1);
+  assert.equal(storedJobs[0].title, canaryTitle);
+
+  // 3. onOcrStatus (exercises buildStatusCard_ -> TextParagraph)
+  h.ctx.onOcrStatus();
+
+  const unescapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('<b>Canary</b>') ||
+      p.text.includes('<a href="https://example.invalid">') ||
+      p.text.includes('<b>note</b>') ||
+      p.text.includes('<i>err</i>') ||
+      p.text.includes('<notes>')
+  );
+  const escapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('&lt;b&gt;Canary&lt;/b&gt;') ||
+      p.text.includes('&lt;a href=')
+  );
+
+  assert.equal(unescapedHits.length, 0, 'Found unescaped HTML in TextParagraph: ' + JSON.stringify(unescapedHits));
+  assert.ok(escapedHits.length >= 4, 'Expected escaped canary in item list, started banner, and status card; got ' + escapedHits.length);
+
+  // Verify literal ampersand is escaped once (not double-escaped)
+  const ampParagraph = h.recordedParagraphs.find((p) => p.text.includes('R&amp;D &lt;notes&gt;.txt'));
+  assert.ok(ampParagraph, 'Expected R&D <notes>.txt to be single-escaped');
+  assert.ok(!ampParagraph.text.includes('&amp;amp;'), 'Detected double-escaped ampersand');
+});
+
+test('Error messages in pending start are HTML-escaped', () => {
+  const h = createHarness({
+    onFetch() {
+      throw new Error('<b>Boom</b> <a href="https://example.invalid">x</a>');
+    },
+  });
+
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-err',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-err',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  const errPara = h.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Boom&lt;/b&gt;'));
+  assert.ok(errPara, 'Expected caught error message to be HTML-escaped');
+  assert.ok(!errPara.text.includes('<b>Boom</b>'));
+  assert.ok(!errPara.text.includes('<a href='));
+});
+
+test('Notification text remains unescaped plain text', () => {
+  const canaryError = '<b>Canary</b> & R&D';
+  const h = createHarness({
+    onFetch() {
+      throw new Error(canaryError);
+    },
+  });
+
+  h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-notify',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  assert.equal(h.recordedNotifications.length, 1);
+  assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
+});
+
+test('Start OCR (1) on 1 ready PDF and 1 revertible PDF sends exactly 1 POST /jobs request', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_ready: { md5Checksum: 'plain', appProperties: {} },
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_ready', 'NewScan.pdf', true),
+    pdfItem('f_rev', 'AlreadyOcrd.pdf', true),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const startBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (1)');
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  const batchItems = JSON.parse(postBatches[0].params.payload).items;
+  assert.equal(batchItems.length, 1);
+  assert.equal(batchItems[0].fileId, 'f_ready');
+  assert.equal(batchItems[0].action, 'replace');
+  assert.equal(res.notification.text, 'Started OCR for 1 PDF. 1 skipped.');
+});
+
+test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert request and zero requestFileScope prompts', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'Done.pdf', true),
+    pdfItem('f_ungranted_1', 'Locked1.pdf', false),
+    pdfItem('f_ungranted_2', 'Locked2.pdf', false),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const revertBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+
+  const res = h.ctx.onOcrRevert({ drive: { selectedItems: sel } });
+  assert.equal(res.type, 'ActionResponse');
+  assert.equal(h.propsStore.OCR_PENDING, undefined, 'revert must not queue ungranted files');
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  const batchItems = JSON.parse(postBatches[0].params.payload).items;
+  assert.equal(batchItems.length, 1);
+  assert.equal(batchItems[0].fileId, 'f_rev');
+  assert.equal(batchItems[0].action, 'revert');
+  assert.equal(res.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
+});
+
+test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 PDFs can run at once', () => {
+  const h = createHarness({
+    onHealth() {
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
+      };
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+    pdfItem('f4', 'Four.pdf', true),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const actions = card.sections[1];
+  const paragraphs = actions.widgets.filter((w) => w.type === 'TextParagraph');
+  const capNotice = paragraphs.find((w) => /up to 2 PDFs can run at once/i.test(w.text));
+  assert.ok(capNotice, 'expected inline concurrency notice in Primary Actions');
+  assert.match(capNotice.text, /#93000a/);
+  assert.ok(!capNotice.text.includes('active_limit'), 'must not expose internal error code');
+
+  // Verify fallback to 2 when /health omits max_active_jobs and accounts for already-active jobs
+  const hActive = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([{ jobId: 'j1', fileId: 'other', title: 'Other.pdf', action: 'replace', startedAt: 1700000000000 }]),
+    },
+  });
+  const card2 = hActive.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'One.pdf', true), pdfItem('f2', 'Two.pdf', true)] },
+  });
+  const capNotice2 = card2.sections[1].widgets.find((w) => w.type === 'TextParagraph' && /up to 2 PDFs can run at once/i.test(w.text));
+  assert.ok(capNotice2, 'expected concurrency notice when toStart + active jobs exceeds limit');
+  assert.match(capNotice2.text, /1 already running/);
+});
+
+test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR status with top red failure notice', () => {
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item, idx) => (
+          idx < 2
+            ? { fileId: item.fileId, http: 202, status: 'queued', jobId: 'job-' + (idx + 1) }
+            : {
+              fileId: item.fileId,
+              http: 429,
+              status: 'error',
+              error_code: 'active_limit',
+              error_details: { active: 2, max_active: 2 },
+            }
+        ));
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: 2 }); },
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const body = JSON.parse(params.payload);
+        const jobs = {};
+        (body.jobIds || []).forEach((id) => { jobs[id] = { status: 'queued', queue_pos: 1, age_s: 1 }; });
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ jobs }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+    pdfItem('f4', 'Four.pdf', true),
+  ];
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(res.navigation.op, 'pushCard');
+  const statusCard = res.navigation.card;
+  assert.equal(statusCard.header.title, 'OCR status');
+  const topNotice = statusCard.sections[0].widgets[0].text;
+  assert.match(topNotice, /#93000a/);
+  assert.match(topNotice, /2 PDFs could not be started/);
+  assert.match(topNotice, /Active job limit reached \(2 of 2 running\)/);
+  assert.ok(!topNotice.includes('active_limit'), 'must not expose internal error code');
+  assert.match(res.notification.text, /Started OCR for 2 PDFs\./);
+  assert.match(res.notification.text, /2 failed \(Active job limit reached \(2 of 2 running\)/);
+});
+
+test('Batch with 0 started and 3 failed displays notification with 3 failed and quota error reason', () => {
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => ({
+          fileId: item.fileId,
+          http: 429,
+          status: 'error',
+          error_code: 'active_limit',
+          error_details: { active: 2, max_active: 2 },
+        }));
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: 0 }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', true),
+  ];
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.equal(res.navigation, null);
+  assert.match(res.notification.text, /3 failed/);
+  assert.match(res.notification.text, /Active job limit reached \(2 of 2 running\)/);
+  assert.ok(!res.notification.text.includes('active_limit'), 'must not expose internal error code');
+});
+
+test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules for replace and revert', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'abc123' } },
+      f_ready: { md5Checksum: 'plain', appProperties: {} },
+    },
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f_rev', 'f_ready'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'AlreadyOcrd.pdf', true),
+    pdfItem('f_ready', 'NewScan.pdf', true),
+  ];
+  h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
+
+  // Verify onOcrContinue skips ungranted files for revert instead of re-requesting access
+  const h2 = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f_locked'], action: 'revert', lang: 'por+eng', t: 1700000000000 }),
+    },
+  });
+  const contRes = h2.ctx.onOcrContinue({ drive: { selectedItems: [pdfItem('f_locked', 'Locked.pdf', false)] } });
+  assert.equal(contRes.type, 'ActionResponse');
+  assert.equal(h2.propsStore.OCR_PENDING, undefined);
+  assert.equal(contRes.notification.text, '1 skipped.');
 });
 
 test('Drive card reconciles finished and expired jobs on load, updating PROP_JOBS and unlocking actions', () => {
