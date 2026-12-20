@@ -13,6 +13,8 @@ function createHarness(options) {
   const propsStore = Object.assign({}, opts.initialProps || {});
   const driveFiles = Object.assign({}, opts.driveFiles || {});
   const fetchCalls = [];
+  const recordedParagraphs = [];
+  const recordedNotifications = [];
   let nowMs = opts.nowMs || 1700000000000;
   let jobCounter = 0;
 
@@ -79,7 +81,11 @@ function createHarness(options) {
     newTextParagraph() {
       const w = { type: 'TextParagraph', text: '' };
       return {
-        setText(t) { w.text = t; return this; },
+        setText(t) {
+          w.text = t;
+          recordedParagraphs.push({ text: t });
+          return this;
+        },
         get type() { return w.type; },
         get text() { return w.text; },
       };
@@ -87,7 +93,11 @@ function createHarness(options) {
     newDecoratedText() {
       const w = { type: 'DecoratedText', text: '', bottomLabel: '', topLabel: '', wrapText: false };
       return {
-        setText(t) { w.text = t; return this; },
+        setText(t) {
+          w.text = t;
+          recordedParagraphs.push({ text: t });
+          return this;
+        },
         setBottomLabel(l) { w.bottomLabel = l; return this; },
         setTopLabel(l) { w.topLabel = l; return this; },
         setWrapText(b) { w.wrapText = !!b; return this; },
@@ -131,7 +141,11 @@ function createHarness(options) {
     newNotification() {
       const n = { text: '' };
       return {
-        setText(t) { n.text = t; return this; },
+        setText(t) {
+          n.text = t;
+          recordedNotifications.push(t);
+          return this;
+        },
         get text() { return n.text; },
       };
     },
@@ -294,6 +308,8 @@ function createHarness(options) {
     propsStore,
     scriptCache,
     fetchCalls,
+    recordedParagraphs,
+    recordedNotifications,
     advanceTime(ms) { nowMs += ms; },
   };
 }
@@ -720,6 +736,181 @@ test('Completed recent jobs format duration with formatDuration_ and omit Saved 
   assert.match(para.text, /14 pages, 12 min 36 s, rotated 90°/);
   assert.doesNotMatch(para.text, /756 s/);
   assert.doesNotMatch(para.text, /Saved in add-on history/);
+});
+
+test('escapeHtml_ unit tests', () => {
+  const { ctx } = createHarness();
+  assert.equal(ctx.escapeHtml_(null), '');
+  assert.equal(ctx.escapeHtml_(undefined), '');
+  assert.equal(ctx.escapeHtml_(''), '');
+  assert.equal(ctx.escapeHtml_('R&D report.pdf'), 'R&amp;D report.pdf');
+  assert.equal(
+    ctx.escapeHtml_('<b>Canary</b> <a href="https://example.invalid">link</a>.pdf'),
+    '&lt;b&gt;Canary&lt;/b&gt; &lt;a href=&quot;https://example.invalid&quot;&gt;link&lt;/a&gt;.pdf'
+  );
+  assert.equal(
+    ctx.escapeHtml_("O'Reilly & \"Friends\" <1>.pdf"),
+    'O&#39;Reilly &amp; &quot;Friends&quot; &lt;1&gt;.pdf'
+  );
+  assert.equal(ctx.escapeHtml_(42), '42');
+});
+
+test('Canary HTML strings are single-escaped across all TextParagraph and DecoratedText sinks', () => {
+  const canaryTitle = '<b>Canary</b> <a href="https://example.invalid">link</a>.pdf';
+  const canaryNote = '<b>note</b> <a href="https://example.invalid">click</a>';
+  const canaryError = '<i>err</i> <a href="https://example.invalid">bad</a>';
+
+  const h = createHarness({
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            jobs: {
+              'job-canary': {
+                status: 'error',
+                note: canaryNote,
+                error: canaryError,
+              },
+            },
+          }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // 1. onDriveItemsSelected without a pending job
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+        {
+          id: 'file-2',
+          title: 'R&D <notes>.txt',
+          mimeType: 'text/plain',
+          addonHasFileScopePermission: false,
+        },
+      ],
+    },
+  });
+
+  // 2. onDriveItemsSelected with a pending job (exercises startJob_ -> started[] -> TextParagraph)
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-1',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-1',
+          title: canaryTitle,
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  // Verify PROP_JOBS keeps the raw unescaped title (no double-escaping)
+  const storedJobs = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(storedJobs.length, 1);
+  assert.equal(storedJobs[0].title, canaryTitle);
+
+  // 3. onOcrStatus (exercises buildStatusCard_ -> TextParagraph)
+  h.ctx.onOcrStatus();
+
+  const unescapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('<b>Canary</b>') ||
+      p.text.includes('<a href="https://example.invalid">') ||
+      p.text.includes('<b>note</b>') ||
+      p.text.includes('<i>err</i>') ||
+      p.text.includes('<notes>')
+  );
+  const escapedHits = h.recordedParagraphs.filter(
+    (p) =>
+      p.text.includes('&lt;b&gt;Canary&lt;/b&gt;') ||
+      p.text.includes('&lt;a href=')
+  );
+
+  assert.equal(unescapedHits.length, 0, 'Found unescaped HTML in TextParagraph: ' + JSON.stringify(unescapedHits));
+  assert.ok(escapedHits.length >= 4, 'Expected escaped canary in item list, started banner, and status card; got ' + escapedHits.length);
+
+  // Verify literal ampersand is escaped once (not double-escaped)
+  const ampParagraph = h.recordedParagraphs.find((p) => p.text.includes('R&amp;D &lt;notes&gt;.txt'));
+  assert.ok(ampParagraph, 'Expected R&D <notes>.txt to be single-escaped');
+  assert.ok(!ampParagraph.text.includes('&amp;amp;'), 'Detected double-escaped ampersand');
+});
+
+test('Error messages in pending start are HTML-escaped', () => {
+  const h = createHarness({
+    onFetch() {
+      throw new Error('<b>Boom</b> <a href="https://example.invalid">x</a>');
+    },
+  });
+
+  h.propsStore.OCR_PENDING = JSON.stringify({
+    id: 'file-err',
+    action: 'replace',
+    t: h.ctx.Date.now(),
+  });
+
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-err',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  const errPara = h.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Boom&lt;/b&gt;'));
+  assert.ok(errPara, 'Expected caught error message to be HTML-escaped');
+  assert.ok(!errPara.text.includes('<b>Boom</b>'));
+  assert.ok(!errPara.text.includes('<a href='));
+});
+
+test('Notification text remains unescaped plain text', () => {
+  const canaryError = '<b>Canary</b> & R&D';
+  const h = createHarness({
+    onFetch() {
+      throw new Error(canaryError);
+    },
+  });
+
+  h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        {
+          id: 'file-notify',
+          title: 'normal.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        },
+      ],
+    },
+  });
+
+  assert.equal(h.recordedNotifications.length, 1);
+  assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
 });
 
 let passed = 0;
