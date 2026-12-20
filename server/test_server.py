@@ -39,6 +39,8 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 class FakeGoogle(BaseHTTPRequestHandler):
     files: ClassVar[dict] = {}      # id -> {meta, data}
     uploads: ClassVar[list] = []    # (token, metadata, bytes)
+    multipart_requests: ClassVar[list] = []  # (method, content_type, path)
+    next_status = None  # optional forced HTTP status for multipart upload/replace tests
     pins: ClassVar[list] = []       # (revision, keep)
     requests: ClassVar[list] = []   # (method, raw_path)
     tokeninfo_requests: ClassVar[list] = []  # recorded /tokeninfo requests
@@ -90,9 +92,20 @@ class FakeGoogle(BaseHTTPRequestHandler):
         meta["appProperties"] = dict(f["props"])
         return self._reply(200, json.dumps(meta).encode())
 
+    def _parse_multipart(self, body):
+        ctype = self.headers["Content-Type"]
+        FakeGoogle.multipart_requests.append((self.command, ctype, self.path))
+        boundary = re.search(r"boundary=(\S+)", ctype).group(1).encode()
+        parts = body.split(b"--" + boundary)
+        meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
+        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        return meta, pdf
+
     def do_PATCH(self):
         FakeGoogle.requests.append(("PATCH", self.path))
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self._decode((self.headers.get("Authorization") or "")[7:]):
+            return self._reply(401, b"{}")
         path = urlparse(self.path).path
         m = re.match(r"/drive/v3/files/([^/?]+)/revisions/([^/?]+)", path)
         if m:  # pin / unpin a revision (keepForever)
@@ -111,10 +124,8 @@ class FakeGoogle(BaseHTTPRequestHandler):
             return self._reply(404, b"{}")
         if f["meta"].get("_readonly"):
             return self._reply(403, b"{}")
-        boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
-        parts = body.split(b"--" + boundary)
-        props = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]).get("appProperties", {})
-        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        meta, pdf = self._parse_multipart(body)
+        props = meta.get("appProperties", {})
         f["data"] = pdf
         f["meta"]["size"] = str(len(pdf))
         f["head"] = f"rev{len(f['revisions']) + 1}"
@@ -145,10 +156,12 @@ class FakeGoogle(BaseHTTPRequestHandler):
                 return self._reply(400, b'{"error":"invalid_token"}')
             return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
                                                 "access_type": "online"}).encode())
-        boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
-        parts = body.split(b"--" + boundary)
-        meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
-        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        if not self._decode((self.headers.get("Authorization") or "")[7:]):
+            return self._reply(401, b"{}")
+        if FakeGoogle.next_status is not None:
+            code, FakeGoogle.next_status = FakeGoogle.next_status, None
+            return self._reply(code, b"{}")
+        meta, pdf = self._parse_multipart(body)
         FakeGoogle.uploads.append((self.headers.get("Authorization"), meta, pdf))
         self._reply(200, json.dumps({"id": "created_" + str(len(FakeGoogle.uploads)).zfill(8), "parents": meta.get("parents")}).encode())
 
@@ -1434,6 +1447,121 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(statuses, [200] * 9)
         self.assertLessEqual(peak, 3)
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+
+class DriveMultipartTests(unittest.TestCase):
+    """Direct tests for drive_upload and drive_replace without requiring OCR binaries."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        cls.old_drive_upload = S.DRIVE_UPLOAD
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{cls.google.server_port}/upload/drive/v3"
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        S.DRIVE_UPLOAD = cls.old_drive_upload
+        cls.google.shutdown()
+        cls.google.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        FakeGoogle.files = {}
+        FakeGoogle.uploads = []
+        FakeGoogle.multipart_requests = []
+        FakeGoogle.next_status = None
+        FakeGoogle.gate = None
+        FakeGoogle.after_download = None
+
+    def tearDown(self):
+        FakeGoogle.next_status = None
+
+    def _write_pdf(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _add_file(self, fid, data=b"%PDF-1.4\norig\n", props=None, **meta):
+        m = {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {
+            "meta": m,
+            "data": data,
+            "revisions": {"rev1": data},
+            "head": "rev1",
+            "pinned": set(),
+            "props": dict(props or {}),
+        }
+
+    def test_drive_upload_multipart_round_trip(self):
+        payload = b"%PDF-1.4\r\nstream\r\n\r\n\x00\xff\xfe\r\nendstream\r\n%%EOF"
+        path = self._write_pdf("upload.pdf", payload)
+        t = tok("ana")
+        res, size = S.drive_upload("Relatorio (flatten).pdf", ["FOLDER_1"], path, t)
+        self.assertEqual(size, len(payload))
+        self.assertEqual(res["parents"], ["FOLDER_1"])
+        self.assertTrue(res["id"].startswith("created_"))
+        self.assertEqual(len(FakeGoogle.multipart_requests), 1)
+        method, ctype, req_path = FakeGoogle.multipart_requests[0]
+        self.assertEqual(method, "POST")
+        self.assertRegex(ctype, r"^multipart/related; boundary=[0-9a-f]{32}$")
+        self.assertIn("uploadType=multipart", req_path)
+        auth, meta, pdf = FakeGoogle.uploads[0]
+        self.assertEqual(auth, "Bearer " + t)
+        self.assertEqual(meta, {"name": "Relatorio (flatten).pdf", "parents": ["FOLDER_1"], "mimeType": "application/pdf"})
+        self.assertEqual(pdf, payload)
+
+    def test_drive_replace_multipart_round_trip_and_none_clears_properties(self):
+        self._add_file("FILE_1", props={"ocrPrevRev": "rev1", "ocrMd5": "abc", "ocrAt": "2026-01-01"})
+        payload = b"%PDF-1.4\r\nupdated\r\n\r\n\x00\x80\xff\r\n%%EOF"
+        path = self._write_pdf("replace.pdf", payload)
+        t = tok("ana")
+        cleared = {"ocrPrevRev": None, "ocrMd5": None, "ocrAt": None, "keep": "yes"}
+        res, size = S.drive_replace("FILE_1", path, t, cleared)
+        self.assertEqual(size, len(payload))
+        self.assertEqual(res["id"], "FILE_1")
+        self.assertEqual(res["headRevisionId"], "rev2")
+        self.assertEqual(res["md5Checksum"], hashlib.md5(payload).hexdigest())
+        self.assertEqual(len(FakeGoogle.multipart_requests), 1)
+        method, ctype, req_path = FakeGoogle.multipart_requests[0]
+        self.assertEqual(method, "PATCH")
+        self.assertRegex(ctype, r"^multipart/related; boundary=[0-9a-f]{32}$")
+        self.assertIn("/upload/drive/v3/files/FILE_1?", req_path)
+        auth, meta, pdf = FakeGoogle.uploads[0]
+        self.assertEqual(auth, "Bearer " + t)
+        self.assertEqual(meta, {"replaced": "FILE_1", "appProperties": cleared})
+        self.assertEqual(pdf, payload)
+        self.assertEqual(FakeGoogle.files["FILE_1"]["props"], {"keep": "yes"})
+
+    def test_drive_upload_propagates_http_errors(self):
+        path = self._write_pdf("err_up.pdf", b"%PDF-1.4\n")
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_upload("a.pdf", ["FOLDER_1"], path, "bad-token")
+        self.assertEqual(cm.exception.code, "drive_auth")
+
+        for status, expected in ((403, "drive_forbidden"), (404, "drive_not_found")):
+            FakeGoogle.next_status = status
+            with self.assertRaises(S.JobError) as cm:
+                S.drive_upload("a.pdf", ["FOLDER_1"], path, tok("ana"))
+            self.assertEqual(cm.exception.code, expected)
+
+    def test_drive_replace_propagates_http_errors(self):
+        self._add_file("FILE_RO", _readonly=True)
+        path = self._write_pdf("err_rep.pdf", b"%PDF-1.4\n")
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("FILE_RO", path, "bad-token", {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_auth")
+
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("FILE_RO", path, tok("ana"), {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_forbidden")
+
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("MISSING_FILE", path, tok("ana"), {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_not_found")
 
 
 class TokenInfoPostTest(unittest.TestCase):

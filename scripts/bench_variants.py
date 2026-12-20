@@ -6,12 +6,16 @@ Does not persist extracted text. Temporary images live in --work-dir and are rem
 import argparse
 import difflib
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    from .accuracy import calculate_cer, calculate_wer, normalize_whitespace, tokenize
+except ImportError:
+    from accuracy import calculate_cer, calculate_wer, normalize_whitespace, tokenize
 
 # name -> (ImageMagick preprocessing or None, tesseract args, uses tessdata_best)
 V = {
@@ -31,37 +35,6 @@ V = {
     "best+sauvola": (None, ["--psm", "3", "-c", "thresholding_method=2"], True),
     "best+clean+sauvola": (["-deskew", "40%", "-normalize", "-despeckle"], ["--psm", "3", "-c", "thresholding_method=2"], True),
 }
-
-def edit_distance(seq1, seq2):
-    m, n = len(seq1), len(seq2)
-    prev = list(range(n + 1))
-    curr = [0] * (n + 1)
-    for i in range(1, m + 1):
-        curr[0] = i
-        s1 = seq1[i - 1]
-        for j in range(1, n + 1):
-            cost = 0 if s1 == seq2[j - 1] else 1
-            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
-        prev = curr[:]
-    return prev[n]
-
-def normalize_whitespace(text):
-    return re.sub(r"\s+", " ", text).strip()
-
-def calculate_cer(ref, hyp):
-    r_clean = normalize_whitespace(ref)
-    h_clean = normalize_whitespace(hyp)
-    if not r_clean: return 0.0 if not h_clean else 1.0
-    return edit_distance(list(r_clean), list(h_clean)) / len(r_clean)
-
-def calculate_wer(ref, hyp):
-    r_words = normalize_whitespace(ref).split()
-    h_words = normalize_whitespace(hyp).split()
-    if not r_words: return 0.0 if not h_words else 1.0
-    return edit_distance(r_words, h_words) / len(r_words)
-
-def toks(t):
-    return re.findall(r"\w+|[^\w\s]", t.lower())
 
 def main():
     ap = argparse.ArgumentParser()
@@ -87,7 +60,7 @@ def main():
     ref_raw = Path(a.ref).read_text(encoding="utf-8")
     ref_norm = ref_raw.lower()
     ref_clean = normalize_whitespace(ref_norm)
-    ref_t = toks(ref_raw)
+    ref_t = tokenize(ref_norm)
     if not ref_t:
         ap.error("Referencia sem tokens")
         
@@ -118,7 +91,7 @@ def main():
             hyp_norm = full_hyp.lower()
             cer = calculate_cer(ref_norm, hyp_norm)
             wer = calculate_wer(ref_norm, hyp_norm)
-            c = difflib.SequenceMatcher(None, ref_t, toks(full_hyp), autojunk=False).ratio()
+            c = difflib.SequenceMatcher(None, ref_t, tokenize(hyp_norm), autojunk=False).ratio()
             print(f"{name:20} {cer:7.4f} {wer:7.4f} {c:8.4f} {elapsed/(p2-p1+1):7.2f}", flush=True)
     finally:
         shutil.rmtree(w)
