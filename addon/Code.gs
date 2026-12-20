@@ -726,7 +726,7 @@ function startJob_(item, action, lang) {
   var body = parseJsonSafe_(res.getContentText());
   if (code === 400) {
     if (body && body.error === 'unsupported language') {
-      try { CacheService.getScriptCache().remove(LANG_CACHE_KEY); } catch (e) { /* ignore */ }
+      try { CacheService.getScriptCache().remove(HEALTH_CACHE_KEY); } catch (e) { /* ignore */ }
       throw new Error('Selected OCR language is no longer available on the server. Reopen the add-on to refresh available languages.');
     }
     throw new Error('The request was rejected by the OCR server. Check your selection and try again.');
@@ -1061,7 +1061,7 @@ function onDriveItemsSelected(e) {
   var remainingQueue = [];
   var authFailed = false;
   if (pending) {
-    var activeFiles = activeFileIds_(loadJobs_());
+    var activeFiles = activeFileActions_(loadJobs_());
     pending.ids.forEach(function (id) {
       if (authFailed) return;
       var it = itemsById[id];
@@ -1174,7 +1174,7 @@ function onOcrContinue(e) {
   var itemsById = {};
   items.forEach(function (it) { itemsById[it.id] = it; });
 
-  var activeFiles = activeFileIds_(loadJobs_());
+  var activeFiles = activeFileActions_(loadJobs_());
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
   var remaining = [];
   var authFailed = false;
