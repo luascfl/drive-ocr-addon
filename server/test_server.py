@@ -17,10 +17,12 @@ import tempfile
 import textwrap
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
 from server import ocr_server as S
@@ -37,11 +39,13 @@ def tok(name, aud=AUD, scope=DRIVE_FILE):
 
 
 class FakeGoogle(BaseHTTPRequestHandler):
-    files = {}      # id -> {meta, data}
-    uploads = []    # (token, metadata, bytes)
-    pins = []       # (revision, keep)
-    requests = []   # (method, raw_path)
-    tokeninfo_requests = []  # recorded /tokeninfo requests
+    files: ClassVar[dict] = {}      # id -> {meta, data}
+    uploads: ClassVar[list] = []    # (token, metadata, bytes)
+    multipart_requests: ClassVar[list] = []  # (method, content_type, path)
+    next_status = None  # optional forced HTTP status for multipart upload/replace tests
+    pins: ClassVar[list] = []       # (revision, keep)
+    requests: ClassVar[list] = []   # (method, raw_path)
+    tokeninfo_requests: ClassVar[list] = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
     after_download = None  # callable(file): runs right after the PDF is served
 
@@ -90,9 +94,20 @@ class FakeGoogle(BaseHTTPRequestHandler):
         meta["appProperties"] = dict(f["props"])
         return self._reply(200, json.dumps(meta).encode())
 
+    def _parse_multipart(self, body):
+        ctype = self.headers["Content-Type"]
+        FakeGoogle.multipart_requests.append((self.command, ctype, self.path))
+        boundary = re.search(r"boundary=(\S+)", ctype).group(1).encode()
+        parts = body.split(b"--" + boundary)
+        meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
+        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        return meta, pdf
+
     def do_PATCH(self):
         FakeGoogle.requests.append(("PATCH", self.path))
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self._decode((self.headers.get("Authorization") or "")[7:]):
+            return self._reply(401, b"{}")
         path = urlparse(self.path).path
         m = re.match(r"/drive/v3/files/([^/?]+)/revisions/([^/?]+)", path)
         if m:  # pin / unpin a revision (keepForever)
@@ -111,13 +126,11 @@ class FakeGoogle(BaseHTTPRequestHandler):
             return self._reply(404, b"{}")
         if f["meta"].get("_readonly"):
             return self._reply(403, b"{}")
-        boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
-        parts = body.split(b"--" + boundary)
-        props = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]).get("appProperties", {})
-        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        meta, pdf = self._parse_multipart(body)
+        props = meta.get("appProperties", {})
         f["data"] = pdf
         f["meta"]["size"] = str(len(pdf))
-        f["head"] = "rev%d" % (len(f["revisions"]) + 1)
+        f["head"] = f"rev{len(f['revisions']) + 1}"
         f["revisions"][f["head"]] = pdf
         for k, v in props.items():
             if v is None:
@@ -145,10 +158,12 @@ class FakeGoogle(BaseHTTPRequestHandler):
                 return self._reply(400, b'{"error":"invalid_token"}')
             return self._reply(200, json.dumps({"azp": d[1], "aud": d[1], "scope": d[2], "exp": "9999999999", "expires_in": "3500",
                                                 "access_type": "online"}).encode())
-        boundary = re.search(r"boundary=(\S+)", self.headers["Content-Type"]).group(1).encode()
-        parts = body.split(b"--" + boundary)
-        meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0])
-        pdf = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+        if not self._decode((self.headers.get("Authorization") or "")[7:]):
+            return self._reply(401, b"{}")
+        if FakeGoogle.next_status is not None:
+            code, FakeGoogle.next_status = FakeGoogle.next_status, None
+            return self._reply(code, b"{}")
+        meta, pdf = self._parse_multipart(body)
         FakeGoogle.uploads.append((self.headers.get("Authorization"), meta, pdf))
         self._reply(200, json.dumps({"id": "created_" + str(len(FakeGoogle.uploads)).zfill(8), "parents": meta.get("parents")}).encode())
 
@@ -260,7 +275,7 @@ class JobFlow(unittest.TestCase):
         out = os.path.join(self.tmp, "out.pdf")
         with open(out, "wb") as f:
             f.write(pdf)
-        self.assertIn("sintetico", subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout)
+        self.assertIn("sintetico", subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout)
         self.assertEqual((st["result_id"], st["action"]), ("ARQUIVO_0001", "replace"))
 
     def test_replace_does_not_need_parents_but_flatten_does(self):
@@ -278,7 +293,7 @@ class JobFlow(unittest.TestCase):
         t = tok("ana")
         st = self.wait(self.submit(t, "ARQUIVO_0011", action="flatten")[1]["jobId"], t, 90)
         self.assertEqual((st["status"], st["action"], st["mode"]), ("done", "flatten", "full"), st)
-        auth, meta, pdf = FakeGoogle.uploads[-1]
+        _auth, meta, _pdf = FakeGoogle.uploads[-1]
         self.assertEqual(meta["name"], "Relatorio (flatten).pdf")
         self.assertEqual(meta["parents"], ["PASTA_ORIGINAL_1"])
         self.assertEqual(FakeGoogle.files["ARQUIVO_0011"]["data"], self.pdf_bytes)  # the original is untouched
@@ -416,15 +431,15 @@ class JobFlow(unittest.TestCase):
         src = os.path.join(self.tmp, "src.pdf")
         with open(src, "wb") as f:
             f.write(data)
-        dims = lambda p: [l.split()[3:5] for l in subprocess.run(["pdfimages", "-list", p], capture_output=True, text=True).stdout.splitlines()[2:]]
+        dims = lambda p: [l.split()[3:5] for l in subprocess.run(["pdfimages", "-list", p], capture_output=True, text=True, check=True).stdout.splitlines()[2:]]
         self.assertEqual(dims(kept), dims(src))  # the same images, not resampled
-        text = subprocess.run(["pdftotext", kept, "-"], capture_output=True, text=True).stdout
+        text = subprocess.run(["pdftotext", kept, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("laranja", text)
         self.assertIn("banana", text)  # the page 2 text layer (different size) also stayed in place
-        self.assertRegex(subprocess.run(["pdfinfo", kept], capture_output=True, text=True).stdout, r"Pages:\s+2\b")
+        self.assertRegex(subprocess.run(["pdfinfo", kept], capture_output=True, text=True, check=True).stdout, r"Pages:\s+2\b")
 
     def _words(self, pdf):
-        html = subprocess.run(["pdftotext", "-bbox", pdf, "-"], capture_output=True, text=True).stdout
+        html = subprocess.run(["pdftotext", "-bbox", pdf, "-"], capture_output=True, text=True, check=True).stdout
         return [(m.group(5), *map(float, m.groups()[:4])) for m in re.finditer(
             r'xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', html)]
 
@@ -462,13 +477,13 @@ class JobFlow(unittest.TestCase):
         src, qdf, cropped = (os.path.join(self.tmp, n) for n in ("c_src.pdf", "c.qdf", "c_crop.pdf"))
         with open(src, "wb") as f:
             f.write(self._single_page_pdf(0))
-        text = subprocess.run(["qpdf", "--qdf", "--object-streams=disable", src, "-"], capture_output=True).stdout
+        text = subprocess.run(["qpdf", "--qdf", "--object-streams=disable", src, "-"], capture_output=True, check=False).stdout
         box = rb"/CropBox [ 10 10 400 130 ]"
         text = re.sub(rb"/CropBox \[[^\]]*\]", box, text) if b"/CropBox" in text else re.sub(rb"(/MediaBox \[[^\]]*\])", rb"\1\n  " + box, text)
         with open(qdf, "wb") as f:
             f.write(text)
         subprocess.run(["qpdf", qdf, cropped], check=False, capture_output=True)  # xref warnings from the edited QDF are expected
-        info = subprocess.run(["pdfinfo", "-box", cropped], capture_output=True, text=True).stdout
+        info = subprocess.run(["pdfinfo", "-box", cropped], capture_output=True, text=True, check=True).stdout
         self.assertRegex(info, r"CropBox:\s+10\.00\s+10\.00\s+400\.00\s+130\.00")  # precondition: the CropBox was really applied (the page is 432 pt)
         with open(cropped, "rb") as f:
             data = f.read()
@@ -521,11 +536,11 @@ class JobFlow(unittest.TestCase):
         with open(mixed, "rb") as f:
             st, out2 = self._run_pdf(f.read(), "ARQUIVO_0009")
         self.assertEqual((st["mode"], st["skipped"], st["pages"]), ("overlay", 1, 2))
-        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out2, "-"], capture_output=True, text=True).stdout
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out2, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("banana", page(2))  # the page without text was OCR'd and the layer landed on the right page
         # pdftotext hides identical overlapping layers (tested: 1 and 2 layers give the same output), so the layers are
         # counted through the `Do` operator in the content, whose per-layer count comes from the server itself in this environment.
-        dos = lambda p: len(re.findall(rb" Do\r?\n", subprocess.run(["qpdf", "--qdf", "--object-streams=disable", "--stream-data=uncompress", p, "-"], capture_output=True).stdout))
+        dos = lambda p: len(re.findall(rb" Do\r?\n", subprocess.run(["qpdf", "--qdf", "--object-streams=disable", "--stream-data=uncompress", p, "-"], capture_output=True, check=False).stdout))
         per_layer, rest = divmod(dos(searchable) - dos(rawp), 2)  # searchable has 2 layers over raw
         self.assertEqual(rest, 0)
         self.assertGreater(per_layer, 0)
@@ -623,19 +638,19 @@ class JobFlow(unittest.TestCase):
         spread = self._spread_pdf()
         st, out = self._run_pdf(spread, "ARQUIVO_SPLIT_01")
         self.assertEqual((st["split"], st["pages"], st["rotated"]), (1, 2, 0), st)
-        info = subprocess.run(["pdfinfo", "-f", "1", "-l", "2", "-box", out], capture_output=True, text=True).stdout
+        info = subprocess.run(["pdfinfo", "-f", "1", "-l", "2", "-box", out], capture_output=True, text=True, check=True).stdout
         sizes = re.findall(r"Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", info)
         self.assertEqual(len(sizes), 2)
         for w, h in sizes:
             self.assertAlmostEqual(float(h), 1000 * 72 / 150, delta=1)  # same height as the spread
         self.assertAlmostEqual(sum(float(w) for w, _ in sizes), 2000 * 72 / 150, delta=2)  # the two halves cover the spread
         self.assertRegex(info, r"Page\s+2 MediaBox:\s+0\.00\s+0\.00")  # every output page has its own normalized origin
-        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True).stdout
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("alpha", page(1))
         self.assertNotIn("juliet", page(1))
         self.assertIn("juliet", page(2))
         self.assertNotIn("alpha", page(2))
-        imgs = subprocess.run(["pdfimages", "-list", out], capture_output=True, text=True).stdout.splitlines()[2:]
+        imgs = subprocess.run(["pdfimages", "-list", out], capture_output=True, text=True, check=True).stdout.splitlines()[2:]
         self.assertEqual({l.split()[3] for l in imgs}, {"2000"})  # the original image, not re-rasterized
         self.assertLess(len(FakeGoogle.uploads[-1][2]) - len(spread), 2 * 4000)  # one spread text layer and cloned page dictionaries; the image remains shared
 
@@ -678,7 +693,7 @@ class JobFlow(unittest.TestCase):
     def test_replace_turns_a_sideways_scan_upright_before_ocr(self):
         st, out = self._run_pdf(self._sideways_pdf(), "ARQUIVO_ROT_01")
         self.assertEqual((st["rotated"], st["split"]), (270, 0), st)  # the image was turned 90 degrees clockwise
-        text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout
+        text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("committee", text)  # OCR only reads this if the page was upright
         self.assertIn("infrastructure", text)
 
@@ -795,7 +810,7 @@ class JobFlow(unittest.TestCase):
         self.assertEqual(len(ocr_tess), 2)
         self.assertEqual(len(pdfunite_calls), 1)
         self.assertTrue(all(e and e.get("OMP_THREAD_LIMIT") == "1" for _, e in ocr_tess))
-        out_text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True).stdout
+        out_text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("laranja", out_text)
         self.assertIn("banana", out_text)
 
@@ -833,7 +848,7 @@ class JobFlow(unittest.TestCase):
         self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 1)
         ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
         self.assertEqual(len(ocr_pdftoppm), 2)  # contiguous runs [1-2] and [4-5]
-        page_text = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out_p, "-"], capture_output=True, text=True).stdout
+        page_text = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out_p, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("laranja", page_text(1))
         self.assertIn("banana", page_text(5))
 
@@ -1325,6 +1340,77 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertLessEqual(len(S.IDENT_CACHE), 4)
         self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
 
+    def test_token_caches_enforce_expiry_boundary(self):
+        S.IDENT_NEG_TTL = 30
+        now = 1000.0
+        S._ident_cache_put("pos_tok", "user_1", now + 10.0, now)
+        S._neg_cache_put("neg_tok", now)
+
+        # Just before expiry: both hit
+        self.assertEqual(S._ident_cache_get("pos_tok", now + 9.9), "user_1")
+        self.assertTrue(S._neg_cache_hit("neg_tok", now + 29.9))
+
+        # Exact expiry boundary (exp <= now): both miss and evict the expired entry
+        self.assertIsNone(S._ident_cache_get("pos_tok", now + 10.0))
+        self.assertNotIn("pos_tok", S.IDENT_CACHE)
+        self.assertFalse(S._neg_cache_hit("neg_tok", now + 30.0))
+        self.assertNotIn("neg_tok", S.IDENT_NEG_CACHE)
+
+    def test_token_caches_lru_eviction_and_expired_sweep(self):
+        S.IDENT_CACHE_MAX = 2
+        S.IDENT_NEG_CACHE_MAX = 2
+        S.IDENT_NEG_TTL = 30
+        now = 2000.0
+
+        # Positive cache: move_to_end on get keeps 'a' over 'b'
+        S._ident_cache_put("a", "ua", now + 100, now)
+        S._ident_cache_put("b", "ub", now + 100, now)
+        self.assertEqual(S._ident_cache_get("a", now + 1), "ua")
+        S._ident_cache_put("c", "uc", now + 100, now + 1)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "c"])
+
+        # Updating an existing key at capacity does not evict the other live entry
+        S._ident_cache_put("a", "ua_new", now + 200, now + 2)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["c", "a"])
+        self.assertEqual(S._ident_cache_get("a", now + 2), "ua_new")
+
+        # Expired entry is swept before LRU eviction so a live entry is not displaced
+        S._ident_cache_put("c", "uc_exp", now + 5, now + 2)
+        S._ident_cache_put("d", "ud", now + 200, now + 5)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "d"])
+
+        # Negative cache: move_to_end on hit keeps 'na' over 'nb'
+        S._neg_cache_put("na", now)
+        S._neg_cache_put("nb", now)
+        self.assertTrue(S._neg_cache_hit("na", now + 1))
+        S._neg_cache_put("nc", now + 1)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+
+        # Updating an existing negative key at capacity does not evict the other entry
+        S._neg_cache_put("na", now + 5)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["nc", "na"])
+
+        # Touch 'nc' so live 'na' (expires at now + 35) is LRU while 'nc' (expires at now + 31) is MRU
+        self.assertTrue(S._neg_cache_hit("nc", now + 6))
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+        S._neg_cache_put("nd", now + 31)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nd"])
+
+    def test_prune_jobs_clears_expired_token_cache_entries(self):
+        S.IDENT_NEG_TTL = 30
+        now = time.time()
+        S._ident_cache_put("pos_expired", "u_old", now - 1.0, now - 10.0)
+        S._ident_cache_put("pos_live", "u_live", now + 300.0, now)
+        S._neg_cache_put("neg_expired", now - 31.0)
+        S._neg_cache_put("neg_live", now)
+
+        S.prune_jobs()
+
+        self.assertNotIn("pos_expired", S.IDENT_CACHE)
+        self.assertIn("pos_live", S.IDENT_CACHE)
+        self.assertNotIn("neg_expired", S.IDENT_NEG_CACHE)
+        self.assertIn("neg_live", S.IDENT_NEG_CACHE)
+
     def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
         # Prime a valid cached user and job before the burst
         valid_token = tok("legit")
@@ -1556,6 +1642,395 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
 
 
+class StreamingIO(unittest.TestCase):
+    """Tests streaming multipart uploads, MD5 hashing, /process responses, and bounded heap memory (no OCR tools needed)."""
+
+    def setUp(self):
+        self._orig = (S.DRIVE_UPLOAD, S.TOKEN, S.log, S.ocr_pdf)
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        S.DRIVE_UPLOAD, S.TOKEN, S.log, S.ocr_pdf = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _start_server(self, handler_cls):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def test_multipart_framing_is_byte_identical_with_exact_content_length(self):
+        captured = []
+
+        class CaptureDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _capture(self, resp_obj):
+                cl = self.headers.get("Content-Length")
+                te = self.headers.get("Transfer-Encoding")
+                ct = self.headers.get("Content-Type")
+                raw = self.rfile.read(int(cl))
+                captured.append((self.command, cl, te, ct, raw))
+                body = json.dumps(resp_obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self._capture({"id": "created_00000001", "parents": ["P1"]})
+
+            def do_PATCH(self):
+                self._capture({"id": "FILE_0001", "headRevisionId": "rev2", "md5Checksum": "deadbeef"})
+
+        srv = self._start_server(CaptureDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{srv.server_port}/upload/drive/v3"
+
+        for label, payload in (("multi_chunk", b"%PDF-1.4\n" + (b"0123456789abcdef" * 13000) + b"\n%%EOF"), ("empty", b"")):
+            pdf_path = os.path.join(self.tmp, f"{label}.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(payload)
+
+            captured.clear()
+            up_resp, up_size = S.drive_upload("Doc.pdf", ["P1"], pdf_path, "tok_test")
+            self.assertEqual(up_resp, {"id": "created_00000001", "parents": ["P1"]})
+            self.assertEqual(up_size, len(payload))
+            method, cl, te, ct, raw = captured[-1]
+            self.assertEqual(method, "POST")
+            self.assertIsNone(te)
+            self.assertEqual(cl, str(len(raw)))
+            boundary = re.search(r"boundary=([0-9a-f]{32})$", ct).group(1).encode()
+            expected_meta = json.dumps({"name": "Doc.pdf", "parents": ["P1"], "mimeType": "application/pdf"}).encode()
+            expected_body = (b"--" + boundary + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + expected_meta
+                             + b"\r\n--" + boundary + b"\r\nContent-Type: application/pdf\r\n\r\n" + payload
+                             + b"\r\n--" + boundary + b"--")
+            self.assertEqual(raw, expected_body, label)
+
+            captured.clear()
+            props = {"ocrPrevRev": "rev1", "ocrMd5": "abc", "ocrAt": "2026-01-01"}
+            rep_resp, rep_size = S.drive_replace("FILE_0001", pdf_path, "tok_test", props)
+            self.assertEqual(rep_resp, {"id": "FILE_0001", "headRevisionId": "rev2", "md5Checksum": "deadbeef"})
+            self.assertEqual(rep_size, len(payload))
+            method, cl, te, ct, raw = captured[-1]
+            self.assertEqual(method, "PATCH")
+            self.assertIsNone(te)
+            self.assertEqual(cl, str(len(raw)))
+            boundary = re.search(r"boundary=([0-9a-f]{32})$", ct).group(1).encode()
+            expected_meta = json.dumps({"appProperties": props}).encode()
+            expected_body = (b"--" + boundary + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + expected_meta
+                             + b"\r\n--" + boundary + b"\r\nContent-Type: application/pdf\r\n\r\n" + payload
+                             + b"\r\n--" + boundary + b"--")
+            self.assertEqual(raw, expected_body, label)
+
+    def test_file_md5_matches_hashlib_and_handles_empty_file(self):
+        for name, data in (("empty.pdf", b""), ("multi.pdf", b"%PDF-1.4\n" + os.urandom(200_000))):
+            p = os.path.join(self.tmp, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            self.assertEqual(S._file_md5(p), hashlib.md5(data).hexdigest())
+
+    def test_process_streams_response_with_exact_headers_body_and_log(self):
+        payload = b"%PDF-1.4\n" + (b"XYZ" * 70_000) + b"\n%%EOF\n"
+        out_path = os.path.join(self.tmp, "streamed_out.pdf")
+        with open(out_path, "wb") as f:
+            f.write(payload)
+
+        logs = []
+        S.TOKEN = SERVICE_TOKEN
+        S.log = lambda **kw: logs.append(kw)
+        S.ocr_pdf = lambda src, work, langs, dpi, psm=None: (out_path, 3, [{"render_s": 0.1, "ocr_s": 0.25}], "overlay", 1)
+        app = self._start_server(S.Handler)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{app.server_port}/process",
+            data=b"%PDF-1.4\ninput\n%%EOF\n",
+            method="POST",
+            headers={"Authorization": "Bearer " + SERVICE_TOKEN},
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Type"), "application/pdf")
+            self.assertEqual(r.headers.get("Content-Length"), str(len(payload)))
+            self.assertIsNone(r.headers.get("Transfer-Encoding"))
+            self.assertEqual(r.headers.get("X-OCR-Pages"), "3")
+            self.assertIsNotNone(r.headers.get("X-OCR-Seconds"))
+            got = r.read()
+        with S.BUSY:
+            pass
+        self.assertEqual(got, payload)
+        ok_logs = [l for l in logs if l.get("ev") == "ok"]
+        self.assertEqual(len(ok_logs), 1)
+        self.assertEqual(ok_logs[0]["bytes_out"], len(payload))
+        self.assertEqual(ok_logs[0]["pages"], 3)
+
+    def test_streaming_memory_stays_bounded_under_1_mib(self):
+        class DiscardDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _drain(self):
+                rem = int(self.headers.get("Content-Length", "0"))
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+
+            def do_PATCH(self):
+                self._drain()
+                body = b'{"id":"FILE_0001","headRevisionId":"rev2","md5Checksum":"abc"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self._drain()
+                body = b'{"id":"created_00000001","parents":["P1"]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        drive_srv = self._start_server(DiscardDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{drive_srv.server_port}/upload/drive/v3"
+
+        # 6 MiB payload: well above the 1 MiB ceiling so any full-file read or 3x concat fails immediately.
+        big_path = os.path.join(self.tmp, "big.pdf")
+        block = b"%PDF-1.4\n" + b"B" * (1024 * 1024 - 9)
+        with open(big_path, "wb") as f:
+            for _ in range(6):
+                f.write(block)
+
+        S.TOKEN = SERVICE_TOKEN
+        S.log = lambda **kw: None
+        S.ocr_pdf = lambda src, work, langs, dpi, psm=None: (big_path, 1, [{"render_s": 0.0, "ocr_s": 0.0}], "overlay", 0)
+        app = self._start_server(S.Handler)
+
+        def call_process():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{app.server_port}/process",
+                data=b"%PDF-1.4\n%%EOF\n",
+                method="POST",
+                headers={"Authorization": "Bearer " + SERVICE_TOKEN},
+            )
+            received = 0
+            with urllib.request.urlopen(req, timeout=30) as r:
+                while chunk := r.read(65536):
+                    received += len(chunk)
+            with S.BUSY:
+                pass
+            self.assertEqual(received, 6 * 1024 * 1024)
+
+        limit = 1024 * 1024  # 1 MiB
+        for label, fn in (
+            ("drive_replace", lambda: S.drive_replace("FILE_0001", big_path, "tok", {"ocrMd5": "x"})),
+            ("drive_upload", lambda: S.drive_upload("big.pdf", ["P1"], big_path, "tok")),
+            ("file_md5", lambda: S._file_md5(big_path)),
+            ("process_response", call_process),
+        ):
+            tracemalloc.start()
+            try:
+                fn()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, limit, f"{label} peak heap {peak / (1024 * 1024):.2f} MiB exceeded 1 MiB")
+
+    def test_upload_error_and_timeout_paths_raise_expected_job_error_without_fd_leak(self):
+        status_map = {"status": 500, "delay": 0.0}
+
+        class FailingDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _handle(self):
+                if status_map["delay"]:
+                    time.sleep(status_map["delay"])
+                    return
+                rem = int(self.headers.get("Content-Length", "0"))
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+                self.send_response(status_map["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = _handle
+            do_PATCH = _handle
+
+        srv = self._start_server(FailingDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{srv.server_port}/upload/drive/v3"
+
+        pdf_path = os.path.join(self.tmp, "err.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(b"%PDF-1.4\n" + b"E" * 150_000)
+
+        opened_handles = []
+        real_open = open
+
+        def tracked_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if os.path.abspath(str(file)) == os.path.abspath(pdf_path):
+                opened_handles.append(fh)
+            return fh
+
+        orig_open = S.open if hasattr(S, "open") else None
+        S.open = tracked_open
+        try:
+            for http_code, expected_err in ((401, "drive_auth"), (403, "drive_forbidden"), (404, "drive_not_found"), (500, "drive_error")):
+                status_map["status"], status_map["delay"] = http_code, 0.0
+                with self.assertRaises(S.JobError) as ctx:
+                    S.drive_replace("FILE_0001", pdf_path, "tok", {"ocrMd5": "x"})
+                self.assertEqual(ctx.exception.code, expected_err)
+                self.assertTrue(opened_handles and all(h.closed for h in opened_handles), f"leaked handle on HTTP {http_code}")
+
+            # Socket timeout during upload
+            status_map["delay"] = 0.6
+            orig_drive = S._drive
+
+            def fast_timeout_drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
+                return orig_drive(url, token, method=method, data=data, headers=headers, timeout=0.15)
+
+            S._drive = fast_timeout_drive
+            try:
+                with self.assertRaises(S.JobError) as ctx:
+                    S.drive_upload("err.pdf", ["P1"], pdf_path, "tok")
+                self.assertEqual(ctx.exception.code, "drive_unreachable")
+                self.assertTrue(opened_handles and all(h.closed for h in opened_handles), "leaked handle on upload timeout")
+            finally:
+                S._drive = orig_drive
+        finally:
+            if orig_open is None:
+                delattr(S, "open")
+            else:
+                S.open = orig_open
+
+
+class DriveMultipartTests(unittest.TestCase):
+    """Direct tests for drive_upload and drive_replace without requiring OCR binaries."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        cls.old_drive_upload = S.DRIVE_UPLOAD
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{cls.google.server_port}/upload/drive/v3"
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        S.DRIVE_UPLOAD = cls.old_drive_upload
+        cls.google.shutdown()
+        cls.google.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        FakeGoogle.files = {}
+        FakeGoogle.uploads = []
+        FakeGoogle.multipart_requests = []
+        FakeGoogle.next_status = None
+        FakeGoogle.gate = None
+        FakeGoogle.after_download = None
+
+    def tearDown(self):
+        FakeGoogle.next_status = None
+
+    def _write_pdf(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _add_file(self, fid, data=b"%PDF-1.4\norig\n", props=None, **meta):
+        m = {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))}
+        m.update(meta)
+        FakeGoogle.files[fid] = {
+            "meta": m,
+            "data": data,
+            "revisions": {"rev1": data},
+            "head": "rev1",
+            "pinned": set(),
+            "props": dict(props or {}),
+        }
+
+    def test_drive_upload_multipart_round_trip(self):
+        payload = b"%PDF-1.4\r\nstream\r\n\r\n\x00\xff\xfe\r\nendstream\r\n%%EOF"
+        path = self._write_pdf("upload.pdf", payload)
+        t = tok("ana")
+        res, size = S.drive_upload("Relatorio (flatten).pdf", ["FOLDER_1"], path, t)
+        self.assertEqual(size, len(payload))
+        self.assertEqual(res["parents"], ["FOLDER_1"])
+        self.assertTrue(res["id"].startswith("created_"))
+        self.assertEqual(len(FakeGoogle.multipart_requests), 1)
+        method, ctype, req_path = FakeGoogle.multipart_requests[0]
+        self.assertEqual(method, "POST")
+        self.assertRegex(ctype, r"^multipart/related; boundary=[0-9a-f]{32}$")
+        self.assertIn("uploadType=multipart", req_path)
+        auth, meta, pdf = FakeGoogle.uploads[0]
+        self.assertEqual(auth, "Bearer " + t)
+        self.assertEqual(meta, {"name": "Relatorio (flatten).pdf", "parents": ["FOLDER_1"], "mimeType": "application/pdf"})
+        self.assertEqual(pdf, payload)
+
+    def test_drive_replace_multipart_round_trip_and_none_clears_properties(self):
+        self._add_file("FILE_1", props={"ocrPrevRev": "rev1", "ocrMd5": "abc", "ocrAt": "2026-01-01"})
+        payload = b"%PDF-1.4\r\nupdated\r\n\r\n\x00\x80\xff\r\n%%EOF"
+        path = self._write_pdf("replace.pdf", payload)
+        t = tok("ana")
+        cleared = {"ocrPrevRev": None, "ocrMd5": None, "ocrAt": None, "keep": "yes"}
+        res, size = S.drive_replace("FILE_1", path, t, cleared)
+        self.assertEqual(size, len(payload))
+        self.assertEqual(res["id"], "FILE_1")
+        self.assertEqual(res["headRevisionId"], "rev2")
+        self.assertEqual(res["md5Checksum"], hashlib.md5(payload).hexdigest())
+        self.assertEqual(len(FakeGoogle.multipart_requests), 1)
+        method, ctype, req_path = FakeGoogle.multipart_requests[0]
+        self.assertEqual(method, "PATCH")
+        self.assertRegex(ctype, r"^multipart/related; boundary=[0-9a-f]{32}$")
+        self.assertIn("/upload/drive/v3/files/FILE_1?", req_path)
+        auth, meta, pdf = FakeGoogle.uploads[0]
+        self.assertEqual(auth, "Bearer " + t)
+        self.assertEqual(meta, {"replaced": "FILE_1", "appProperties": cleared})
+        self.assertEqual(pdf, payload)
+        self.assertEqual(FakeGoogle.files["FILE_1"]["props"], {"keep": "yes"})
+
+    def test_drive_upload_propagates_http_errors(self):
+        path = self._write_pdf("err_up.pdf", b"%PDF-1.4\n")
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_upload("a.pdf", ["FOLDER_1"], path, "bad-token")
+        self.assertEqual(cm.exception.code, "drive_auth")
+
+        for status, expected in ((403, "drive_forbidden"), (404, "drive_not_found")):
+            FakeGoogle.next_status = status
+            with self.assertRaises(S.JobError) as cm:
+                S.drive_upload("a.pdf", ["FOLDER_1"], path, tok("ana"))
+            self.assertEqual(cm.exception.code, expected)
+
+    def test_drive_replace_propagates_http_errors(self):
+        self._add_file("FILE_RO", _readonly=True)
+        path = self._write_pdf("err_rep.pdf", b"%PDF-1.4\n")
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("FILE_RO", path, "bad-token", {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_auth")
+
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("FILE_RO", path, tok("ana"), {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_forbidden")
+
+        with self.assertRaises(S.JobError) as cm:
+            S.drive_replace("MISSING_FILE", path, tok("ana"), {"k": "v"})
+        self.assertEqual(cm.exception.code, "drive_not_found")
+
+
 class TokenInfoPostTest(unittest.TestCase):
     """Verifies that /tokeninfo receives OAuth tokens in a POST form body with no query string."""
 
@@ -1616,6 +2091,72 @@ class TokenInfoPostTest(unittest.TestCase):
             self.assertEqual(call(self.base, "GET", "/jobs/testjob1", token=tok("bia"))[0], 503)
         finally:
             S.TOKENINFO = old
+
+
+class FindGutterTests(unittest.TestCase):
+    @staticmethod
+    def _buffer(w, h, col_ink):
+        """Builds a grayscale pixel buffer of size w*h where column x has col_ink[x] fraction of dark pixels."""
+        dark_rows = [round(f * h) for f in col_ink]
+        rows = [bytes(0 if y < dark_rows[x] else 255 for x in range(w)) for y in range(h)]
+        return b"".join(rows)
+
+    def test_quiet_gap_selects_widest_valid_gap(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(10, 72):
+            cols[x] = 0.20
+        # Narrow gap at [72, 82), text bridge at [82, 96), wider gap at [96, 124)
+        for x in range(82, 96):
+            cols[x] = 0.20
+        for x in range(124, 190):
+            cols[x] = 0.20
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, 110 / w, delta=0.02)
+
+    def test_trailing_quiet_run_at_w_is_rejected_as_edge_touching(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(20, 90):
+            cols[x] = 0.20
+        # Trailing quiet run from ~90 to w (200) overlaps [lo, hi] but touches the right edge (r[1] == w)
+        self.assertIsNone(S.find_gutter(w, h, self._buffer(w, h, cols)))
+
+    def test_trailing_dark_run_at_w_is_rejected(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(20, 90):
+            cols[x] = 0.20
+        # Trailing dark band from 120 to w (200) is flushed at x == w and rejected by b + flank < w
+        for x in range(120, w):
+            cols[x] = 0.80
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        # Dark band at [120, 200) is rejected, so the interior quiet gap [90, 120) is chosen instead
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, 105 / w, delta=0.02)
+
+    def test_leading_edge_touching_quiet_gap_is_rejected(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        # Leading quiet run from 0 to ~110 overlaps [lo, hi] but touches the left edge (r[0] == 0)
+        for x in range(110, 180):
+            cols[x] = 0.20
+        self.assertIsNone(S.find_gutter(w, h, self._buffer(w, h, cols)))
+
+    def test_dark_band_takes_precedence_over_wider_quiet_gap(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(10, 70):
+            cols[x] = 0.20
+        # Dark shadow band at [84, 90) with light flanks on both sides, next to a wider quiet gap [90, 130)
+        for x in range(84, 90):
+            cols[x] = 0.80
+        for x in range(130, 190):
+            cols[x] = 0.20
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, (84 + 90) / 2 / w, delta=1e-9)
 
 
 class RevisionValidationTest(unittest.TestCase):
@@ -1848,6 +2389,7 @@ class LanguageSupport(unittest.TestCase):
         code, body = call(self.base, "GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+        self.assertEqual(body["max_active_jobs"], S.USER_ACTIVE_MAX)
 
     def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
         t = tok("lang_user")
@@ -2342,6 +2884,218 @@ class BatchStatusAndProgressTests(unittest.TestCase):
         dumped = json.dumps(res) + json.dumps(self.logs)
         for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
             self.assertNotIn(secret, dumped)
+
+
+class CheckDimsTests(unittest.TestCase):
+    def test_check_dims_attaches_page_detail_on_page_too_large(self):
+        cases = [
+            (0, 792, 300, 1),
+            (612, -10, 300, 2),
+            (S.MAX_PAGE_PT + 1, 792, 300, 3),
+            (612, S.MAX_PAGE_PT + 1, 300, 4),
+            (S.MAX_PAGE_PT, S.MAX_PAGE_PT, 600, 5),
+        ]
+        for w, h, dpi, page_idx in cases:
+            with self.subTest(w=w, h=h, dpi=dpi, page_idx=page_idx):
+                with self.assertRaises(S.PdfRejected) as ctx:
+                    S._check_dims(w, h, dpi, page_idx)
+                self.assertEqual(ctx.exception.code, "page_too_large")
+                self.assertEqual(ctx.exception.details, {"page": page_idx})
+
+
+class CountingFakeGoogle(FakeGoogle):
+    tokeninfo_calls = 0
+    about_calls = 0
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/tokeninfo":
+            CountingFakeGoogle.tokeninfo_calls += 1
+        elif path == "/drive/v3/about":
+            CountingFakeGoogle.about_calls += 1
+        return super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/tokeninfo":
+            CountingFakeGoogle.tokeninfo_calls += 1
+        return super().do_POST()
+
+
+class BatchJobApiTests(unittest.TestCase):
+    """Unit and regression tests for POST /jobs/status and POST /jobs/batch (no OCR binaries required)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
+                      S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS)
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), CountingFakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        port = cls.google.server_port
+        S.TOKEN = SERVICE_TOKEN
+        S.ALLOWED_AUD = {AUD}
+        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
+        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        S.INSTALLED_LANGS = ("por", "eng", "ara", "heb")
+        cls.logs = []
+        S.log = lambda **kw: cls.logs.append(kw)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.google.shutdown()
+        (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
+         S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS) = cls._saved
+
+    def setUp(self):
+        CountingFakeGoogle.tokeninfo_calls = 0
+        CountingFakeGoogle.about_calls = 0
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.USER_JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
+        S.QUEUE_MAX = 5
+        S.QUEUE = S.queue.Queue(maxsize=S.QUEUE_MAX)
+        S.USER_ACTIVE_MAX = 2
+        S.USER_DAILY_MAX = 30
+        self.logs.clear()
+
+    def test_batch_status_polls_10_jobs_with_single_identify_and_isolates_foreign_and_pruned(self):
+        ana, bia = tok("ana"), tok("bia")
+        ana_key = S.identify(ana)
+        bia_key = S.identify(bia)
+        now = time.time()
+        with S.JOBS_LOCK:
+            S.JOBS["job_q_001"] = {"id": "job_q_001", "status": "queued", "created": now, "action": "replace", "_user": ana_key}
+            S.JOBS["job_r_002"] = {"id": "job_r_002", "status": "running", "created": now - 5, "started": now - 2, "action": "replace", "_user": ana_key}
+            S.JOBS["job_d_003"] = {"id": "job_d_003", "status": "done", "created": now - 20, "started": now - 15, "finished": now - 1,
+                                   "action": "replace", "pages": 3, "rotated": 90, "split": 1, "result_id": "FILE_RES_0003", "_user": ana_key}
+            S.JOBS["job_e_004"] = {"id": "job_e_004", "status": "error", "error": "invalid_pdf", "created": now - 10, "action": "flatten", "_user": ana_key}
+            S.JOBS["job_d_005"] = {"id": "job_d_005", "status": "done", "created": now - 12, "action": "revert", "result_id": "FILE_RES_0005", "_user": ana_key}
+            S.JOBS["job_d_006"] = {"id": "job_d_006", "status": "done", "created": now - 14, "action": "flatten", "result_id": "FILE_RES_0006", "_user": ana_key}
+            S.JOBS["job_d_007"] = {"id": "job_d_007", "status": "done", "created": now - 16, "action": "replace", "result_id": "FILE_RES_0007", "_user": ana_key}
+            # Pruned job (older than JOB_TTL and finished)
+            S.JOBS["job_old_08"] = {"id": "job_old_08", "status": "done", "created": now - S.JOB_TTL - 60, "action": "replace", "_user": ana_key}
+            # Another user's job
+            S.JOBS["job_bia_09"] = {"id": "job_bia_09", "status": "done", "created": now - 5, "action": "replace", "result_id": "SECRET_FILE_9", "_user": bia_key}
+            S.IDENT_CACHE.clear()
+        CountingFakeGoogle.tokeninfo_calls = 0
+        CountingFakeGoogle.about_calls = 0
+
+        ids = ["job_q_001", "job_r_002", "job_d_003", "job_e_004", "job_d_005",
+               "job_d_006", "job_d_007", "job_old_08", "job_bia_09", "job_miss10"]
+        code, body = call(self.base, "POST", "/jobs/status", {"jobIds": ids}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(CountingFakeGoogle.tokeninfo_calls, 1)
+        self.assertEqual(CountingFakeGoogle.about_calls, 1)
+
+        jobs = body["jobs"]
+        self.assertEqual(set(jobs.keys()), set(ids))
+        self.assertEqual(jobs["job_q_001"]["status"], "queued")
+        self.assertEqual(jobs["job_r_002"]["status"], "running")
+        self.assertEqual(jobs["job_d_003"]["status"], "done")
+        self.assertEqual(jobs["job_d_003"]["pages"], 3)
+        self.assertEqual(jobs["job_e_004"]["error"], "invalid_pdf")
+        # Pruned, foreign, and missing jobs return identical expired status with no data leakage
+        self.assertEqual(jobs["job_old_08"], {"status": "expired"})
+        self.assertEqual(jobs["job_bia_09"], {"status": "expired"})
+        self.assertEqual(jobs["job_miss10"], {"status": "expired"})
+        self.assertNotIn("SECRET_FILE_9", json.dumps(body))
+
+        # Backward compatibility: GET /jobs/<id> still works
+        self.assertEqual(call(self.base, "GET", "/jobs/job_d_003", token=ana)[0], 200)
+        self.assertEqual(call(self.base, "GET", "/jobs/job_bia_09", token=ana)[0], 404)
+
+    def test_batch_status_validation_and_auth(self):
+        ana = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_0001"]}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": []}, token=ana), (200, {"jobs": {}}))
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": "not_a_list"}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": [f"job_{i:04d}" for i in range(11)]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["../bad"]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/status", ["not_a_dict"], token=ana)[0], 400)
+
+        old = S.TOKENINFO
+        S.IDENT_CACHE.clear()
+        S.TOKENINFO = "http://127.0.0.1:9/tokeninfo"
+        try:
+            self.assertEqual(call(self.base, "POST", "/jobs/status", {"jobIds": ["job_0001"]}, token=ana)[0], 503)
+        finally:
+            S.TOKENINFO = old
+
+    def test_batch_submit_10_items_invokes_identify_once_and_enforces_active_limit(self):
+        ana, bia = tok("ana"), tok("bia")
+        items = [{"fileId": f"ARQUIVO_BATCH_{i:02d}", "action": "replace", "lang": "por+eng"} for i in range(10)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual(CountingFakeGoogle.tokeninfo_calls, 1)
+        self.assertEqual(CountingFakeGoogle.about_calls, 1)
+
+        results = body["results"]
+        self.assertEqual(len(results), 10)
+        self.assertEqual([r["http"] for r in results], [202, 202] + [429] * 8)
+        self.assertTrue(all(r["status"] == "queued" and r.get("jobId") for r in results[:2]))
+        self.assertTrue(all(r["status"] == "error" and "usage limit" in r["error"] for r in results[2:]))
+        self.assertEqual(S.QUEUE.qsize(), 2)
+        self.assertEqual(len(S.JOBS), 2)
+
+        # Another user is unaffected and legacy POST /jobs still works
+        c2, r2 = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_SINGLE_01"}, token=bia)
+        self.assertEqual(c2, 202)
+        self.assertIn("jobId", r2)
+
+    def test_batch_submit_enforces_daily_limit(self):
+        S.USER_ACTIVE_MAX = 10
+        S.USER_DAILY_MAX = 3
+        S.QUEUE_MAX = 10
+        S.QUEUE = S.queue.Queue(maxsize=10)
+        ana = tok("ana")
+        items = [{"fileId": f"ARQUIVO_DAILY_{i:02d}", "action": "flatten"} for i in range(5)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 429, 429])
+        self.assertEqual(S.QUEUE.qsize(), 3)
+
+    def test_batch_submit_enforces_queue_max_saturation(self):
+        S.USER_ACTIVE_MAX = 10
+        S.USER_DAILY_MAX = 30
+        S.QUEUE_MAX = 3
+        S.QUEUE = S.queue.Queue(maxsize=3)
+        ana = tok("ana")
+        items = [{"fileId": f"ARQUIVO_QUEUE_{i:02d}", "action": "replace"} for i in range(5)]
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 503, 503])
+        self.assertEqual(S.QUEUE.qsize(), 3)
+        self.assertEqual(len(S.JOBS), 3)
+        ana_key = S.identify(ana)
+        self.assertEqual(len(S.USER_JOBS[ana_key]), 3)  # 503 items do not consume daily quota
+
+    def test_batch_submit_invalid_payloads_and_privacy(self):
+        ana = tok("ana")
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001"}]}, token=None)[0], 401)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": []}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": f"ARQUIVO_00{i:02d}"} for i in range(11)]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": ["not_a_dict"]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "../bad"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "action": "delete"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "lang": "../x"}]}, token=ana)[0], 400)
+        self.assertEqual(call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_0001", "psm": "99"}]}, token=ana)[0], 400)
+        self.assertEqual(S.QUEUE.qsize(), 0)
+        # Ensure no tokens, file IDs, or user identifiers leak into logs
+        code, body = call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_SECRET_99"}]}, token=ana)
+        self.assertEqual(code, 200)
+        jid = body["results"][0]["jobId"]
+        call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=ana)
+        log_dump = json.dumps(self.logs)
+        for secret in (ana, "ARQUIVO_SECRET_99", "perm_ana", "ana"):
+            self.assertNotIn(secret, log_dump)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ Routes:
                   re-runs OCR on every page and writes a NEW "<name> (flatten).pdf" in the original's folder (it needs
                   confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
                   Per-user limits: 2 active jobs and 30 per 24 h (429).
+- POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?}, ...]} (up to 10 items).
+                  Validates the token once and atomically enforces per-user and queue limits, returning per-item results.
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
                   (with a short code, no document text), plus live stage, page progress, and queue position.
 - POST /jobs/status same header; JSON {"jobIds": [...]} (up to 10 IDs); returns {"jobs": {<id>: state | {"status": "expired"}}}.
@@ -67,8 +69,10 @@ OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orien
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
+CHUNK_SIZE = 65536
 JOB_TTL = 3600
-BATCH_STATUS_MAX = 10
+BATCH_MAX = 10
+BATCH_STATUS_MAX = BATCH_MAX
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 SINGLE_LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?$")
 INSTALLED_LANGS = None
@@ -81,7 +85,7 @@ JOBS_LOCK = threading.Lock()
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
 IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
-IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> expiry; in memory only
+IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> (True, expiry); in memory only
 IDENT_INFLIGHT = {}  # sha256(token) -> _IdentFlight; coalesces concurrent verifications of the same token
 KEY_SALT = secrets.token_bytes(32)  # changes on every start: user keys are not comparable across runs
 IDENT_TTL = 300
@@ -194,9 +198,9 @@ def log(**kw):
     print(json.dumps(kw, ensure_ascii=False), flush=True)
 
 
-def run(cmd, **kw):
+def run(cmd, *, check=False, **kw):
     timeout = kw.pop("timeout", CMD_TIMEOUT)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=check, **kw)
 
 
 def installed_languages():
@@ -257,16 +261,16 @@ def overlay_safe(src, pages):
     r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
     if r.returncode != 0:
         return False
-    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.M)
-    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.M)
-    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.M)
+    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.MULTILINE)
+    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
+    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
     return (len(rots) == len(media) == len(crop) == pages and all(x in ("0", "90", "180", "270") for x in rots)
             and media == crop)
 
 
 def page_count(path):
     r = run(["pdfinfo", path])
-    m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M) if r.returncode == 0 else None
+    m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.MULTILINE) if r.returncode == 0 else None
     return int(m.group(1)) if m else None
 
 
@@ -352,10 +356,10 @@ def find_gutter(w, h, px):
     ink = [px[x::w][:h].translate(PGM_DARK).count(1) / h for x in range(w)]
     lo, hi = int(w * 0.35), int(w * 0.65)
 
-    def runs(pred, min_run):
+    def runs(seq, pred, min_run):
         out, start = [], None
         for x in range(w + 1):
-            ok = x < w and pred(ink[x])
+            ok = x < w and pred(seq[x])
             if ok and start is None:
                 start = x
             elif not ok and start is not None:
@@ -368,7 +372,7 @@ def find_gutter(w, h, px):
 
     # 1) dark shadow band (at least 1% wide, 50%+ ink along the whole height): this is the real binding, so it wins
     flank = max(3, int(w * 0.03))
-    for a, b in sorted(runs(lambda v: v >= 0.5, max(2, int(w * 0.01))), key=lambda r: r[0] - r[1]):
+    for a, b in sorted(runs(ink, lambda v: v >= 0.5, max(2, int(w * 0.01))), key=lambda r: r[0] - r[1]):
         if a > flank and b + flank < w and side_ink(a - flank, a) < 0.3 and side_ink(b, b + flank) < 0.3 \
                 and side_ink(0, a) >= 0.004 and side_ink(b, w) >= 0.004:
             return (a + b) / 2 / w
@@ -378,21 +382,12 @@ def find_gutter(w, h, px):
     # moving average a few columns wide so that one stray speck does not split the gap in two.
     k = max(3, int(w * 0.01)) | 1
     smooth = [sum(ink[max(0, x - k // 2):x + k // 2 + 1]) / len(ink[max(0, x - k // 2):x + k // 2 + 1]) for x in range(w)]
-    body = sorted(v for v in smooth[int(w * 0.05):int(w * 0.95)] if v >= 0.04)
+    body = sorted(v for v in smooth[int(w * 0.05):int(w * 0.95)] if v >= 0.035)
     if not body:
         return None
     quiet = max(0.002, min(0.06, 0.3 * body[len(body) // 2]))
-    gaps = []
-    start = None
-    for x in range(w + 1):
-        ok = x < w and smooth[x] <= quiet
-        if ok and start is None:
-            start = x
-        elif not ok and start is not None:
-            gaps.append((start, x))
-            start = None
-    gaps = [r for r in gaps if r[1] - r[0] >= max(3, int(w * 0.03)) and r[0] <= hi and r[1] >= lo and r[0] > 0 and r[1] < w
-            and side_ink(0, r[0]) >= 0.004 and side_ink(r[1], w) >= 0.004]
+    gaps = [r for r in runs(smooth, lambda v: v <= quiet, max(3, int(w * 0.03)))
+            if r[0] > 0 and r[1] < w and side_ink(0, r[0]) >= 0.004 and side_ink(r[1], w) >= 0.004]
     if gaps:
         a, b = max(gaps, key=lambda r: r[1] - r[0])
         return (a + b) / 2 / w
@@ -435,8 +430,8 @@ def detect_rotation(src, work, pages):
             continue
         r = run(["tesseract", base + ".pgm", "stdout", "--psm", "0"], env=env)
         os.remove(base + ".pgm")
-        rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.M)
-        conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.M)
+        rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.MULTILINE)
+        conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.MULTILINE)
         if rot and conf and float(conf.group(1)) >= OSD_MIN_CONF:
             votes.append(int(rot.group(1)) % 360)
     if not votes:
@@ -450,16 +445,24 @@ def page_sizes(path, pages):
     r = run(["pdfinfo", "-f", "1", "-l", str(pages), path])
     if r.returncode != 0:
         return []
-    return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.M)]
+    return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.MULTILINE)]
 
 
 def _check_dims(w, h, dpi, page_idx):
     if w <= 0 or h <= 0:
-        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions")
+        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions", details={"page": page_idx})
     if w > MAX_PAGE_PT or h > MAX_PAGE_PT:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)",
+            details={"page": page_idx},
+        )
     if (w * dpi / 72.0) * (h * dpi / 72.0) > MAX_PIXELS:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum rasterized size")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum rasterized size",
+            details={"page": page_idx},
+        )
 
 
 def validate_page_sizes(src, pages, dpi):
@@ -475,7 +478,7 @@ def validate_page_sizes(src, pages, dpi):
     for pno, x0, y0, x1, y1 in re.findall(
         r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
         r.stdout,
-        re.M,
+        re.MULTILINE,
     ):
         _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
 
@@ -521,7 +524,7 @@ def prepare_pdf(src, work, pages, info):
         rot = 0
     if rot:
         rotated = os.path.join(work, "rotated.pdf")
-        r = run(["qpdf", "--rotate=+%d" % rot, src, "--", rotated])
+        r = run(["qpdf", f"--rotate=+{rot}", src, "--", rotated])
         if r.returncode in (0, 3) and os.path.exists(rotated) and page_count(rotated) == pages:
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
@@ -587,9 +590,9 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     info = run(["pdfinfo", src])
     if info.returncode != 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
-    if re.search(r"^Encrypted:\s+yes", info.stdout, re.M):
+    if re.search(r"^Encrypted:\s+yes", info.stdout, re.MULTILINE):
         raise PdfRejected("invalid_pdf", "PDF is encrypted")
-    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+    m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.MULTILINE)
     if not m or int(m.group(1)) <= 0:
         raise PdfRejected("invalid_pdf", "invalid PDF")
     pages = int(m.group(1))
@@ -702,6 +705,38 @@ def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
         raise JobError("drive_unreachable")
 
 
+def _file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK_SIZE):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _drive_multipart(url, token, method, metadata, path):
+    boundary = secrets.token_hex(16)
+    b = boundary.encode()
+    meta = json.dumps(metadata).encode()
+    prefix = (b"--" + b + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta
+              + b"\r\n--" + b + b"\r\nContent-Type: application/pdf\r\n\r\n")
+    suffix = b"\r\n--" + b + b"--"
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+
+        def body():
+            yield prefix
+            while chunk := f.read(CHUNK_SIZE):
+                yield chunk
+            yield suffix
+
+        headers = {
+            "Content-Type": "multipart/related; boundary=" + boundary,
+            "Content-Length": str(len(prefix) + size + len(suffix)),
+        }
+        with _drive(url, token, method=method, data=body(), headers=headers, timeout=300) as r:
+            return json.loads(r.read()), size
+
+
 def valid_revision_id(revision):
     return isinstance(revision, str) and bool(REV_RE.fullmatch(revision)) and revision not in (".", "..")
 
@@ -724,7 +759,7 @@ def drive_download(file_id, token, dest, revision=None):
         except (TypeError, ValueError):
             content_len = 0
         while True:
-            chunk = r.read(65536)
+            chunk = r.read(CHUNK_SIZE)
             if not chunk:
                 break
             total += len(chunk)
@@ -735,29 +770,15 @@ def drive_download(file_id, token, dest, revision=None):
 
 
 def drive_upload(name, parents, path, token):
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"name": name, "parents": parents, "mimeType": "application/pdf"}).encode()
-    with open(path, "rb") as f:
-        pdf = f.read()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files?uploadType=multipart&fields=id,parents&supportsAllDrives=true"
-    with _drive(url, token, method="POST", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "POST", {"name": name, "parents": parents, "mimeType": "application/pdf"}, path)
 
 
 def drive_replace(file_id, path, token, app_properties):
     """Replaces the content of an existing file (same id, name and parents) and sets its appProperties (None deletes
     a key). One multipart call, so content and properties change together."""
-    with open(path, "rb") as f:
-        pdf = f.read()
-    boundary = secrets.token_hex(16)
-    meta = json.dumps({"appProperties": app_properties}).encode()
-    body = (b"--" + boundary.encode() + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta + b"\r\n--" + boundary.encode()
-            + b"\r\nContent-Type: application/pdf\r\n\r\n" + pdf + b"\r\n--" + boundary.encode() + b"--")
     url = f"{DRIVE_UPLOAD}/files/{quote(file_id, safe='')}?uploadType=multipart&fields=id,headRevisionId,md5Checksum&supportsAllDrives=true"
-    with _drive(url, token, method="PATCH", data=body, headers={"Content-Type": "multipart/related; boundary=" + boundary}, timeout=300) as r:
-        return json.loads(r.read()), len(pdf)
+    return _drive_multipart(url, token, "PATCH", {"appProperties": app_properties}, path)
 
 
 def drive_revision_pin(file_id, revision, token, keep):
@@ -786,58 +807,54 @@ class _IdentFlight:
         self.error = None
 
 
-def _ident_cache_get_locked(h, now):
-    hit = IDENT_CACHE.get(h)
-    if not hit:
+def _ttl_cache_prune_locked(cache, now):
+    """Deletes expired entries from a TTL cache; caller must hold JOBS_LOCK."""
+    for k in [k for k, (_, exp) in cache.items() if exp <= now]:
+        del cache[k]
+
+
+def _ttl_cache_get_locked(cache, key, now):
+    """Looks up a TTL cache entry and updates LRU order; caller must hold JOBS_LOCK."""
+    hit = cache.get(key)
+    if hit is None:
         return None
-    if hit[1] <= now:
-        IDENT_CACHE.pop(h, None)
+    value, exp = hit
+    if exp <= now:
+        cache.pop(key, None)
         return None
-    IDENT_CACHE.move_to_end(h)
-    return hit[0]
+    cache.move_to_end(key)
+    return value
+
+
+def _ttl_cache_get(cache, key, now):
+    with JOBS_LOCK:
+        return _ttl_cache_get_locked(cache, key, now)
+
+
+def _ttl_cache_put(cache, max_size, key, value, exp, now):
+    with JOBS_LOCK:
+        if len(cache) >= max_size and key not in cache:
+            _ttl_cache_prune_locked(cache, now)
+            while len(cache) >= max_size and cache:
+                cache.popitem(last=False)
+        cache[key] = (value, exp)
+        cache.move_to_end(key)
 
 
 def _ident_cache_get(h, now):
-    with JOBS_LOCK:
-        return _ident_cache_get_locked(h, now)
+    return _ttl_cache_get(IDENT_CACHE, h, now)
 
 
 def _ident_cache_put(h, key, exp, now):
-    with JOBS_LOCK:
-        if len(IDENT_CACHE) >= IDENT_CACHE_MAX and h not in IDENT_CACHE:
-            for k in [k for k, (_, e) in IDENT_CACHE.items() if e <= now]:
-                del IDENT_CACHE[k]
-            while len(IDENT_CACHE) >= IDENT_CACHE_MAX and IDENT_CACHE:
-                IDENT_CACHE.popitem(last=False)
-        IDENT_CACHE[h] = (key, exp)
-        IDENT_CACHE.move_to_end(h)
-
-
-def _neg_cache_hit_locked(h, now):
-    exp = IDENT_NEG_CACHE.get(h)
-    if exp is None:
-        return False
-    if exp <= now:
-        IDENT_NEG_CACHE.pop(h, None)
-        return False
-    IDENT_NEG_CACHE.move_to_end(h)
-    return True
+    _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
 
 
 def _neg_cache_hit(h, now):
-    with JOBS_LOCK:
-        return _neg_cache_hit_locked(h, now)
+    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
 
 
 def _neg_cache_put(h, now):
-    with JOBS_LOCK:
-        if len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and h not in IDENT_NEG_CACHE:
-            for k in [k for k, e in IDENT_NEG_CACHE.items() if e <= now]:
-                del IDENT_NEG_CACHE[k]
-            while len(IDENT_NEG_CACHE) >= IDENT_NEG_CACHE_MAX and IDENT_NEG_CACHE:
-                IDENT_NEG_CACHE.popitem(last=False)
-        IDENT_NEG_CACHE[h] = now + IDENT_NEG_TTL
-        IDENT_NEG_CACHE.move_to_end(h)
+    _ttl_cache_put(IDENT_NEG_CACHE, IDENT_NEG_CACHE_MAX, h, True, now + IDENT_NEG_TTL, now)
 
 
 def _identify_upstream(token, h):
@@ -898,10 +915,10 @@ def identify(token):
     h = hashlib.sha256(token.encode()).hexdigest()
     now = time.time()
     with JOBS_LOCK:
-        cached = _ident_cache_get_locked(h, now)
+        cached = _ttl_cache_get_locked(IDENT_CACHE, h, now)
         if cached is not None:
             return cached
-        if _neg_cache_hit_locked(h, now):
+        if _ttl_cache_get_locked(IDENT_NEG_CACHE, h, now) is not None:
             raise AuthError(401)
         flight = IDENT_INFLIGHT.get(h)
         if flight is None:
@@ -1007,7 +1024,7 @@ def process_job(job):
         _set_progress(job, stage="preparing")
         prep = {}
         try:
-            out, pages, per_page, mode, skipped = ocr_pdf(
+            out, pages, _per_page, mode, skipped = ocr_pdf(
                 src, work, job["lang"], DPI, job.get("psm"), action=action, prep_info=prep,
                 on_progress=lambda **kw: _set_progress(job, **kw),
             )
@@ -1033,8 +1050,7 @@ def process_job(job):
                 drive_revision_pin(job["_file_id"], prev_rev, token, True)
             except JobError as e:
                 raise JobError("revision_unavailable") from e  # never replace what cannot be restored
-            with open(out, "rb") as f:
-                new_md5 = hashlib.md5(f.read()).hexdigest()
+            new_md5 = _file_md5(out)
             props = {"ocrPrevRev": prev_rev, "ocrMd5": new_md5, "ocrAt": time.strftime("%Y-%m-%d")}
             try:
                 replaced, size_out = drive_replace(job["_file_id"], out, token, props)
@@ -1054,7 +1070,7 @@ def process_job(job):
                     pass
             job["result_id"] = replaced["id"]
         else:
-            base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.I)
+            base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
             created, size_out = drive_upload(base + " (flatten).pdf", parents, out, token)
             if created.get("parents") != parents:
                 raise JobError("created_elsewhere")
@@ -1105,10 +1121,8 @@ def prune_jobs():
             del JOBS[jid]
         for u in [u for u, ts in USER_JOBS.items() if not any(now - t < 86400 for t in ts)]:
             del USER_JOBS[u]
-        for h in [h for h, (_, exp) in IDENT_CACHE.items() if exp <= now]:
-            del IDENT_CACHE[h]
-        for h in [h for h, exp in IDENT_NEG_CACHE.items() if exp <= now]:
-            del IDENT_NEG_CACHE[h]
+        _ttl_cache_prune_locked(IDENT_CACHE, now)
+        _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
 
 
@@ -1157,6 +1171,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_file(self, code, f, size, ctype="application/pdf", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        shutil.copyfileobj(f, self.wfile, CHUNK_SIZE)
+
     def _json(self, code, obj, extra=None):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode(), extra=extra)
 
@@ -1203,6 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": BUSY._value == 0,
                 "queued": QUEUE.qsize(),
                 "languages": list(get_installed_languages()),
+                "max_active_jobs": USER_ACTIVE_MAX,
             })
         m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]{6,40})", path)
         if m:
@@ -1233,6 +1257,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/jobs":
             return self._post_job()
+        if u.path == "/jobs/batch":
+            return self._post_jobs_batch()
         if u.path == "/jobs/status":
             return self._post_jobs_status()
         if u.path != "/process":
@@ -1260,7 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
             remaining = size
             with open(src, "wb") as f:
                 while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
+                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
                     if not chunk:
                         break
                     f.write(chunk)
@@ -1268,11 +1294,12 @@ class Handler(BaseHTTPRequestHandler):
             if remaining:
                 return self._json(400, {"error": "incomplete body"})
             out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
-            data = open(out, "rb").read()
-            total = round(time.time() - t0, 2)
-            log(ev="ok", bytes_in=size, bytes_out=len(data), pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
-                ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
-            self._send(200, data, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
+            with open(out, "rb") as f:
+                out_size = os.fstat(f.fileno()).st_size
+                total = round(time.time() - t0, 2)
+                log(ev="ok", bytes_in=size, bytes_out=out_size, pages=pages, skipped=skipped, mode=mode, langs=langs, total_s=total,
+                    ocr_s=round(sum(p["ocr_s"] for p in per_page), 2))
+                self._send_file(200, f, out_size, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
         except ValueError as e:
             log(ev="rejected", reason=str(e)[:80])
             self._json(422, {"error": str(e)})
@@ -1371,6 +1398,82 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     out[jid] = _public_state_locked(job, queued_positions=queued_positions)
         self._json(200, {"jobs": out})
+
+    def _post_jobs_batch(self):
+        who = self._user()
+        if not who:
+            return
+        user, utoken = who
+        size, err = self._read_body(16384)
+        if err:
+            return self._json(*err)
+        try:
+            req = json.loads(self.rfile.read(size))
+            if not isinstance(req, dict):
+                raise TypeError
+            raw_items = req["items"]
+        except (ValueError, KeyError, TypeError):
+            return self._json(400, {"error": "invalid JSON: items list is required"})
+        if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= BATCH_MAX):
+            return self._json(400, {"error": f"items must be a list of 1 to {BATCH_MAX} items"})
+        validated = []
+        for item in raw_items:
+            if not isinstance(item, dict) or "fileId" not in item:
+                return self._json(400, {"error": "invalid item: fileId is required"})
+            file_id = item["fileId"]
+            langs = str(item.get("lang", "por+eng")).replace(" ", "+")
+            psm = item.get("psm")
+            action = item.get("action", "replace")
+            if not isinstance(file_id, str) or not ID_RE.match(file_id):
+                return self._json(400, {"error": "invalid fileId"})
+            if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
+                return self._json(400, {"error": "invalid lang or psm"})
+            if not langs_installed(langs):
+                return self._json(400, {"error": "unsupported language"})
+            if action not in ("replace", "flatten", "revert"):
+                return self._json(400, {"error": "invalid action: use replace, flatten or revert"})
+            validated.append((file_id, langs, str(psm) if psm is not None else None, action))
+        now = time.time()
+        prune_jobs()
+        results = []
+        with JOBS_LOCK:
+            recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
+            active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
+            for file_id, langs, psm, action in validated:
+                if active >= USER_ACTIVE_MAX:
+                    results.append({
+                        "fileId": file_id,
+                        "http": 429,
+                        "status": "error",
+                        "error": "usage limit reached, try again later",
+                        "error_code": "active_limit",
+                        "error_details": {"active": active, "max_active": USER_ACTIVE_MAX},
+                    })
+                    continue
+                if len(recent) >= USER_DAILY_MAX:
+                    results.append({
+                        "fileId": file_id,
+                        "http": 429,
+                        "status": "error",
+                        "error": "usage limit reached, try again later",
+                        "error_code": "daily_limit",
+                        "error_details": {"used": len(recent), "max_daily": USER_DAILY_MAX},
+                    })
+                    continue
+                job = {"id": secrets.token_urlsafe(9), "status": "queued", "created": now, "lang": langs, "action": action,
+                       "psm": psm, "_file_id": file_id, "_token": utoken, "_user": user}
+                JOBS[job["id"]] = job
+                try:
+                    QUEUE.put_nowait(job)
+                except queue.Full:
+                    JOBS.pop(job["id"], None)
+                    results.append({"fileId": file_id, "http": 503, "status": "error", "error": "queue is full, try again shortly"})
+                    continue
+                recent.append(now)
+                active += 1
+                results.append({"fileId": file_id, "http": 202, "status": "queued", "jobId": job["id"]})
+            USER_JOBS[user] = recent
+        self._json(200, {"results": results, "queued": QUEUE.qsize()})
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):
