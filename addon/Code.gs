@@ -128,7 +128,6 @@ var OCR_ERRORS = {
   }
 };
 
-var OCR_STATUS = { queued: 'Waiting in the queue', running: 'Processing', done: 'Done', error: 'Failed' };
 var OCR_STAGES = {
   downloading: 'Downloading PDF',
   preparing: 'Preparing pages',
@@ -167,7 +166,6 @@ function activeFileActions_(jobs) {
   return active;
 }
 
-<<<<<<< HEAD
 function blockingActionFor_(entry) {
   if (!entry) return null;
   if (entry.replace) return 'replace';
@@ -1223,11 +1221,11 @@ function onOcrCancelQueue(e) {
     .build();
 }
 
-function buildRecoveryButton_(job, st) {
-  var code = st.error;
+function buildRecoveryButton_(job) {
+  var code = job.error;
   var title = String(job.title || 'PDF');
   var shortTitle = formatButtonFileName_(job.title);
-  var origAction = String(st.action || job.action || 'replace');
+  var origAction = String(job.action || 'replace');
   if (code === 'already_searchable' || code === 'overlay_unavailable') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText('Flatten and re-OCR ' + shortTitle)
@@ -1289,7 +1287,7 @@ function formatActiveJobHtml_(job, st) {
       var progress = 'OCR page ' + done + ' of ' + st.pages_total + ' (' + pct + '%)';
       if (st.run_s !== undefined) progress += ' \u00b7 ' + formatDuration_(st.run_s);
       lines.push(progress);
-      lines.push('<font color="#414754">Stage: ' + stageLabel + '</font>');
+      lines.push('Stage: ' + stageLabel);
     } else {
       var detail = stageLabel;
       if (st.run_s !== undefined) detail += ' \u00b7 ' + formatDuration_(st.run_s);
@@ -1297,7 +1295,7 @@ function formatActiveJobHtml_(job, st) {
     }
     return lines.join('<br>');
   }
-  lines.push(escapeHtml_(OCR_STATUS[st.status] || st.status || 'Processing'));
+  lines.push(escapeHtml_(st.status || 'Processing'));
   return lines.join('<br>');
 }
 
@@ -1313,11 +1311,11 @@ function formatRecentJobHtml_(job) {
       if (job.rotated) meta.push('rotated ' + job.rotated + '\u00b0');
       if (job.split) meta.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
     }
-    lines.push('<font color="#006e2b">' + escapeHtml_(doneLabel) + '</font>');
+    lines.push(escapeHtml_(doneLabel));
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
   } else if (job.status === 'error') {
     var errInfo = formatJobError_(job.error, job.error_details);
-    lines.push('<font color="#ba1a1a">Failed: ' + escapeHtml_(errInfo.title) + '</font>');
+    lines.push('Failed: ' + escapeHtml_(errInfo.title));
     lines.push(escapeHtml_(errInfo.detail));
   } else if (job.status === 'expired') {
     lines.push('Expired \u00b7 no longer on the server');
@@ -1343,12 +1341,12 @@ function buildStatusCard_(notice) {
 
   if (notice) {
     card.addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('<font color="#93000a">' + escapeHtml_(notice) + '</font>')));
+      .addWidget(CardService.newTextParagraph().setText(escapeHtml_(notice))));
   }
 
   if (banner) {
     var bannerSection = CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('<font color="#ba1a1a"><b>' + escapeHtml_(banner) + '</b></font>'))
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(banner) + '</b>'))
       .addWidget(CardService.newTextButton().setText('Refresh')
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
     card.addSection(bannerSection);
@@ -1370,7 +1368,7 @@ function buildStatusCard_(notice) {
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
-          var recoverBtn = buildRecoveryButton_(j, j);
+          var recoverBtn = buildRecoveryButton_(j);
           if (recoverBtn) recentSection.addWidget(recoverBtn);
         } else if (j.result_id && j.status === 'done') {
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
