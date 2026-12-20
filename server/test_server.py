@@ -16,6 +16,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
@@ -1332,6 +1333,77 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertLessEqual(len(S.IDENT_CACHE), 4)
         self.assertLessEqual(len(S.IDENT_NEG_CACHE), 4)
 
+    def test_token_caches_enforce_expiry_boundary(self):
+        S.IDENT_NEG_TTL = 30
+        now = 1000.0
+        S._ident_cache_put("pos_tok", "user_1", now + 10.0, now)
+        S._neg_cache_put("neg_tok", now)
+
+        # Just before expiry: both hit
+        self.assertEqual(S._ident_cache_get("pos_tok", now + 9.9), "user_1")
+        self.assertTrue(S._neg_cache_hit("neg_tok", now + 29.9))
+
+        # Exact expiry boundary (exp <= now): both miss and evict the expired entry
+        self.assertIsNone(S._ident_cache_get("pos_tok", now + 10.0))
+        self.assertNotIn("pos_tok", S.IDENT_CACHE)
+        self.assertFalse(S._neg_cache_hit("neg_tok", now + 30.0))
+        self.assertNotIn("neg_tok", S.IDENT_NEG_CACHE)
+
+    def test_token_caches_lru_eviction_and_expired_sweep(self):
+        S.IDENT_CACHE_MAX = 2
+        S.IDENT_NEG_CACHE_MAX = 2
+        S.IDENT_NEG_TTL = 30
+        now = 2000.0
+
+        # Positive cache: move_to_end on get keeps 'a' over 'b'
+        S._ident_cache_put("a", "ua", now + 100, now)
+        S._ident_cache_put("b", "ub", now + 100, now)
+        self.assertEqual(S._ident_cache_get("a", now + 1), "ua")
+        S._ident_cache_put("c", "uc", now + 100, now + 1)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "c"])
+
+        # Updating an existing key at capacity does not evict the other live entry
+        S._ident_cache_put("a", "ua_new", now + 200, now + 2)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["c", "a"])
+        self.assertEqual(S._ident_cache_get("a", now + 2), "ua_new")
+
+        # Expired entry is swept before LRU eviction so a live entry is not displaced
+        S._ident_cache_put("c", "uc_exp", now + 5, now + 2)
+        S._ident_cache_put("d", "ud", now + 200, now + 5)
+        self.assertEqual(list(S.IDENT_CACHE.keys()), ["a", "d"])
+
+        # Negative cache: move_to_end on hit keeps 'na' over 'nb'
+        S._neg_cache_put("na", now)
+        S._neg_cache_put("nb", now)
+        self.assertTrue(S._neg_cache_hit("na", now + 1))
+        S._neg_cache_put("nc", now + 1)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+
+        # Updating an existing negative key at capacity does not evict the other entry
+        S._neg_cache_put("na", now + 5)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["nc", "na"])
+
+        # Touch 'nc' so live 'na' (expires at now + 35) is LRU while 'nc' (expires at now + 31) is MRU
+        self.assertTrue(S._neg_cache_hit("nc", now + 6))
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
+        S._neg_cache_put("nd", now + 31)
+        self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nd"])
+
+    def test_prune_jobs_clears_expired_token_cache_entries(self):
+        S.IDENT_NEG_TTL = 30
+        now = time.time()
+        S._ident_cache_put("pos_expired", "u_old", now - 1.0, now - 10.0)
+        S._ident_cache_put("pos_live", "u_live", now + 300.0, now)
+        S._neg_cache_put("neg_expired", now - 31.0)
+        S._neg_cache_put("neg_live", now)
+
+        S.prune_jobs()
+
+        self.assertNotIn("pos_expired", S.IDENT_CACHE)
+        self.assertIn("pos_live", S.IDENT_CACHE)
+        self.assertNotIn("neg_expired", S.IDENT_NEG_CACHE)
+        self.assertIn("neg_live", S.IDENT_NEG_CACHE)
+
     def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
         # Prime a valid cached user and job before the burst
         valid_token = tok("legit")
@@ -1447,6 +1519,280 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(statuses, [200] * 9)
         self.assertLessEqual(peak, 3)
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+
+class StreamingIO(unittest.TestCase):
+    """Tests streaming multipart uploads, MD5 hashing, /process responses, and bounded heap memory (no OCR tools needed)."""
+
+    def setUp(self):
+        self._orig = (S.DRIVE_UPLOAD, S.TOKEN, S.log, S.ocr_pdf)
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        S.DRIVE_UPLOAD, S.TOKEN, S.log, S.ocr_pdf = self._orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _start_server(self, handler_cls):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def test_multipart_framing_is_byte_identical_with_exact_content_length(self):
+        captured = []
+
+        class CaptureDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _capture(self, resp_obj):
+                cl = self.headers.get("Content-Length")
+                te = self.headers.get("Transfer-Encoding")
+                ct = self.headers.get("Content-Type")
+                raw = self.rfile.read(int(cl))
+                captured.append((self.command, cl, te, ct, raw))
+                body = json.dumps(resp_obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self._capture({"id": "created_00000001", "parents": ["P1"]})
+
+            def do_PATCH(self):
+                self._capture({"id": "FILE_0001", "headRevisionId": "rev2", "md5Checksum": "deadbeef"})
+
+        srv = self._start_server(CaptureDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{srv.server_port}/upload/drive/v3"
+
+        for label, payload in (("multi_chunk", b"%PDF-1.4\n" + (b"0123456789abcdef" * 13000) + b"\n%%EOF"), ("empty", b"")):
+            pdf_path = os.path.join(self.tmp, f"{label}.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(payload)
+
+            captured.clear()
+            up_resp, up_size = S.drive_upload("Doc.pdf", ["P1"], pdf_path, "tok_test")
+            self.assertEqual(up_resp, {"id": "created_00000001", "parents": ["P1"]})
+            self.assertEqual(up_size, len(payload))
+            method, cl, te, ct, raw = captured[-1]
+            self.assertEqual(method, "POST")
+            self.assertIsNone(te)
+            self.assertEqual(cl, str(len(raw)))
+            boundary = re.search(r"boundary=([0-9a-f]{32})$", ct).group(1).encode()
+            expected_meta = json.dumps({"name": "Doc.pdf", "parents": ["P1"], "mimeType": "application/pdf"}).encode()
+            expected_body = (b"--" + boundary + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + expected_meta
+                             + b"\r\n--" + boundary + b"\r\nContent-Type: application/pdf\r\n\r\n" + payload
+                             + b"\r\n--" + boundary + b"--")
+            self.assertEqual(raw, expected_body, label)
+
+            captured.clear()
+            props = {"ocrPrevRev": "rev1", "ocrMd5": "abc", "ocrAt": "2026-01-01"}
+            rep_resp, rep_size = S.drive_replace("FILE_0001", pdf_path, "tok_test", props)
+            self.assertEqual(rep_resp, {"id": "FILE_0001", "headRevisionId": "rev2", "md5Checksum": "deadbeef"})
+            self.assertEqual(rep_size, len(payload))
+            method, cl, te, ct, raw = captured[-1]
+            self.assertEqual(method, "PATCH")
+            self.assertIsNone(te)
+            self.assertEqual(cl, str(len(raw)))
+            boundary = re.search(r"boundary=([0-9a-f]{32})$", ct).group(1).encode()
+            expected_meta = json.dumps({"appProperties": props}).encode()
+            expected_body = (b"--" + boundary + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + expected_meta
+                             + b"\r\n--" + boundary + b"\r\nContent-Type: application/pdf\r\n\r\n" + payload
+                             + b"\r\n--" + boundary + b"--")
+            self.assertEqual(raw, expected_body, label)
+
+    def test_file_md5_matches_hashlib_and_handles_empty_file(self):
+        for name, data in (("empty.pdf", b""), ("multi.pdf", b"%PDF-1.4\n" + os.urandom(200_000))):
+            p = os.path.join(self.tmp, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            self.assertEqual(S._file_md5(p), hashlib.md5(data).hexdigest())
+
+    def test_process_streams_response_with_exact_headers_body_and_log(self):
+        payload = b"%PDF-1.4\n" + (b"XYZ" * 70_000) + b"\n%%EOF\n"
+        out_path = os.path.join(self.tmp, "streamed_out.pdf")
+        with open(out_path, "wb") as f:
+            f.write(payload)
+
+        logs = []
+        S.TOKEN = SERVICE_TOKEN
+        S.log = lambda **kw: logs.append(kw)
+        S.ocr_pdf = lambda src, work, langs, dpi, psm=None: (out_path, 3, [{"render_s": 0.1, "ocr_s": 0.25}], "overlay", 1)
+        app = self._start_server(S.Handler)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{app.server_port}/process",
+            data=b"%PDF-1.4\ninput\n%%EOF\n",
+            method="POST",
+            headers={"Authorization": "Bearer " + SERVICE_TOKEN},
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Type"), "application/pdf")
+            self.assertEqual(r.headers.get("Content-Length"), str(len(payload)))
+            self.assertIsNone(r.headers.get("Transfer-Encoding"))
+            self.assertEqual(r.headers.get("X-OCR-Pages"), "3")
+            self.assertIsNotNone(r.headers.get("X-OCR-Seconds"))
+            got = r.read()
+        with S.BUSY:
+            pass
+        self.assertEqual(got, payload)
+        ok_logs = [l for l in logs if l.get("ev") == "ok"]
+        self.assertEqual(len(ok_logs), 1)
+        self.assertEqual(ok_logs[0]["bytes_out"], len(payload))
+        self.assertEqual(ok_logs[0]["pages"], 3)
+
+    def test_streaming_memory_stays_bounded_under_1_mib(self):
+        class DiscardDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _drain(self):
+                rem = int(self.headers.get("Content-Length", "0"))
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+
+            def do_PATCH(self):
+                self._drain()
+                body = b'{"id":"FILE_0001","headRevisionId":"rev2","md5Checksum":"abc"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self._drain()
+                body = b'{"id":"created_00000001","parents":["P1"]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        drive_srv = self._start_server(DiscardDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{drive_srv.server_port}/upload/drive/v3"
+
+        # 6 MiB payload: well above the 1 MiB ceiling so any full-file read or 3x concat fails immediately.
+        big_path = os.path.join(self.tmp, "big.pdf")
+        block = b"%PDF-1.4\n" + b"B" * (1024 * 1024 - 9)
+        with open(big_path, "wb") as f:
+            for _ in range(6):
+                f.write(block)
+
+        S.TOKEN = SERVICE_TOKEN
+        S.log = lambda **kw: None
+        S.ocr_pdf = lambda src, work, langs, dpi, psm=None: (big_path, 1, [{"render_s": 0.0, "ocr_s": 0.0}], "overlay", 0)
+        app = self._start_server(S.Handler)
+
+        def call_process():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{app.server_port}/process",
+                data=b"%PDF-1.4\n%%EOF\n",
+                method="POST",
+                headers={"Authorization": "Bearer " + SERVICE_TOKEN},
+            )
+            received = 0
+            with urllib.request.urlopen(req, timeout=30) as r:
+                while chunk := r.read(65536):
+                    received += len(chunk)
+            with S.BUSY:
+                pass
+            self.assertEqual(received, 6 * 1024 * 1024)
+
+        limit = 1024 * 1024  # 1 MiB
+        for label, fn in (
+            ("drive_replace", lambda: S.drive_replace("FILE_0001", big_path, "tok", {"ocrMd5": "x"})),
+            ("drive_upload", lambda: S.drive_upload("big.pdf", ["P1"], big_path, "tok")),
+            ("file_md5", lambda: S._file_md5(big_path)),
+            ("process_response", call_process),
+        ):
+            tracemalloc.start()
+            try:
+                fn()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, limit, f"{label} peak heap {peak / (1024 * 1024):.2f} MiB exceeded 1 MiB")
+
+    def test_upload_error_and_timeout_paths_raise_expected_job_error_without_fd_leak(self):
+        status_map = {"status": 500, "delay": 0.0}
+
+        class FailingDrive(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _handle(self):
+                if status_map["delay"]:
+                    time.sleep(status_map["delay"])
+                    return
+                rem = int(self.headers.get("Content-Length", "0"))
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+                self.send_response(status_map["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = _handle
+            do_PATCH = _handle
+
+        srv = self._start_server(FailingDrive)
+        S.DRIVE_UPLOAD = f"http://127.0.0.1:{srv.server_port}/upload/drive/v3"
+
+        pdf_path = os.path.join(self.tmp, "err.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(b"%PDF-1.4\n" + b"E" * 150_000)
+
+        opened_handles = []
+        real_open = open
+
+        def tracked_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if os.path.abspath(str(file)) == os.path.abspath(pdf_path):
+                opened_handles.append(fh)
+            return fh
+
+        orig_open = S.open if hasattr(S, "open") else None
+        S.open = tracked_open
+        try:
+            for http_code, expected_err in ((401, "drive_auth"), (403, "drive_forbidden"), (404, "drive_not_found"), (500, "drive_error")):
+                status_map["status"], status_map["delay"] = http_code, 0.0
+                with self.assertRaises(S.JobError) as ctx:
+                    S.drive_replace("FILE_0001", pdf_path, "tok", {"ocrMd5": "x"})
+                self.assertEqual(ctx.exception.code, expected_err)
+                self.assertTrue(opened_handles and all(h.closed for h in opened_handles), f"leaked handle on HTTP {http_code}")
+
+            # Socket timeout during upload
+            status_map["delay"] = 0.6
+            orig_drive = S._drive
+
+            def fast_timeout_drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
+                return orig_drive(url, token, method=method, data=data, headers=headers, timeout=0.15)
+
+            S._drive = fast_timeout_drive
+            try:
+                with self.assertRaises(S.JobError) as ctx:
+                    S.drive_upload("err.pdf", ["P1"], pdf_path, "tok")
+                self.assertEqual(ctx.exception.code, "drive_unreachable")
+                self.assertTrue(opened_handles and all(h.closed for h in opened_handles), "leaked handle on upload timeout")
+            finally:
+                S._drive = orig_drive
+        finally:
+            if orig_open is None:
+                delattr(S, "open")
+            else:
+                S.open = orig_open
 
 
 class DriveMultipartTests(unittest.TestCase):
@@ -1922,6 +2268,7 @@ class LanguageSupport(unittest.TestCase):
         code, body = call(self.base, "GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
+        self.assertEqual(body["max_active_jobs"], S.USER_ACTIVE_MAX)
 
     def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
         t = tok("lang_user")
@@ -2416,6 +2763,23 @@ class BatchStatusAndProgressTests(unittest.TestCase):
         dumped = json.dumps(res) + json.dumps(self.logs)
         for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
             self.assertNotIn(secret, dumped)
+
+
+class CheckDimsTests(unittest.TestCase):
+    def test_check_dims_attaches_page_detail_on_page_too_large(self):
+        cases = [
+            (0, 792, 300, 1),
+            (612, -10, 300, 2),
+            (S.MAX_PAGE_PT + 1, 792, 300, 3),
+            (612, S.MAX_PAGE_PT + 1, 300, 4),
+            (S.MAX_PAGE_PT, S.MAX_PAGE_PT, 600, 5),
+        ]
+        for w, h, dpi, page_idx in cases:
+            with self.subTest(w=w, h=h, dpi=dpi, page_idx=page_idx):
+                with self.assertRaises(S.PdfRejected) as ctx:
+                    S._check_dims(w, h, dpi, page_idx)
+                self.assertEqual(ctx.exception.code, "page_too_large")
+                self.assertEqual(ctx.exception.details, {"page": page_idx})
 
 
 class CountingFakeGoogle(FakeGoogle):
