@@ -1626,6 +1626,72 @@ class TokenInfoPostTest(unittest.TestCase):
             S.TOKENINFO = old
 
 
+class FindGutterTests(unittest.TestCase):
+    @staticmethod
+    def _buffer(w, h, col_ink):
+        """Builds a grayscale pixel buffer of size w*h where column x has col_ink[x] fraction of dark pixels."""
+        dark_rows = [round(f * h) for f in col_ink]
+        rows = [bytes(0 if y < dark_rows[x] else 255 for x in range(w)) for y in range(h)]
+        return b"".join(rows)
+
+    def test_quiet_gap_selects_widest_valid_gap(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(10, 72):
+            cols[x] = 0.20
+        # Narrow gap at [72, 82), text bridge at [82, 96), wider gap at [96, 124)
+        for x in range(82, 96):
+            cols[x] = 0.20
+        for x in range(124, 190):
+            cols[x] = 0.20
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, 110 / w, delta=0.02)
+
+    def test_trailing_quiet_run_at_w_is_rejected_as_edge_touching(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(20, 90):
+            cols[x] = 0.20
+        # Trailing quiet run from ~90 to w (200) overlaps [lo, hi] but touches the right edge (r[1] == w)
+        self.assertIsNone(S.find_gutter(w, h, self._buffer(w, h, cols)))
+
+    def test_trailing_dark_run_at_w_is_rejected(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(20, 90):
+            cols[x] = 0.20
+        # Trailing dark band from 120 to w (200) is flushed at x == w and rejected by b + flank < w
+        for x in range(120, w):
+            cols[x] = 0.80
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        # Dark band at [120, 200) is rejected, so the interior quiet gap [90, 120) is chosen instead
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, 105 / w, delta=0.02)
+
+    def test_leading_edge_touching_quiet_gap_is_rejected(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        # Leading quiet run from 0 to ~110 overlaps [lo, hi] but touches the left edge (r[0] == 0)
+        for x in range(110, 180):
+            cols[x] = 0.20
+        self.assertIsNone(S.find_gutter(w, h, self._buffer(w, h, cols)))
+
+    def test_dark_band_takes_precedence_over_wider_quiet_gap(self):
+        w, h = 200, 100
+        cols = [0.0] * w
+        for x in range(10, 70):
+            cols[x] = 0.20
+        # Dark shadow band at [84, 90) with light flanks on both sides, next to a wider quiet gap [90, 130)
+        for x in range(84, 90):
+            cols[x] = 0.80
+        for x in range(130, 190):
+            cols[x] = 0.20
+        cut = S.find_gutter(w, h, self._buffer(w, h, cols))
+        self.assertIsNotNone(cut)
+        self.assertAlmostEqual(cut, (84 + 90) / 2 / w, delta=1e-9)
+
+
 class RevisionValidationTest(unittest.TestCase):
     """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
 
