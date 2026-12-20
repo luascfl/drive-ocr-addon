@@ -2693,6 +2693,23 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
 
 
+class CheckDimsTests(unittest.TestCase):
+    def test_check_dims_attaches_page_detail_on_page_too_large(self):
+        cases = [
+            (0, 792, 300, 1),
+            (612, -10, 300, 2),
+            (S.MAX_PAGE_PT + 1, 792, 300, 3),
+            (612, S.MAX_PAGE_PT + 1, 300, 4),
+            (S.MAX_PAGE_PT, S.MAX_PAGE_PT, 600, 5),
+        ]
+        for w, h, dpi, page_idx in cases:
+            with self.subTest(w=w, h=h, dpi=dpi, page_idx=page_idx):
+                with self.assertRaises(S.PdfRejected) as ctx:
+                    S._check_dims(w, h, dpi, page_idx)
+                self.assertEqual(ctx.exception.code, "page_too_large")
+                self.assertEqual(ctx.exception.details, {"page": page_idx})
+
+
 class CountingFakeGoogle(FakeGoogle):
     tokeninfo_calls = 0
     about_calls = 0

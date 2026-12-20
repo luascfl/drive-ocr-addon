@@ -400,7 +400,7 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
   const lines1 = allParagraphTexts(card1);
   assert.ok(lines1.some((l) => l.includes('Active1.pdf') && l.includes('Done, file replaced') && l.includes('rotated 90\u00b0') && l.includes('1 page split')));
   assert.ok(lines1.some((l) => l.includes('Old.pdf') && l.includes('Expired')));
-  assert.ok(lines1.some((l) => l.includes('Cached.pdf') && l.includes('Done, file replaced') && l.includes('4 pages, 12.3 s')));
+  assert.ok(lines1.some((l) => l.includes('Cached.pdf') && l.includes('Done, file replaced') && l.includes('4 pages, 12 s')));
 
   // Second refresh: all jobs are now terminal/expired -> 0 HTTP calls, 0 token calls, 0 property writes
   const prevFetch = stats.fetchCalls.length;

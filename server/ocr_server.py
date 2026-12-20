@@ -448,11 +448,19 @@ def page_sizes(path, pages):
 
 def _check_dims(w, h, dpi, page_idx):
     if w <= 0 or h <= 0:
-        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions")
+        raise PdfRejected("page_too_large", f"page {page_idx} has invalid dimensions", details={"page": page_idx})
     if w > MAX_PAGE_PT or h > MAX_PAGE_PT:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum size ({MAX_PAGE_PT:g} pt)",
+            details={"page": page_idx},
+        )
     if (w * dpi / 72.0) * (h * dpi / 72.0) > MAX_PIXELS:
-        raise PdfRejected("page_too_large", f"page {page_idx} exceeds maximum rasterized size")
+        raise PdfRejected(
+            "page_too_large",
+            f"page {page_idx} exceeds maximum rasterized size",
+            details={"page": page_idx},
+        )
 
 
 def validate_page_sizes(src, pages, dpi):
