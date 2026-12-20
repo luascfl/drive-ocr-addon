@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Generates synthetic image-only PDFs (no text layer) with ground-truth text in .gt.txt.
 Used to validate the pipeline without personal documents. Does NOT replace real PDFs."""
-import random, sys, textwrap
+import random
+import sys
+import textwrap
 from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "samples/synthetic")
@@ -45,7 +48,7 @@ def build(name, pages):
     imgs[0].save(OUT / f"{name}.pdf", save_all=True, append_images=imgs[1:], resolution=300.0)
     (OUT / f"{name}.gt.txt").write_text("\n".join(gts) + "\n", encoding="utf-8")
 
-build("por_limpo", [dict(lines=PT), dict(lines=PT[::-1])])
-build("eng_limpo", [dict(lines=EN), dict(lines=EN[::-1])])
-build("misto_ruido", [dict(lines=PT[:3] + EN[:3], noisy=True, angle=0.6)])
+build("por_limpo", [{"lines": PT}, {"lines": PT[::-1]}])
+build("eng_limpo", [{"lines": EN}, {"lines": EN[::-1]}])
+build("misto_ruido", [{"lines": PT[:3] + EN[:3], "noisy": True, "angle": 0.6}])
 print("ok", sorted(p.name for p in OUT.iterdir()))

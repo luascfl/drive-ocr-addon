@@ -13,10 +13,27 @@ function createHarness(options = {}) {
   const userProps = new Map(Object.entries(options.initialProps || {}));
   const recordedParagraphs = [];
   const recordedNotifications = [];
-  const fetchHandler = options.fetchHandler || (() => ({
-    getResponseCode: () => 202,
-    getContentText: () => JSON.stringify({ jobId: 'job-1' }),
-  }));
+  const fetchHandler = options.fetchHandler || ((url, params) => {
+    if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+      const body = JSON.parse(params.payload || '{}');
+      const items = body.items || [];
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({
+          results: items.map((it, i) => ({
+            fileId: it.fileId,
+            http: 202,
+            status: 'queued',
+            jobId: 'job-' + (i + 1),
+          })),
+        }),
+      };
+    }
+    return {
+      getResponseCode: () => 202,
+      getContentText: () => JSON.stringify({ jobId: 'job-1' }),
+    };
+  });
 
   const CardService = {
     TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
@@ -169,6 +186,12 @@ function createHarness(options = {}) {
     fetch(url, params) {
       return fetchHandler(url, params);
     },
+    fetchAll(reqs) {
+      return reqs.map(() => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ md5Checksum: 'abc', appProperties: {} }),
+      }));
+    },
   };
 
   const ScriptApp = {
@@ -258,6 +281,16 @@ function testCanaryAcrossAllTextParagraphSinks() {
                 error: canaryError,
               },
             },
+          }),
+        };
+      }
+      if (url.endsWith('/jobs/job-canary')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            status: 'error',
+            note: canaryNote,
+            error: canaryError,
           }),
         };
       }

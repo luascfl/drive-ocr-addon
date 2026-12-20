@@ -194,6 +194,22 @@ function createHarness(options) {
   };
 
   const UrlFetchApp = {
+    fetchAll(reqs) {
+      return (reqs || []).map((req) => {
+        const m = String(req.url || '').match(/\/drive\/v3\/files\/([^/?]+)/);
+        const id = m ? decodeURIComponent(m[1]) : '';
+        if (driveFiles[id]) {
+          return {
+            getResponseCode() { return 200; },
+            getContentText() { return JSON.stringify(driveFiles[id]); },
+          };
+        }
+        return {
+          getResponseCode() { return 404; },
+          getContentText() { return '{}'; },
+        };
+      });
+    },
     fetch(url, params) {
       if (url.endsWith('/health')) {
         if (opts.onHealth) return opts.onHealth(url, params);
@@ -204,6 +220,17 @@ function createHarness(options) {
       }
       fetchCalls.push({ url, params });
       if (opts.onFetch) return opts.onFetch(url, params);
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => {
+          jobCounter++;
+          return { fileId: item.fileId, http: 202, status: 'queued', jobId: 'job-' + jobCounter };
+        });
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: results.length }); },
+        };
+      }
       if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
         const body = JSON.parse(params.payload);
         const jobs = {};
@@ -394,8 +421,9 @@ test('Selection > 10 items shows truncation banner and runAction_ processes at m
   assert.equal(rows.length, 10);
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: twelve } });
-  const startCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(startCalls.length, 10);
+  const batchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(batchCalls.length, 1);
+  assert.equal(JSON.parse(batchCalls[0].params.payload).items.length, 10);
   assert.equal(res.notification.text, 'Started OCR for 10 PDFs.');
 });
 
@@ -532,10 +560,12 @@ test('Start OCR (1) on 1 ready PDF and 1 revertible PDF sends exactly 1 POST /jo
   assert.equal(startBtn.text, 'Start OCR (1)');
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
-  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(postJobs.length, 1);
-  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
-  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'replace');
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  const batchItems = JSON.parse(postBatches[0].params.payload).items;
+  assert.equal(batchItems.length, 1);
+  assert.equal(batchItems[0].fileId, 'f_ready');
+  assert.equal(batchItems[0].action, 'replace');
   assert.equal(res.notification.text, 'Started OCR for 1 PDF. 1 skipped.');
 });
 
@@ -558,10 +588,12 @@ test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert req
   const res = h.ctx.onOcrRevert({ drive: { selectedItems: sel } });
   assert.equal(res.type, 'ActionResponse');
   assert.equal(h.propsStore.OCR_PENDING, undefined, 'revert must not queue ungranted files');
-  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(postJobs.length, 1);
-  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_rev');
-  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'revert');
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  const batchItems = JSON.parse(postBatches[0].params.payload).items;
+  assert.equal(batchItems.length, 1);
+  assert.equal(batchItems[0].fileId, 'f_rev');
+  assert.equal(batchItems[0].action, 'revert');
   assert.equal(res.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
 });
 
@@ -604,25 +636,24 @@ test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 
 });
 
 test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR status with top red failure notice', () => {
-  let jobPostCount = 0;
   const h = createHarness({
     onFetch(url, params) {
-      if (params && params.method === 'post' && url.endsWith('/jobs')) {
-        jobPostCount++;
-        if (jobPostCount <= 2) {
-          return {
-            getResponseCode() { return 202; },
-            getContentText() { return JSON.stringify({ jobId: 'job-' + jobPostCount }); },
-          };
-        }
-        return {
-          getResponseCode() { return 429; },
-          getContentText() {
-            return JSON.stringify({
-              error: 'active_limit',
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item, idx) => (
+          idx < 2
+            ? { fileId: item.fileId, http: 202, status: 'queued', jobId: 'job-' + (idx + 1) }
+            : {
+              fileId: item.fileId,
+              http: 429,
+              status: 'error',
+              error_code: 'active_limit',
               error_details: { active: 2, max_active: 2 },
-            });
-          },
+            }
+        ));
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: 2 }); },
         };
       }
       if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
@@ -660,15 +691,18 @@ test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR statu
 test('Batch with 0 started and 3 failed displays notification with 3 failed and quota error reason', () => {
   const h = createHarness({
     onFetch(url, params) {
-      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => ({
+          fileId: item.fileId,
+          http: 429,
+          status: 'error',
+          error_code: 'active_limit',
+          error_details: { active: 2, max_active: 2 },
+        }));
         return {
-          getResponseCode() { return 429; },
-          getContentText() {
-            return JSON.stringify({
-              error: 'active_limit',
-              error_details: { active: 2, max_active: 2 },
-            });
-          },
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: 0 }); },
         };
       }
       throw new Error('Unexpected URL: ' + url);
