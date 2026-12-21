@@ -267,7 +267,7 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
   assert.equal(rows[4].text, 'Doc 5.pdf');
   assert.equal(rows[4].bottomLabel, 'OCR done, can be reverted');
 
-  const actionButtons = card.sections[1].widgets.filter((w) => w.type === 'button').map((w) => w.text);
+  const actionButtons = card.sections[2].widgets.filter((w) => w.type === 'button').map((w) => w.text);
   assert.deepEqual(actionButtons, ['Start OCR (8)', 'Revert OCR (2)']);
   assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
 });
