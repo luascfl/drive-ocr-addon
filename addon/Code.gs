@@ -22,7 +22,7 @@
  * a placeholder replaced locally when the code is pasted into the editor; the repository does not hold the real value.
  */
 var OCR_URL = '__OCR_URL__';
-var OCR_VERSION = '0.1.8';
+var OCR_VERSION = '0.1.9';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var PROP_LANG = 'OCR_LANG';
