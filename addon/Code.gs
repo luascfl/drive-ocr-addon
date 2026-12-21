@@ -845,7 +845,7 @@ function startJobsBatch_(items, action, lang) {
   return out;
 }
 
-function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction) {
+function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults) {
   allItems = allItems || [];
   startedMessages = startedMessages || [];
   startedIds = startedIds || {};
@@ -869,15 +869,27 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var latestJobs = latestJobByFile_(jobs);
   var activeJobCount = countActiveJobs_(jobs);
 
-  var permittedIds = [];
+  var ourResults = {};
+  if (prefetchedOurResults) {
+    Object.keys(prefetchedOurResults).forEach(function (id) {
+      ourResults[id] = prefetchedOurResults[id];
+    });
+  }
+  var missingIds = [];
   items.forEach(function (it) {
     if (it.mimeType !== PDF || startedIds[it.id] || it.addonHasFileScopePermission !== true) return;
+    if (Object.prototype.hasOwnProperty.call(ourResults, it.id)) return;
     var blockingAction = blockingActionFor_(activeFiles[it.id]);
     if (!blockingAction || (syncUnreachable && blockingAction === 'replace')) {
-      permittedIds.push(it.id);
+      missingIds.push(it.id);
     }
   });
-  var ourResults = fetchOurResults_(permittedIds);
+  if (missingIds.length) {
+    var fetched = fetchOurResults_(missingIds);
+    Object.keys(fetched).forEach(function (id) {
+      ourResults[id] = fetched[id];
+    });
+  }
 
   var readyCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, pdfs = 0;
   var toStart = 0, toRevert = 0;
@@ -1047,6 +1059,46 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 }
 
 /**
+ * Batches Drive metadata lookup, item classification, job submission, and OCR_JOBS persistence
+ * for a pending permission queue shared by onDriveItemsSelected and onOcrContinue.
+ */
+function processPendingQueue_(pending, itemsById, activeFiles) {
+  var permittedIds = [];
+  pending.ids.forEach(function (id) {
+    var it = itemsById[id];
+    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) && it.addonHasFileScopePermission === true) {
+      permittedIds.push(it.id);
+    }
+  });
+  var ourResults = (pending.action === 'replace' || pending.action === 'revert') ? fetchOurResults_(permittedIds) : {};
+  var eligible = [];
+  var remaining = [];
+  var skipped = 0;
+  pending.ids.forEach(function (id) {
+    var it = itemsById[id];
+    var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), pending.action);
+    if (decision === 'run') {
+      eligible.push(it);
+    } else if (decision === 'need_access') {
+      remaining.push(id);
+    } else {
+      skipped++;
+    }
+  });
+  var batch = eligible.length
+    ? startJobsBatch_(eligible, pending.action, pending.lang)
+    : { newJobs: [], started: 0, failed: 0, lastError: '', authFailed: false };
+  appendJobs_(batch.newJobs);
+  return {
+    ourResults: ourResults,
+    eligible: eligible,
+    remaining: remaining,
+    skipped: skipped,
+    batch: batch
+  };
+}
+
+/**
  * Contextual card. If a permission queue is active and Drive now says we have access to a queued PDF, the job starts
  * here right after the user clicked Allow, and a Continue button guides the user through any remaining queued PDFs.
  */
@@ -1061,29 +1113,27 @@ function onDriveItemsSelected(e) {
   var startedMessages = [];
   var remainingQueue = [];
   var authFailed = false;
+  var prefetchedOurResults = null;
   if (pending) {
     var activeFiles = activeFileActions_(loadJobs_());
-    pending.ids.forEach(function (id) {
-      if (authFailed) return;
-      var it = itemsById[id];
-      var decision = actionEligibility_(classifyItem_(it, activeFiles, startedIds), pending.action);
-      if (decision === 'run') {
-        try {
-          startedMessages.push(startJob_(it, pending.action, pending.lang));
-          startedIds[it.id] = pending.action;
-        } catch (err) {
-          if (err && err.isAuthError) { authFailed = true; return; }
-          startedMessages.push(String((err && err.message) || err).slice(0, 140));
-        }
-      } else if (decision === 'need_access') {
-        remainingQueue.push(id);
-      }
+    var result = processPendingQueue_(pending, itemsById, activeFiles);
+    prefetchedOurResults = result.ourResults;
+    remainingQueue = result.remaining;
+    authFailed = result.batch.authFailed;
+    var prefix = actionStartedLabel_(pending.action) + ': ';
+    result.batch.newJobs.forEach(function (job) {
+      startedIds[job.fileId] = pending.action;
+      startedMessages.push(prefix + job.title);
     });
+    if (result.batch.failed > 0) {
+      var failNotice = formatBatchFailureNotice_(result.batch);
+      if (failNotice) startedMessages.push(failNotice);
+    }
     if (remainingQueue.length && !authFailed) savePending_(remainingQueue, pending.action, pending.lang);
     else clearPending_();
   }
   if (authFailed) return buildReauthCard_();
-  return buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction);
+  return buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults);
 }
 
 function notify_(text) {
@@ -1176,38 +1226,24 @@ function onOcrContinue(e) {
   items.forEach(function (it) { itemsById[it.id] = it; });
 
   var activeFiles = activeFileActions_(loadJobs_());
-  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
-  var remaining = [];
-  var authFailed = false;
-  pending.ids.forEach(function (id) {
-    if (authFailed) return;
-    var it = itemsById[id];
-    var decision = actionEligibility_(classifyItem_(it, activeFiles), pending.action);
-    if (decision === 'run') {
-      try {
-        startJob_(it, pending.action, pending.lang);
-        counts.started++;
-      } catch (err) {
-        if (err && err.isAuthError) { authFailed = true; return; }
-        counts.failed++;
-        counts.lastError = String((err && err.message) || err).slice(0, 140);
-      }
-    } else if (decision === 'need_access') {
-      remaining.push(id);
-    } else {
-      counts.skipped++;
-    }
-  });
+  var result = processPendingQueue_(pending, itemsById, activeFiles);
+  var counts = {
+    started: result.batch.started,
+    queued: 0,
+    skipped: result.skipped,
+    failed: result.batch.failed,
+    lastError: result.batch.lastError
+  };
 
-  if (authFailed) {
+  if (result.batch.authFailed) {
     clearPending_();
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
       .build();
   }
-  if (remaining.length) {
-    savePending_(remaining, pending.action, pending.lang);
-    return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(remaining[0]).build();
+  if (result.remaining.length) {
+    savePending_(result.remaining, pending.action, pending.lang);
+    return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(result.remaining[0]).build();
   }
   clearPending_();
   return notify_(formatBatchSummary_(pending.action, counts));

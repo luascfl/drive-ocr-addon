@@ -472,7 +472,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[0].addonHasFileScopePermission = true;
   const c1 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 1);
-  assert.equal(JSON.parse(h.fetchCalls[0].params.payload).fileId, 'p1');
+  assert.ok(h.fetchCalls[0].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[0].params.payload).items.map((it) => it.fileId), ['p1']);
   const cont1 = c1.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.ok(cont1, 'expected Continue button with 2 left');
   assert.equal(cont1.text, 'Grant access to next PDF (2 left)');
@@ -486,7 +487,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[1].addonHasFileScopePermission = true;
   const c2 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 2);
-  assert.equal(JSON.parse(h.fetchCalls[1].params.payload).fileId, 'p2');
+  assert.ok(h.fetchCalls[1].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[1].params.payload).items.map((it) => it.fileId), ['p2']);
   const cont2 = c2.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.equal(cont2.text, 'Grant access to next PDF (1 left)');
 
@@ -498,7 +500,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[2].addonHasFileScopePermission = true;
   const c3 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 3);
-  assert.equal(JSON.parse(h.fetchCalls[2].params.payload).fileId, 'p3');
+  assert.ok(h.fetchCalls[2].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[2].params.payload).items.map((it) => it.fileId), ['p3']);
   assert.equal(h.propsStore.OCR_PENDING, undefined);
   const cont3 = c3.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.equal(cont3, undefined);
@@ -762,10 +765,14 @@ test('Canary HTML strings are single-escaped across all TextParagraph and Decora
 
   const h = createHarness({
     onFetch(url, params) {
-      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
         return {
-          getResponseCode: () => 202,
-          getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            results: (body.items || []).map((it) => ({ fileId: it.fileId, http: 202, status: 'queued', jobId: 'job-canary' })),
+            queued: (body.items || []).length,
+          }),
         };
       }
       if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
@@ -1106,9 +1113,9 @@ test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules 
     pdfItem('f_ready', 'NewScan.pdf', true),
   ];
   h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(postJobs.length, 1);
-  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  assert.deepEqual(JSON.parse(postBatches[0].params.payload).items.map((it) => it.fileId), ['f_ready']);
 
   // Verify onOcrContinue skips ungranted files for revert instead of re-requesting access
   const h2 = createHarness({
