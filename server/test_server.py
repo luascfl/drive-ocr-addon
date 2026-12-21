@@ -2958,8 +2958,11 @@ class BatchStatusAndProgressTests(unittest.TestCase):
                 if exe == "pdfinfo":
                     if "-box" in cmd:
                         return Res(
+                            "Page 1 size: 612 x 792 pts\nPage 1 rot: 0\n"
                             "Page 1 MediaBox: 0 0 612 792\nPage 1 CropBox: 0 0 612 792\n"
+                            "Page 2 size: 612 x 792 pts\nPage 2 rot: 0\n"
                             "Page 2 MediaBox: 0 0 612 792\nPage 2 CropBox: 0 0 612 792\n"
+                            "Page 3 size: 612 x 792 pts\nPage 3 rot: 0\n"
                             "Page 3 MediaBox: 0 0 612 792\nPage 3 CropBox: 0 0 612 792\n"
                         )
                     if "-f" in cmd:
@@ -2991,7 +2994,7 @@ class BatchStatusAndProgressTests(unittest.TestCase):
 
             S.run = fake_run
             S.pages_with_text = lambda s, p: set()
-            S.overlay_safe = lambda s, p: True
+            S.overlay_safe = lambda s, p, **kw: True
             S.page_count = lambda p: 3
             S.OCR_BATCH_SIZE = 1
 
@@ -3013,6 +3016,186 @@ class BatchStatusAndProgressTests(unittest.TestCase):
                 old_run, old_has_text, old_overlay_safe, old_page_count, old_batch,
             )
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_overlay_unavailable_rejects_before_prepare_pdf_and_preparing_stage(self):
+        tmp = tempfile.mkdtemp()
+        old_run, old_prepare = S.run, S.prepare_pdf
+        calls = []
+        events = []
+        prepare_called = False
+        try:
+            src = os.path.join(tmp, "mismatched.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            def fake_run(cmd, **kw):
+                calls.append(list(cmd))
+                exe = cmd[0]
+                if exe == "pdfinfo":
+                    if "-box" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd, 0,
+                            stdout=(
+                                "Page 1 size: 1000 x 600 pts\nPage 1 rot: 0\n"
+                                "Page 1 MediaBox: 0 0 1000 600\nPage 1 CropBox: 10 10 990 590\n"
+                            ),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Pages:          1\nEncrypted:      no\n", stderr="")
+                if exe == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\x0c", stderr="")
+                raise AssertionError(f"unexpected subprocess before overlay_unavailable rejection: {cmd}")
+
+            def fail_prepare(*args, **kwargs):
+                nonlocal prepare_called
+                prepare_called = True
+                raise AssertionError("prepare_pdf must not run when overlay_safe is False")
+
+            S.run = fake_run
+            S.prepare_pdf = fail_prepare
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S.ocr_pdf(
+                    src, tmp, "por+eng", 300, action="replace", prep_info={},
+                    on_progress=lambda **kw: events.append(kw),
+                )
+            self.assertEqual(ctx.exception.code, "overlay_unavailable")
+            self.assertFalse(prepare_called)
+            self.assertEqual(events, [])
+            self.assertEqual([c[0] for c in calls], ["pdfinfo", "pdfinfo", "pdftotext"])
+
+            # Error precedence: already_searchable still wins over overlay_unavailable.
+            calls.clear()
+            events.clear()
+            orig_fake = fake_run
+
+            def searchable_run(cmd, **kw):
+                if cmd[0] == "pdftotext":
+                    calls.append(list(cmd))
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="This page already has plenty of searchable text.\x0c", stderr="",
+                    )
+                return orig_fake(cmd, **kw)
+
+            S.run = searchable_run
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S.ocr_pdf(
+                    src, tmp, "por+eng", 300, action="replace", prep_info={},
+                    on_progress=lambda **kw: events.append(kw),
+                )
+            self.assertEqual(ctx.exception.code, "already_searchable")
+            self.assertFalse(prepare_called)
+            self.assertEqual(events, [])
+        finally:
+            S.run, S.prepare_pdf = old_run, old_prepare
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_upright_actions_run_at_most_two_pdfinfo_calls_on_src(self):
+        tmp = tempfile.mkdtemp()
+        old_run, old_detect, old_page_count = S.run, S.detect_rotation, S.page_count
+        try:
+            src = os.path.join(tmp, "upright.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            for action, prep_info in (("replace", {}), ("auto", None), ("flatten", None)):
+                work = os.path.join(tmp, f"w_{action}")
+                os.makedirs(work, exist_ok=True)
+                pdfinfo_src_calls = []
+
+                def fake_run(cmd, _calls=pdfinfo_src_calls, **kw):
+                    exe = cmd[0]
+                    if exe == "pdfinfo":
+                        if src in cmd:
+                            _calls.append(list(cmd))
+                        if "-box" in cmd:
+                            return subprocess.CompletedProcess(
+                                cmd, 0,
+                                stdout=(
+                                    "Page 1 size: 612 x 792 pts\nPage 1 rot: 0\n"
+                                    "Page 1 MediaBox: 0 0 612 792\nPage 1 CropBox: 0 0 612 792\n"
+                                ),
+                                stderr="",
+                            )
+                        return subprocess.CompletedProcess(cmd, 0, stdout="Pages:          1\nEncrypted:      no\n", stderr="")
+                    if exe == "pdftotext":
+                        return subprocess.CompletedProcess(cmd, 0, stdout="\x0c", stderr="")
+                    if exe == "pdftoppm":
+                        f_idx = int(cmd[cmd.index("-f") + 1])
+                        l_idx = int(cmd[cmd.index("-l") + 1])
+                        for n in range(f_idx, l_idx + 1):
+                            open(f"{cmd[-1]}-{n}.pgm", "wb").close()
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if exe == "tesseract":
+                        open(cmd[2] + ".pdf", "wb").close()
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if exe == "qpdf":
+                        open(cmd[-1], "wb").close()
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                S.run = fake_run
+                S.detect_rotation = lambda s, w, p: 0
+                S.page_count = lambda p: 1
+
+                S.ocr_pdf(src, work, "por+eng", 300, action=action, prep_info=prep_info)
+                self.assertEqual(len(pdfinfo_src_calls), 2, (action, pdfinfo_src_calls))
+        finally:
+            S.run, S.detect_rotation, S.page_count = old_run, old_detect, old_page_count
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prepare_pdf_reuses_src_sizes_when_upright_and_queries_rotated_pdf(self):
+        tmp = tempfile.mkdtemp()
+        old_run, old_detect, old_sizes, old_page_count = S.run, S.detect_rotation, S.page_sizes, S.page_count
+        queried = []
+        try:
+            src = os.path.join(tmp, "in.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            S.page_sizes = lambda p, n: (queried.append(p), [(612.0, 792.0)])[1]
+            S.detect_rotation = lambda s, w, p: 0
+            work1 = os.path.join(tmp, "w1")
+            os.makedirs(work1)
+            cur, cuts = S.prepare_pdf(src, work1, 1, {}, src_sizes=[(612.0, 792.0)])
+            self.assertEqual((cur, cuts), (src, {}))
+            self.assertEqual(queried, [])
+
+            # When rotation creates rotated.pdf, displayed dimensions swap and page_sizes must query rotated.pdf.
+            S.detect_rotation = lambda s, w, p: 90
+            S.page_count = lambda p: 1
+
+            def fake_qpdf(cmd, **kw):
+                if cmd[0] == "qpdf":
+                    open(cmd[-1], "wb").close()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            S.run = fake_qpdf
+            work2 = os.path.join(tmp, "w2")
+            os.makedirs(work2)
+            cur2, cuts2 = S.prepare_pdf(src, work2, 1, {}, src_sizes=[(792.0, 612.0)])
+            expected_rotated = os.path.join(work2, "rotated.pdf")
+            self.assertEqual((cur2, cuts2), (expected_rotated, {}))
+            self.assertEqual(queried, [expected_rotated])
+        finally:
+            S.run, S.detect_rotation, S.page_sizes, S.page_count = old_run, old_detect, old_sizes, old_page_count
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_validate_page_sizes_rejects_failed_or_incomplete_pdfinfo_box(self):
+        old_run = S.run
+        try:
+            S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S.validate_page_sizes("dummy.pdf", 1, S.DPI)
+            self.assertEqual(ctx.exception.code, "invalid_pdf")
+
+            S.run = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout="Page 1 MediaBox: 0 0 612 792\nPage 1 CropBox: 0 0 612 792\n", stderr="",
+            )
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S.validate_page_sizes("dummy.pdf", 1, S.DPI)
+            self.assertEqual(ctx.exception.code, "invalid_pdf")
+        finally:
+            S.run = old_run
 
     def test_revert_job_sets_reverting_stage(self):
         orig = b"%PDF-1.4\n%original\n"

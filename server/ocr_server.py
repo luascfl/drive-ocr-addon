@@ -276,18 +276,20 @@ def _size_details(size_bytes):
     return {"size_mb": round(size_bytes / 1048576, 1), "max_mb": max_mb}
 
 
-def overlay_safe(src, pages):
+def overlay_safe(src, pages, box_output=None):
     """The overlay is used only when qpdf exists and every page has a CropBox equal to its MediaBox.
     Rotations 0, 90, 180 and 270 were measured as aligned (0.0 pt deviation against full mode, with a 96 pt negative control).
     A CropBox different from the MediaBox does NOT align (14 pt deviation, even with `pdftoppm -cropbox`), so it falls back."""
     if not shutil.which("qpdf"):
         return False
-    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
-    if r.returncode != 0:
-        return False
-    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.MULTILINE)
-    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
-    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
+    if box_output is None:
+        r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+        if r.returncode != 0:
+            return False
+        box_output = r.stdout
+    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", box_output, re.MULTILINE)
+    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", box_output, re.MULTILINE)
+    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", box_output, re.MULTILINE)
     return (len(rots) == len(media) == len(crop) == pages and all(x in ("0", "90", "180", "270") for x in rots)
             and media == crop)
 
@@ -771,21 +773,28 @@ def _check_dims(w, h, dpi, page_idx):
 
 
 def validate_page_sizes(src, pages, dpi):
-    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages."""
-    sizes = page_sizes(src, pages)
+    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages.
+
+    Returns (sizes, box_output) parsed from a single `pdfinfo -box` invocation so callers can reuse both.
+    """
+    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+    if r.returncode != 0:
+        raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
+    sizes = [
+        (float(a), float(b))
+        for a, b in re.findall(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", r.stdout, re.MULTILINE)
+    ]
     if len(sizes) != pages:
         raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
     for idx, (w, h) in enumerate(sizes, 1):
         _check_dims(w, h, dpi, idx)
-    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
-    if r.returncode != 0:
-        raise PdfRejected("invalid_pdf", "could not read PDF page boxes")
     for pno, x0, y0, x1, y1 in re.findall(
         r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
         r.stdout,
         re.MULTILINE,
     ):
         _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
+    return sizes, r.stdout
 
 
 def rewrite_pages(src, dst, cuts):
@@ -812,7 +821,7 @@ def rewrite_pages(src, dst, cuts):
         writer.write(fh)
 
 
-def prepare_pdf(src, work, pages, info):
+def prepare_pdf(src, work, pages, info, src_sizes=None):
     """Prepares orientation and finds double-page cuts before OCR.
 
     Returns the oriented PDF and its requested cuts. The cuts are deliberately applied only after OCR: text and image
@@ -834,7 +843,8 @@ def prepare_pdf(src, work, pages, info):
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
     try:
-        landscape = [i for i, (w, h) in enumerate(page_sizes(cur, pages)) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
+        sizes = src_sizes if cur == src and src_sizes is not None else page_sizes(cur, pages)
+        landscape = [i for i, (w, h) in enumerate(sizes) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
         for start_i, end_i in _contiguous_chunks(landscape, GUTTER_BATCH_SIZE):
             pgms = {}
             try:
@@ -966,19 +976,12 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     if pages > MAX_PAGES:
         raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}",
                           details={"pages": pages, "max_pages": MAX_PAGES})
-    validate_page_sizes(src, pages, dpi)
+    orig_src = src
+    src_sizes, box_output = validate_page_sizes(src, pages, dpi)
     if prep_info is not None:
         prep_info.setdefault("rotated", 0)
         prep_info.setdefault("split", 0)
         prep_info.setdefault("upgraded", 0)
-    cuts = {}
-    if prep_info is not None and action == "replace":
-        # Prepare orientation and spread cuts first so already-searchable PDFs can still be straightened and split.
-        if on_progress:
-            on_progress(stage="preparing")
-        prepared, cuts = prepare_pdf(src, work, pages, prep_info)
-        if prepared != src:
-            src = prepared
     existing_texts = {}
     if action != "flatten":
         if pages_with_text is _DEFAULT_PAGES_WITH_TEXT:
@@ -991,10 +994,20 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             has_text = pages_with_text(src, pages)
     else:
         has_text = set()
-    use_overlay = action != "flatten" and overlay and overlay_safe(src, pages)
-    missing_pages = [n for n in range(1, pages + 1) if not (use_overlay and n in has_text)]
-    if action == "replace" and missing_pages and not use_overlay:
+    use_overlay = action != "flatten" and overlay and overlay_safe(src, pages, box_output=box_output)
+    if action == "replace" and not use_overlay:
+        if len(has_text) == pages:
+            raise PdfRejected("already_searchable", "PDF already has text on every page")
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
+    cuts = {}
+    if prep_info is not None and action == "replace":
+        # Prepare orientation and spread cuts first so already-searchable PDFs can still be straightened and split.
+        if on_progress:
+            on_progress(stage="preparing")
+        prepared, cuts = prepare_pdf(src, work, pages, prep_info, src_sizes=src_sizes)
+        if prepared != src:
+            src = prepared
+    missing_pages = [n for n in range(1, pages + 1) if not (use_overlay and n in has_text)]
 
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
     cand_pdfs = {}
@@ -1011,7 +1024,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     if allow_upgrade:
         replaceable = inspect_replaceable_ocr_pages(src, has_text)
         if replaceable:
-            sizes = page_sizes(src, pages)
+            sizes = src_sizes if src == orig_src else page_sizes(src, pages)
             char_counts = sorted(
                 len(re.sub(r"\s", "", existing_texts.get(n, "")))
                 for n in range(1, pages + 1)
