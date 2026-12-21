@@ -1661,7 +1661,8 @@ test('Status card helpers omit <font color> tags while preserving semantic label
   );
   assert.doesNotMatch(activeHtml, /<font/i);
   assert.match(activeHtml, /<b>Scan\.pdf<\/b>/);
-  assert.match(activeHtml, /Stage: Running OCR/);
+  assert.match(activeHtml, /OCR page 2 of 10 \(20%\) \u00b7 15 s/);
+  assert.doesNotMatch(activeHtml, /Stage: Running OCR/);
 
   const doneHtml = h.ctx.formatRecentJobHtml_({
     title: 'Book.pdf',
@@ -1775,6 +1776,206 @@ test('formatRecentJobHtml_ displays upgraded page count with singular and plural
   assert.match(many, /rotated 90°/);
   assert.match(many, /2 pages split/);
   assert.match(many, /3 pages improved/);
+});
+
+test('Empty status card renders step-by-step onboarding guidance and omits Refresh primary footer button', () => {
+  const h = createHarness();
+  const card = h.ctx.buildStatusCard_();
+
+  assert.equal(card.header.title, 'OCR status');
+  assert.equal(card.sections.length, 1);
+  const para = card.sections[0].widgets[0];
+  assert.equal(para.type, 'TextParagraph');
+  assert.doesNotMatch(para.text, /<font/i);
+  assert.match(para.text, /No OCR jobs yet\./);
+  assert.match(para.text, /Select a scanned PDF in Google Drive/i);
+  assert.match(para.text, /Start OCR/);
+  assert.equal(card.fixedFooter, null, 'empty status card must not show Refresh primary footer button');
+});
+
+test('Expired jobs with fileId render explanatory text, Open Drive link, and Retry button with original action', () => {
+  const now = 1700000000000;
+  const longTitle = 'Quarterly_Financial_Report_2026_Final_Reviewed.pdf';
+  const expectedShortTitle = 'Quarterly_Financial_Report_20...';
+  const h = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-exp-no-id',
+          title: 'Legacy_Expired.pdf',
+          action: 'replace',
+          status: 'expired',
+          finishedAt: now - 2 * 60 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-flatten',
+          fileId: 'f-flat-1',
+          title: longTitle,
+          action: 'flatten',
+          status: 'expired',
+          finishedAt: now - 90 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-revert',
+          fileId: 'f-rev-1',
+          title: 'A & B <Scan>.pdf',
+          action: 'revert',
+          status: 'expired',
+          finishedAt: now - 5 * 60 * 1000,
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.equal(paragraphs.length, 3);
+  paragraphs.forEach((p) => {
+    assert.doesNotMatch(p.text, /<font/i);
+    assert.match(p.text, /Expired/);
+    assert.match(p.text, /1 hour or a server restart/i);
+    assert.match(p.text, /Drive may already be updated/i);
+  });
+  assert.match(paragraphs[0].text, /A &amp; B &lt;Scan&gt;\.pdf/);
+  assert.match(paragraphs[0].text, /Expired \u00b7 5 min ago/);
+  assert.match(paragraphs[1].text, /Expired \u00b7 1 hour ago/);
+  assert.match(paragraphs[2].text, /Expired \u00b7 2 hours ago/);
+
+  // Only the 2 expired jobs with fileId should have Open + Retry buttons (4 buttons total)
+  const buttons = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 4, 'expired job without fileId must not render buttons');
+
+  // Newest first: j-exp-revert (Open + Retry), then j-exp-flatten (Open + Retry)
+  assert.equal(buttons[0].text, 'Open A & B <Scan>.pdf');
+  assert.equal(buttons[0].openLink.url, 'https://drive.google.com/file/d/f-rev-1/view');
+  assert.equal(buttons[1].text, 'Retry A & B <Scan>.pdf');
+  assert.equal(buttons[1].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, buttons[1].action.parameters), {
+    fileId: 'f-rev-1',
+    title: 'A & B <Scan>.pdf',
+    action: 'revert',
+    origAction: 'revert',
+  });
+
+  assert.equal(buttons[2].text, 'Open ' + expectedShortTitle);
+  assert.equal(buttons[2].openLink.url, 'https://drive.google.com/file/d/f-flat-1/view');
+  assert.equal(buttons[3].text, 'Retry ' + expectedShortTitle);
+  assert.equal(buttons[3].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, buttons[3].action.parameters), {
+    fileId: 'f-flat-1',
+    title: longTitle,
+    action: 'flatten',
+    origAction: 'flatten',
+  });
+
+  // Triggering Retry via onOcrRecover queues the original action
+  const recoverRes = h.ctx.onOcrRecover({ parameters: buttons[3].action.parameters });
+  assert.equal(recoverRes.navigation.op, 'updateCard');
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  const sent = JSON.parse(postJobs[0].params.payload);
+  assert.equal(sent.fileId, 'f-flat-1');
+  assert.equal(sent.action, 'flatten');
+});
+
+test('Active jobs section shows manual-refresh cue, queued action labels, and non-duplicated OCR progress', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-q-ocr', fileId: 'f1', title: 'Scan_1.pdf', action: 'replace', startedAt: 1700000000000 },
+        { jobId: 'j-q-flat', fileId: 'f2', title: 'Scan_2.pdf', action: 'flatten', startedAt: 1700000001000 },
+        { jobId: 'j-q-rev', fileId: 'f3', title: 'Scan_3.pdf', action: 'revert', startedAt: 1700000002000 },
+        { jobId: 'j-run-ocr', fileId: 'f4', title: 'Book.pdf', action: 'replace', startedAt: 1700000003000 },
+        { jobId: 'j-run-prep', fileId: 'f5', title: 'Prep.pdf', action: 'replace', startedAt: 1700000004000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: {
+                'j-q-ocr': { status: 'queued', queue_pos: 1, age_s: 12 },
+                'j-q-flat': { status: 'queued', action: 'flatten', queue_pos: 2, age_s: 65 },
+                'j-q-rev': { status: 'queued', queue_pos: 3, age_s: 4 },
+                'j-run-ocr': { status: 'running', stage: 'ocr', pages_done: 3, pages_total: 12, run_s: 45 },
+                'j-run-prep': { status: 'running', stage: 'preparing', run_s: 8 },
+              },
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const active = card.sections.find((s) => s.header === 'Active jobs');
+  assert.ok(active, 'expected Active jobs section');
+
+  const texts = active.widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  texts.forEach((t) => assert.doesNotMatch(t, /<font/i));
+
+  // Reverse chronological order: j-run-prep, j-run-ocr, j-q-rev, j-q-flat, j-q-ocr, then refresh cue
+  assert.equal(texts[0], '<b>Prep.pdf</b><br>Preparing pages \u00b7 8 s');
+  assert.equal(texts[1], '<b>Book.pdf</b><br>OCR page 3 of 12 (25%) \u00b7 45 s');
+  assert.doesNotMatch(texts[1], /Stage: Running OCR/);
+  assert.equal(texts[2], '<b>Scan_3.pdf</b><br>Queued \u00b7 Revert \u00b7 position 3 \u00b7 4 s');
+  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Flatten \u00b7 position 2 \u00b7 1 min 5 s');
+  assert.equal(texts[4], '<b>Scan_1.pdf</b><br>Queued \u00b7 OCR \u00b7 position 1 \u00b7 12 s');
+  assert.match(texts[5], /Status updates when you click Refresh/i);
+
+  assert.ok(card.fixedFooter, 'active status card must include Refresh footer');
+  assert.equal(card.fixedFooter.primaryButton.text, 'Refresh');
+});
+
+test('Recent jobs display relative completion timestamps for done, error, and expired states when finishedAt is stored', () => {
+  const now = 1700000000000;
+  const h = createHarness({ nowMs: now });
+
+  assert.equal(h.ctx.formatRelativeTime_(undefined), '');
+  assert.equal(h.ctx.formatRelativeTime_(null), '');
+  assert.equal(h.ctx.formatRelativeTime_(0), '');
+  assert.equal(h.ctx.formatRelativeTime_(now + 5000), 'just now');
+  assert.equal(h.ctx.formatRelativeTime_(now - 30 * 1000), 'just now');
+  assert.equal(h.ctx.formatRelativeTime_(now - 1 * 60 * 1000), '1 min ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 17 * 60 * 1000), '17 min ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 1 * 60 * 60 * 1000), '1 hour ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 5 * 60 * 60 * 1000), '5 hours ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 24 * 60 * 60 * 1000), '1 day ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 3 * 24 * 60 * 60 * 1000), '3 days ago');
+
+  const doneWithTime = h.ctx.formatRecentJobHtml_({
+    title: 'Done.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 2,
+    run_s: 5,
+    finishedAt: now - 10 * 60 * 1000,
+  });
+  assert.match(doneWithTime, /Done, file replaced \u00b7 10 min ago/);
+
+  const errWithTime = h.ctx.formatRecentJobHtml_({
+    title: 'Err.pdf',
+    status: 'error',
+    error: 'invalid_pdf',
+    finishedAt: now - 2 * 24 * 60 * 60 * 1000,
+  });
+  assert.match(errWithTime, /Failed: Invalid PDF \u00b7 2 days ago/);
+
+  const expWithoutTime = h.ctx.formatRecentJobHtml_({
+    title: 'Old.pdf',
+    status: 'expired',
+  });
+  assert.equal(
+    expWithoutTime,
+    '<b>Old.pdf</b><br>Expired<br>Server status expired after 1 hour or a server restart. The file in Drive may already be updated.'
+  );
 });
 
 let passed = 0;

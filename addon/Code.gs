@@ -136,6 +136,7 @@ var OCR_STAGES = {
   reverting: 'Reverting file'
 };
 var OCR_DONE = { replace: 'Done, file replaced', flatten: 'Done, new copy created', revert: 'Done, original restored' };
+var OCR_ACTION_LABELS = { replace: 'OCR', flatten: 'Flatten', revert: 'Revert' };
 
 function isTerminalStatus_(status) {
   return status === 'done' || status === 'error' || status === 'expired';
@@ -330,6 +331,18 @@ function formatDuration_(seconds) {
   var mins = Math.floor(total / 60);
   var rem = total % 60;
   return mins + ' min ' + rem + ' s';
+}
+
+function formatRelativeTime_(timestampMs) {
+  if (typeof timestampMs !== 'number' || !isFinite(timestampMs) || timestampMs <= 0) return '';
+  var diffS = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffS < 60) return 'just now';
+  var mins = Math.floor(diffS / 60);
+  if (mins < 60) return mins + ' min ago';
+  var hours = Math.floor(mins / 60);
+  if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+  var days = Math.floor(hours / 24);
+  return days + (days === 1 ? ' day ago' : ' days ago');
 }
 
 function parseJsonSafe_(text) {
@@ -1275,7 +1288,8 @@ function formatActiveJobHtml_(job, st) {
     return lines.join('<br>');
   }
   if (st.status === 'queued') {
-    var q = ['Queued'];
+    var actionLabel = OCR_ACTION_LABELS[st.action || job.action] || 'OCR';
+    var q = ['Queued', actionLabel];
     if (st.queue_pos) q.push('position ' + st.queue_pos);
     if (st.age_s !== undefined) q.push(formatDuration_(st.age_s));
     lines.push(q.join(' \u00b7 '));
@@ -1289,7 +1303,6 @@ function formatActiveJobHtml_(job, st) {
       var progress = 'OCR page ' + done + ' of ' + st.pages_total + ' (' + pct + '%)';
       if (st.run_s !== undefined) progress += ' \u00b7 ' + formatDuration_(st.run_s);
       lines.push(progress);
-      lines.push('Stage: ' + stageLabel);
     } else {
       var detail = stageLabel;
       if (st.run_s !== undefined) detail += ' \u00b7 ' + formatDuration_(st.run_s);
@@ -1303,6 +1316,8 @@ function formatActiveJobHtml_(job, st) {
 
 function formatRecentJobHtml_(job) {
   var lines = ['<b>' + escapeHtml_(job.title || 'PDF') + '</b>'];
+  var relTime = formatRelativeTime_(job.finishedAt);
+  var timeSuffix = relTime ? ' \u00b7 ' + relTime : '';
   if (job.status === 'done') {
     var action = job.action || 'replace';
     var doneLabel = OCR_DONE[action] || 'Done';
@@ -1314,14 +1329,15 @@ function formatRecentJobHtml_(job) {
       if (job.split) meta.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
       if (job.upgraded) meta.push(job.upgraded + (job.upgraded === 1 ? ' page improved' : ' pages improved'));
     }
-    lines.push(escapeHtml_(doneLabel));
+    lines.push(escapeHtml_(doneLabel) + timeSuffix);
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
   } else if (job.status === 'error') {
     var errInfo = formatJobError_(job.error, job.error_details);
-    lines.push('Failed: ' + escapeHtml_(errInfo.title));
+    lines.push('Failed: ' + escapeHtml_(errInfo.title) + timeSuffix);
     lines.push(escapeHtml_(errInfo.detail));
   } else if (job.status === 'expired') {
-    lines.push('Expired \u00b7 no longer on the server');
+    lines.push('Expired' + timeSuffix);
+    lines.push('Server status expired after 1 hour or a server restart. The file in Drive may already be updated.');
   }
   return lines.join('<br>');
 }
@@ -1357,13 +1373,19 @@ function buildStatusCard_(notice) {
 
   if (!jobs.length) {
     card.addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('No OCR jobs yet.')));
+      .addWidget(CardService.newTextParagraph().setText(
+        '<b>No OCR jobs yet.</b><br>' +
+        '1. Select a scanned PDF in Google Drive.<br>' +
+        '2. Click <b>Start OCR</b> in the side panel.<br>' +
+        '3. Return here to track progress and open finished files.'
+      )));
   } else {
     if (activeJobs.length) {
       var activeSection = CardService.newCardSection().setHeader('Active jobs');
       activeJobs.forEach(function (j) {
         activeSection.addWidget(CardService.newTextParagraph().setText(formatActiveJobHtml_(j, liveStates[j.jobId])));
       });
+      activeSection.addWidget(CardService.newTextParagraph().setText('Status updates when you click Refresh.'));
       card.addSection(activeSection);
     }
     if (recentJobs.length) {
@@ -1376,20 +1398,31 @@ function buildStatusCard_(notice) {
         } else if (j.result_id && j.status === 'done') {
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
+        } else if (j.status === 'expired' && j.fileId) {
+          var expTitle = String(j.title || 'PDF');
+          var expShortTitle = formatButtonFileName_(j.title);
+          var expOrigAction = String(j.action || 'replace');
+          recentSection.addWidget(CardService.newTextButton().setText('Open ' + expShortTitle)
+            .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.fileId) + '/view')));
+          recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
+            .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
+              .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
         }
       });
       card.addSection(recentSection);
     }
   }
 
-  var footer = CardService.newFixedFooter()
-    .setPrimaryButton(CardService.newTextButton().setText('Refresh')
-      .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
-  if (recentJobs.length) {
-    footer.setSecondaryButton(CardService.newTextButton().setText('Clear finished')
-      .setOnClickAction(CardService.newAction().setFunctionName('onOcrClearFinished')));
+  if (jobs.length) {
+    var footer = CardService.newFixedFooter()
+      .setPrimaryButton(CardService.newTextButton().setText('Refresh')
+        .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
+    if (recentJobs.length) {
+      footer.setSecondaryButton(CardService.newTextButton().setText('Clear finished')
+        .setOnClickAction(CardService.newAction().setFunctionName('onOcrClearFinished')));
+    }
+    card.setFixedFooter(footer);
   }
-  card.setFixedFooter(footer);
   return card.build();
 }
 
