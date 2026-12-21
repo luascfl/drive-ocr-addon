@@ -268,6 +268,20 @@ function createHarness(options) {
           getContentText() { return JSON.stringify({ jobId: 'job-' + jobCounter, fileId: body.fileId }); },
         };
       }
+      const driveMatch = String(url || '').match(/\/drive\/v3\/files\/([^/?]+)/);
+      if (driveMatch) {
+        const id = decodeURIComponent(driveMatch[1]);
+        if (driveFiles[id]) {
+          return {
+            getResponseCode() { return 200; },
+            getContentText() { return JSON.stringify(driveFiles[id]); },
+          };
+        }
+        return {
+          getResponseCode() { return 404; },
+          getContentText() { return '{}'; },
+        };
+      }
       return {
         getResponseCode() { return 200; },
         getContentText() { return JSON.stringify({ status: 'done', action: 'replace', pages: 3, run_s: 4.2 }); },
@@ -1775,6 +1789,251 @@ test('formatRecentJobHtml_ displays upgraded page count with singular and plural
   assert.match(many, /rotated 90°/);
   assert.match(many, /2 pages split/);
   assert.match(many, /3 pages improved/);
+});
+
+test('Unselected recovery grant auto-starts via Drive v3 metadata when another file is selected', () => {
+  const h = createHarness({
+    driveFiles: {
+      f_rec: { id: 'f_rec', name: 'Lost_Scan.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} },
+    },
+  });
+
+  const grantRes = h.ctx.onOcrRecover({
+    parameters: { fileId: 'f_rec', title: 'Lost_Scan.pdf', action: 'grant', origAction: 'replace' },
+  });
+  assert.equal(grantRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(grantRes.requestedFileScopes, ['f_rec']);
+
+  const savedPending = JSON.parse(h.propsStore.OCR_PENDING);
+  assert.deepEqual(savedPending.entries, [{ id: 'f_rec', title: 'Lost_Scan.pdf', source: 'recovery' }]);
+
+  // User clicks Allow while a completely different file is selected in Drive
+  const card = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f_other', 'Other.pdf', true)] },
+  });
+
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_rec');
+  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'replace');
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+
+  const summaryTexts = card.sections[0].widgets
+    .filter((w) => w.type === 'TextParagraph')
+    .map((w) => w.text);
+  assert.ok(summaryTexts.some((t) => t.includes('OCR started: Lost_Scan.pdf')));
+});
+
+test('Unselected recovery grant auto-starts on homepage, keeps denied recovery informed, and supports legacy PROP_PENDING ids', () => {
+  // 1. Homepage recovery auto-start when no file is selected
+  const h = createHarness({
+    driveFiles: {
+      f_rec: { id: 'f_rec', name: 'Home_Recovery.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} },
+    },
+  });
+  h.ctx.onOcrRecover({
+    parameters: { fileId: 'f_rec', title: 'Home_Recovery.pdf', action: 'grant', origAction: 'flatten' },
+  });
+
+  const cards = h.ctx.onHomepage();
+  assert.equal(cards.length, 1);
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_rec');
+  assert.equal(JSON.parse(postJobs[0].params.payload).action, 'flatten');
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+  assert.ok(
+    cards[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && w.text.includes('Flatten started: Home_Recovery.pdf'))
+  );
+
+  // 2. Denied recovery (HTTP 404) stays queued with clear notice and retries on onOcrContinue
+  const hDenied = createHarness();
+  hDenied.ctx.onOcrRecover({
+    parameters: { fileId: 'f_denied', title: 'Still_Locked.pdf', action: 'grant', origAction: 'replace' },
+  });
+  const deniedCards = hDenied.ctx.onHomepage();
+  assert.ok(hDenied.propsStore.OCR_PENDING, 'denied recovery should remain pending');
+  const noticeSection = deniedCards[0].sections[0];
+  assert.ok(
+    noticeSection.widgets.some((w) => w.type === 'TextParagraph' && /not granted yet/i.test(w.text)),
+    'expected denied access guidance on homepage'
+  );
+  const contBtn = noticeSection.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  assert.ok(contBtn, 'expected Grant access to next PDF button for denied recovery');
+
+  const retryRes = hDenied.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(retryRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(retryRes.requestedFileScopes, ['f_denied']);
+
+  // 3. Backward compatibility with legacy bare ids array in PROP_PENDING
+  const hLegacy = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['legacy_1', 'legacy_2'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+  });
+  const loaded = hLegacy.ctx.loadPending_();
+  assert.deepEqual(Array.from(loaded.ids), ['legacy_1', 'legacy_2']);
+  assert.equal(loaded.entries.length, 2);
+  assert.equal(loaded.entries[0].id, 'legacy_1');
+  assert.equal(loaded.entries[0].source, 'selection');
+});
+
+test('Completing or expiring the last queued PDF in onOcrContinue updates Drive card and removes stale queue buttons', () => {
+  // 1. Finishing the last queued PDF via onOcrContinue updates the Drive card
+  const h = createHarness();
+  const sel = [pdfItem('p1', 'Last.pdf', false)];
+  h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+
+  sel[0].addonHasFileScopePermission = true;
+  const finishRes = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  assert.equal(finishRes.type, 'ActionResponse');
+  assert.equal(finishRes.notification.text, 'Started OCR for 1 PDF.');
+  assert.equal(finishRes.navigation.op, 'updateCard');
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+
+  const finishButtons = finishRes.navigation.card.sections[1].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(finishButtons.find((b) => b.action.functionName === 'onOcrContinue'), undefined);
+  assert.equal(finishButtons.find((b) => b.action.functionName === 'onOcrCancelQueue'), undefined);
+
+  // 2. Expiring the queue before clicking onOcrContinue updates the Drive card and removes stale buttons
+  const hExp = createHarness();
+  const selExp = [pdfItem('p2', 'Expired.pdf', false)];
+  hExp.ctx.onOcrStart({ drive: { selectedItems: selExp } });
+  hExp.advanceTime(5 * 60 * 1000 + 1);
+
+  const expRes = hExp.ctx.onOcrContinue({ drive: { selectedItems: selExp } });
+  assert.equal(expRes.type, 'ActionResponse');
+  assert.equal(expRes.notification.text, 'No pending permission requests.');
+  assert.equal(expRes.navigation.op, 'updateCard');
+  assert.equal(hExp.propsStore.OCR_PENDING, undefined);
+
+  const expButtons = expRes.navigation.card.sections[1].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(expButtons.find((b) => b.action.functionName === 'onOcrContinue'), undefined);
+  assert.equal(expButtons.find((b) => b.action.functionName === 'onOcrCancelQueue'), undefined);
+  const startBtn = expButtons.find((b) => b.action.functionName === 'onOcrStart');
+  assert.ok(startBtn, 'expected Start OCR button restored after expired queue cleared');
+});
+
+test('onOcrDriveRefresh and empty onOcrLangChange preserve active queue buttons while PROP_PENDING is valid', () => {
+  const h = createHarness();
+  const sel = [
+    pdfItem('q1', 'Queued1.pdf', false),
+    pdfItem('q2', 'Queued2.pdf', false),
+  ];
+  h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+  assert.ok(h.propsStore.OCR_PENDING);
+
+  // Refreshing the Drive card keeps the queue buttons visible
+  const refreshRes = h.ctx.onOcrDriveRefresh({ drive: { selectedItems: sel } });
+  assert.equal(refreshRes.navigation.op, 'updateCard');
+  const refreshActions = refreshRes.navigation.card.sections[1].widgets;
+  const refreshCont = refreshActions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  const refreshCancel = refreshActions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrCancelQueue');
+  assert.ok(refreshCont, 'expected Continue button after onOcrDriveRefresh');
+  assert.equal(refreshCont.text, 'Grant access to next PDF (2 left)');
+  assert.ok(refreshCancel, 'expected Cancel button after onOcrDriveRefresh');
+
+  // Clearing all language checkboxes resets to defaults without hiding active queue buttons
+  const langRes = h.ctx.onOcrLangChange({
+    drive: { selectedItems: sel },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: [] } } } },
+  });
+  assert.equal(langRes.navigation.op, 'updateCard');
+  const langActions = langRes.navigation.card.sections[1].widgets;
+  const langCont = langActions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
+  const langCancel = langActions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrCancelQueue');
+  assert.ok(langCont, 'expected Continue button after empty onOcrLangChange reset');
+  assert.equal(langCont.text, 'Grant access to next PDF (2 left)');
+  assert.ok(langCancel, 'expected Cancel button after empty onOcrLangChange reset');
+});
+
+test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch summary when eligible starts cleanly', () => {
+  // 1. Mixed batch hitting HTTP 429 skips requestFileScope and returns failure summary immediately
+  const h429 = createHarness({
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              results: body.items.map((it, idx) => (
+                idx === 0
+                  ? { fileId: it.fileId, http: 202, status: 'queued', jobId: 'job-1' }
+                  : { fileId: it.fileId, http: 429, status: 'error', error_code: 'active_limit', error_details: { active: 2, max_active: 2 } }
+              )),
+            });
+          },
+        };
+      }
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ jobs: { 'job-1': { status: 'queued' } } }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const res429 = h429.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('f1', 'Ready1.pdf', true),
+        pdfItem('f2', 'Ready2.pdf', true),
+        pdfItem('f3', 'Locked.pdf', false),
+      ],
+    },
+  });
+  assert.equal(res429.type, 'ActionResponse');
+  assert.equal(h429.propsStore.OCR_PENDING, undefined, 'must not queue ungranted files after 429');
+  assert.equal(res429.navigation.op, 'pushCard');
+  assert.match(res429.notification.text, /Started OCR for 1 PDF\./);
+  assert.match(res429.notification.text, /1 failed \(Active job limit reached/);
+
+  // 2. Mixed batch hitting HTTP 503 skips requestFileScope and reports queue full
+  const h503 = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) {
+        return {
+          getResponseCode() { return 503; },
+          getContentText() { return JSON.stringify({ error: 'queue_full' }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const res503 = h503.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('f1', 'Ready1.pdf', true),
+        pdfItem('f2', 'Locked.pdf', false),
+      ],
+    },
+  });
+  assert.equal(res503.type, 'ActionResponse');
+  assert.equal(h503.propsStore.OCR_PENDING, undefined, 'must not queue ungranted files after 503');
+  assert.match(res503.notification.text, /1 failed \(The server queue is full\. Try again in a minute\.\)/);
+
+  // 3. Mixed batch where eligible succeeds saves batchNotice and displays it in onDriveItemsSelected after Allow
+  const hMixed = createHarness();
+  const selMixed = [
+    pdfItem('f_ok', 'Ready.pdf', true),
+    pdfItem('f_lock', 'Locked.pdf', false),
+  ];
+  const promptRes = hMixed.ctx.onOcrStart({ drive: { selectedItems: selMixed } });
+  assert.equal(promptRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(promptRes.requestedFileScopes, ['f_lock']);
+  const pendingPayload = JSON.parse(hMixed.propsStore.OCR_PENDING);
+  assert.equal(pendingPayload.batchNotice, 'Started OCR for 1 PDF.');
+
+  selMixed[1].addonHasFileScopePermission = true;
+  const afterAllowCard = hMixed.ctx.onDriveItemsSelected({ drive: { selectedItems: selMixed } });
+  const summaryTexts = afterAllowCard.sections[0].widgets
+    .filter((w) => w.type === 'TextParagraph')
+    .map((w) => w.text);
+  assert.ok(summaryTexts.some((t) => t.includes('Started OCR for 1 PDF.')), 'expected saved batchNotice on refreshed Drive card');
+  assert.ok(summaryTexts.some((t) => t.includes('OCR started: Locked.pdf')), 'expected newly granted PDF confirmation');
+  assert.equal(hMixed.propsStore.OCR_PENDING, undefined);
 });
 
 let passed = 0;

@@ -470,3 +470,129 @@ test('buildStatusCard_ network or 503 error does not mark active jobs expired in
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 0);
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS'))[0].status, undefined);
 });
+
+test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-starts onDriveItemsSelected and onHomepage', () => {
+  const { sandbox, stats, propsStore } = createHarness({
+    onFetch(url, params) {
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_1')) {
+        assert.equal(params.headers.Authorization, 'Bearer ya29.fake-token-for-tests');
+        return [200, { id: 'REC_1', name: 'Recovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+      }
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_2')) {
+        assert.equal(params.headers.Authorization, 'Bearer ya29.fake-token-for-tests');
+        return [200, { id: 'REC_2', name: 'HomeRecovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }];
+      }
+      if (url === 'https://ocr.example.test/jobs') {
+        const body = JSON.parse(params.payload);
+        return [202, { jobId: 'rec_job_' + body.fileId, fileId: body.fileId }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const prompt = sandbox.onOcrRecover({
+    parameters: { fileId: 'REC_1', title: 'Recovered.pdf', action: 'grant', origAction: 'replace' },
+  });
+  assert.equal(prompt.requestFileScope, 'REC_1');
+
+  const card = sandbox.onDriveItemsSelected({ drive: { selectedItems: makeItems(1) } });
+  const driveCalls = stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
+  assert.equal(driveCalls.length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 1);
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
+  assert.ok(allParagraphTexts(card).some((t) => t.includes('OCR started: Recovered.pdf')));
+
+  // Also verify homepage-originated recovery grant
+  sandbox.onOcrRecover({
+    parameters: { fileId: 'REC_2', title: 'HomeRecovered.pdf', action: 'grant', origAction: 'flatten' },
+  });
+  const homeCards = sandbox.onHomepage();
+  assert.equal(homeCards.length, 1);
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
+  assert.ok(allParagraphTexts(homeCards[0]).some((t) => t.includes('Flatten started: HomeRecovered.pdf')));
+});
+
+test('onOcrDriveRefresh and onOcrLangChange preserve active queues, and onOcrContinue clears stale buttons on completion', () => {
+  const { sandbox, propsStore } = createHarness({
+    onFetch(url, params) {
+      if (url === 'https://ocr.example.test/jobs') {
+        return [202, { jobId: 'job_cont_1', fileId: JSON.parse(params.payload).fileId }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const items = makeItems(1, { addonHasFileScopePermission: false });
+  const prompt = sandbox.onOcrStart({ drive: { selectedItems: items } });
+  assert.equal(prompt.requestFileScope, 'FILE_ID_0001');
+
+  const refreshed = sandbox.onOcrDriveRefresh({ drive: { selectedItems: items } });
+  assert.ok(refreshed.navigation.updateCard);
+  assert.ok(
+    refreshed.navigation.updateCard.sections[1].widgets.some((w) => w.type === 'button' && w.action.functionName === 'onOcrContinue')
+  );
+
+  const reset = sandbox.onOcrLangChange({
+    drive: { selectedItems: items },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: [] } } } },
+  });
+  assert.ok(
+    reset.navigation.updateCard.sections[1].widgets.some((w) => w.type === 'button' && w.action.functionName === 'onOcrContinue')
+  );
+
+  items[0].addonHasFileScopePermission = true;
+  const finished = sandbox.onOcrContinue({ drive: { selectedItems: items } });
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
+  assert.equal(finished.notification.text, 'Started OCR for 1 PDF.');
+  assert.ok(finished.navigation.updateCard);
+  assert.equal(
+    finished.navigation.updateCard.sections[1].widgets.some((w) => w.type === 'button' && w.action.functionName === 'onOcrContinue'),
+    false
+  );
+});
+
+test('runAction_ stops before requestFileScope on 429/503 and preserves batchNotice across permission dialog when eligible succeeds', () => {
+  // 404 fallback hitting 503 skips requestFileScope
+  const h503 = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+      if (url.endsWith('/jobs')) return [503, { error: 'queue full' }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const mixed503 = [
+    ...makeItems(1, { addonHasFileScopePermission: true }),
+    { id: 'LOCKED_1', title: 'Locked.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ];
+  const resp503 = h503.sandbox.onOcrStart({ drive: { selectedItems: mixed503 } });
+  assert.equal(resp503.requestFileScope, undefined);
+  assert.equal(h503.propsStore.get('OCR_PENDING'), undefined);
+  assert.match(resp503.notification.text, /server queue is full/i);
+
+  // Clean eligible batch saves batchNotice and displays it in onDriveItemsSelected
+  const hOk = createHarness({
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, { results: items.map((it, i) => ({ fileId: it.fileId, http: 202, jobId: `j_${i}` })), queued: items.length }];
+      }
+      if (url.endsWith('/jobs')) {
+        return [202, { jobId: 'j_locked', fileId: JSON.parse(params.payload).fileId }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const mixedOk = [
+    ...makeItems(1, { addonHasFileScopePermission: true }),
+    { id: 'LOCKED_2', title: 'Locked2.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ];
+  const promptOk = hOk.sandbox.onOcrStart({ drive: { selectedItems: mixedOk } });
+  assert.equal(promptOk.requestFileScope, 'LOCKED_2');
+  assert.equal(JSON.parse(hOk.propsStore.get('OCR_PENDING')).batchNotice, 'Started OCR for 1 PDF.');
+
+  mixedOk[1].addonHasFileScopePermission = true;
+  const card = hOk.sandbox.onDriveItemsSelected({ drive: { selectedItems: mixedOk } });
+  const texts = allParagraphTexts(card);
+  assert.ok(texts.some((t) => t.includes('Started OCR for 1 PDF.')));
+  assert.ok(texts.some((t) => t.includes('OCR started: Locked2.pdf')));
+});
