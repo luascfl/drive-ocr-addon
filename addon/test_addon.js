@@ -352,8 +352,14 @@ test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), langua
   assert.equal(summary.widgets[1].text, 'Scan_01.pdf');
   assert.equal(summary.widgets[1].bottomLabel, 'Ready');
 
-  // Section 2: Primary Actions
-  const actions = card.sections[1];
+  // Section 2: OCR Languages (rendered above Primary Actions)
+  const langSection = card.sections[1];
+  const langInput = langSection.widgets.find((w) => w.type === 'SelectionInput');
+  assert.ok(langInput, 'expected OCR language selector');
+  assert.equal(langInput.fieldName, 'ocr_lang');
+
+  // Section 3: Primary Actions
+  const actions = card.sections[2];
   const notice = actions.widgets.find((w) => w.type === 'TextParagraph');
   assert.ok(notice, 'expected inline replacement notice');
   assert.match(notice.text, /replaces the PDF in place/i);
@@ -368,12 +374,6 @@ test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), langua
   const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(revertBtn, undefined, 'Revert button should not appear when no file is our result');
 
-  // Section 3: OCR Languages
-  const langSection = card.sections[2];
-  const langInput = langSection.widgets.find((w) => w.type === 'SelectionInput');
-  assert.ok(langInput, 'expected OCR language selector');
-  assert.equal(langInput.fieldName, 'ocr_lang');
-
   // Section 4: Collapsible Advanced options
   const advanced = card.sections[3];
   assert.equal(advanced.header, 'Advanced options');
@@ -384,7 +384,7 @@ test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), langua
   assert.match(helper.text, /grayscale copy/i);
   assert.match(helper.text, /compare against existing OCR/i);
   const flattenBtn = advanced.widgets.find((w) => w.type === 'TextButton');
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy)');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (1)');
   assert.equal(flattenBtn.style, 'TEXT');
   assert.equal(flattenBtn.action.functionName, 'onOcrFlatten');
 
@@ -418,7 +418,7 @@ test('Mixed selection shows exact counts and secondary Revert OCR button only fo
   assert.equal(summary.header, 'Selected files (5)');
   assert.equal(summary.widgets[0].text, '2 PDFs ready, 1 needs access, 1 revertible, 1 skipped.');
 
-  const actions = card.sections[1];
+  const actions = card.sections[2];
   const startBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   assert.equal(startBtn.text, 'Start OCR (3)');
   assert.equal(startBtn.style, 'FILLED');
@@ -458,7 +458,7 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
 
   // Initial card shows Start OCR (3)
   const initialCard = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const initialStart = initialCard.sections[1].widgets.find((w) => w.type === 'TextButton');
+  const initialStart = initialCard.sections[2].widgets.find((w) => w.type === 'TextButton');
   assert.equal(initialStart.text, 'Start OCR (3)');
   assert.equal(initialStart.style, 'FILLED');
 
@@ -472,7 +472,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[0].addonHasFileScopePermission = true;
   const c1 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 1);
-  assert.equal(JSON.parse(h.fetchCalls[0].params.payload).fileId, 'p1');
+  assert.ok(h.fetchCalls[0].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[0].params.payload).items.map((it) => it.fileId), ['p1']);
   const cont1 = c1.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.ok(cont1, 'expected Continue button with 2 left');
   assert.equal(cont1.text, 'Grant access to next PDF (2 left)');
@@ -486,7 +487,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[1].addonHasFileScopePermission = true;
   const c2 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 2);
-  assert.equal(JSON.parse(h.fetchCalls[1].params.payload).fileId, 'p2');
+  assert.ok(h.fetchCalls[1].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[1].params.payload).items.map((it) => it.fileId), ['p2']);
   const cont2 = c2.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.equal(cont2.text, 'Grant access to next PDF (1 left)');
 
@@ -498,7 +500,8 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   sel[2].addonHasFileScopePermission = true;
   const c3 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   assert.equal(h.fetchCalls.length, 3);
-  assert.equal(JSON.parse(h.fetchCalls[2].params.payload).fileId, 'p3');
+  assert.ok(h.fetchCalls[2].url.endsWith('/jobs/batch'));
+  assert.deepEqual(JSON.parse(h.fetchCalls[2].params.payload).items.map((it) => it.fileId), ['p3']);
   assert.equal(h.propsStore.OCR_PENDING, undefined);
   const cont3 = c3.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
   assert.equal(cont3, undefined);
@@ -514,7 +517,7 @@ test('Cancel button clears pending queue and refreshes card', () => {
   assert.equal(h.propsStore.OCR_PENDING, undefined);
   assert.equal(res.notification.text, 'Pending permission queue cleared.');
   assert.equal(res.navigation.op, 'updateCard');
-  const startBtn = res.navigation.card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  const startBtn = res.navigation.card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   assert.equal(startBtn.text, 'Start OCR (2)');
 });
 
@@ -762,10 +765,14 @@ test('Canary HTML strings are single-escaped across all TextParagraph and Decora
 
   const h = createHarness({
     onFetch(url, params) {
-      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
         return {
-          getResponseCode: () => 202,
-          getContentText: () => JSON.stringify({ jobId: 'job-canary' }),
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            results: (body.items || []).map((it) => ({ fileId: it.fileId, http: 202, status: 'queued', jobId: 'job-canary' })),
+            queued: (body.items || []).length,
+          }),
         };
       }
       if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
@@ -894,6 +901,7 @@ test('Error banners and pending start messages are HTML-escaped while raw UrlFet
     {},
     [],
     'replace',
+    null,
     '<b>Banner</b> <a href="https://example.invalid">y</a>'
   );
   const startedPara = h2.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Started&lt;/b&gt;'));
@@ -927,7 +935,7 @@ test('Start OCR (1) on 1 ready PDF and 1 revertible PDF sends exactly 1 POST /jo
   ];
 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const startBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  const startBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   assert.equal(startBtn.text, 'Start OCR (1)');
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
@@ -953,7 +961,7 @@ test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert req
   ];
 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const revertBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  const revertBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
 
   const res = h.ctx.onOcrRevert({ drive: { selectedItems: sel } });
@@ -985,11 +993,11 @@ test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 
   ];
 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const actions = card.sections[1];
+  const actions = card.sections[2];
   const paragraphs = actions.widgets.filter((w) => w.type === 'TextParagraph');
   const capNotice = paragraphs.find((w) => /up to 2 PDFs can run at once/i.test(w.text));
   assert.ok(capNotice, 'expected inline concurrency notice in Primary Actions');
-  assert.match(capNotice.text, /#93000a/);
+  assert.doesNotMatch(capNotice.text, /<font/i);
   assert.ok(!capNotice.text.includes('active_limit'), 'must not expose internal error code');
 
   // Verify fallback to 2 when /health omits max_active_jobs and accounts for already-active jobs
@@ -1001,7 +1009,7 @@ test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 
   const card2 = hActive.ctx.onDriveItemsSelected({
     drive: { selectedItems: [pdfItem('f1', 'One.pdf', true), pdfItem('f2', 'Two.pdf', true)] },
   });
-  const capNotice2 = card2.sections[1].widgets.find((w) => w.type === 'TextParagraph' && /up to 2 PDFs can run at once/i.test(w.text));
+  const capNotice2 = card2.sections[2].widgets.find((w) => w.type === 'TextParagraph' && /up to 2 PDFs can run at once/i.test(w.text));
   assert.ok(capNotice2, 'expected concurrency notice when toStart + active jobs exceeds limit');
   assert.match(capNotice2.text, /1 already running/);
 });
@@ -1114,9 +1122,9 @@ test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules 
     pdfItem('f_ready', 'NewScan.pdf', true),
   ];
   h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
-  assert.equal(postJobs.length, 1);
-  assert.equal(JSON.parse(postJobs[0].params.payload).fileId, 'f_ready');
+  const postBatches = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches.length, 1);
+  assert.deepEqual(JSON.parse(postBatches[0].params.payload).items.map((it) => it.fileId), ['f_ready']);
 
   // Verify onOcrContinue skips ungranted files for revert instead of re-requesting access
   const h2 = createHarness({
@@ -1179,7 +1187,7 @@ test('Drive card reconciles finished and expired jobs on load, updating PROP_JOB
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'Ready');
 
-  const actions = card.sections[1].widgets;
+  const actions = card.sections[2].widgets;
   const startBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   const revertBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(startBtn.text, 'Start OCR (1)');
@@ -1252,8 +1260,8 @@ test('Failed job shows inline failure note on Drive card and retries cleanly in 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
 
   const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
-  assert.equal(row.bottomLabel, '<font color="#ba1a1a">Last OCR failed: Invalid PDF</font>');
-  const startBtn = card.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(row.bottomLabel, 'Last OCR failed: Invalid PDF');
+  const startBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   assert.ok(startBtn, 'Start OCR should be enabled for failed job');
   assert.equal(startBtn.text, 'Start OCR (1)');
 
@@ -1329,14 +1337,15 @@ test('Action-aware active labels distinguish replace, revert, and non-blocking f
   const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows[0].bottomLabel, 'OCR in progress');
   assert.equal(rows[1].bottomLabel, 'Revert in progress');
-  assert.equal(rows[2].bottomLabel, 'Flatten copy in progress');
-  assert.equal(rows[3].bottomLabel, 'Flatten copy in progress');
+  assert.equal(rows[2].bottomLabel, 'Ready - Flatten copy in progress');
+  assert.equal(rows[3].bottomLabel, 'OCR done - Flatten copy in progress');
 
-  const actions = card.sections[1].widgets;
+  const actions = card.sections[2].widgets;
   const startBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   const revertBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(startBtn.text, 'Start OCR (1)');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined);
 
   // Flatten job must not cause runAction_('replace') or runAction_('revert') to skip the source PDF
   const startRes = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f_flat_ready', 'Contract_Draft.pdf', true)] } });
@@ -1393,10 +1402,10 @@ test('Combined reconciled card matches approved layout: done revertible, red fai
   assert.equal(summary.widgets[0].text, '2 PDFs ready, 1 revertible.');
   const rows = summary.widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
-  assert.equal(rows[1].bottomLabel, '<font color="#ba1a1a">Last OCR failed: Invalid PDF</font>');
-  assert.equal(rows[2].bottomLabel, 'Flatten copy in progress');
+  assert.equal(rows[1].bottomLabel, 'Last OCR failed: Invalid PDF');
+  assert.equal(rows[2].bottomLabel, 'Ready - Flatten copy in progress');
 
-  const actions = card.sections[1].widgets;
+  const actions = card.sections[2].widgets;
   const startBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
   const revertBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.equal(startBtn.text, 'Start OCR (2)');
@@ -1456,7 +1465,7 @@ test('Server unreachable during Drive card load shows warning with Refresh statu
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'OCR in progress');
 
-  const actionsSection = card.sections[2];
+  const actionsSection = card.sections[3];
   const revertBtn = actionsSection.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.ok(revertBtn, 'Revert OCR should be unlocked via Drive metadata fallback');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
@@ -1669,7 +1678,8 @@ test('Status card helpers omit <font color> tags while preserving semantic label
   );
   assert.doesNotMatch(activeHtml, /<font/i);
   assert.match(activeHtml, /<b>Scan\.pdf<\/b>/);
-  assert.match(activeHtml, /Stage: Running OCR/);
+  assert.match(activeHtml, /OCR page 2 of 10 \(20%\) \u00b7 15 s/);
+  assert.doesNotMatch(activeHtml, /Stage: Running OCR/);
 
   const doneHtml = h.ctx.formatRecentJobHtml_({
     title: 'Book.pdf',
@@ -1729,6 +1739,65 @@ test('buildStatusCard_ emits no <font> tags across notice, banner, active, and r
   assert.ok(paragraphTexts.some((t) => /Err\.pdf/.test(t) && /Failed:/.test(t)));
 });
 
+test('buildDriveCard_ emits no <font> tags across sync banner, failed job note, and concurrency notice', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-active', fileId: 'f-active', title: 'Running.pdf', action: 'replace', startedAt: 1700000000000 },
+        { jobId: 'j-fail', fileId: 'f-fail', title: 'Broken.pdf', action: 'replace', status: 'error', error: 'invalid_pdf', startedAt: 1700000001000 },
+      ]),
+    },
+    driveFiles: {
+      'f-active': { md5Checksum: 'm-active', appProperties: {} },
+      'f-fail': { md5Checksum: 'm-fail', appProperties: {} },
+      'f-ready': { md5Checksum: 'm-ready', appProperties: {} },
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 503; },
+          getContentText() { return JSON.stringify({ error: 'unavailable' }); },
+        };
+      }
+      if (url.endsWith('/health')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ max_active_jobs: 2 }); },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildDriveCard_([
+    pdfItem('f-active', 'Running.pdf', true),
+    pdfItem('f-fail', 'Broken.pdf', true),
+    pdfItem('f-ready', 'Ready.pdf', true),
+  ], [], {}, [], 'replace');
+
+  const allWidgets = card.sections.flatMap((s) => s.widgets);
+  const paragraphTexts = allWidgets
+    .filter((w) => w.type === 'TextParagraph')
+    .map((w) => w.text);
+  const bottomLabels = allWidgets
+    .filter((w) => w.type === 'DecoratedText')
+    .map((w) => w.bottomLabel);
+
+  assert.ok(paragraphTexts.length >= 4, 'expected sync banner, summary, notice, and concurrency paragraphs');
+  assert.equal(bottomLabels.length, 3, 'expected 3 selected file rows');
+
+  paragraphTexts.forEach((text) => {
+    assert.doesNotMatch(text, /<font/i, `unexpected <font> tag in paragraph: ${text}`);
+  });
+  bottomLabels.forEach((label) => {
+    assert.doesNotMatch(label, /<font/i, `unexpected <font> tag in bottomLabel: ${label}`);
+  });
+
+  assert.ok(paragraphTexts.some((t) => /<b>OCR server is temporarily unavailable/.test(t)));
+  assert.ok(bottomLabels.includes('Last OCR failed: Invalid PDF'));
+  assert.ok(paragraphTexts.some((t) => /Up to 2 PDFs can run at once/.test(t)));
+});
+
 test('onOcrLangChange returns a notification ActionResponse for non-empty selections and resets empty selections', () => {
   const h = createHarness();
 
@@ -1785,6 +1854,445 @@ test('formatRecentJobHtml_ displays upgraded page count with singular and plural
   assert.match(many, /3 pages improved/);
 });
 
+test('Duplicate flatten is blocked while active, syncs before flatten, and unlocks once finished', () => {
+  let flattenDone = false;
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_flat', fileId: 'f_flat', title: 'Draft.pdf', action: 'flatten', startedAt: 1700000000000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: {
+                j_flat: flattenDone
+                  ? { status: 'done', action: 'flatten', pages: 2, run_s: 3.0 }
+                  : { status: 'running', action: 'flatten', stage: 'ocr' },
+              },
+            });
+          },
+        };
+      }
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => ({
+          fileId: item.fileId,
+          http: 202,
+          status: 'queued',
+          jobId: 'j_flat_new',
+        }));
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: results.length }); },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const sel = [pdfItem('f_flat', 'Draft.pdf', true)];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
+  assert.equal(row.bottomLabel, 'Ready - Flatten copy in progress');
+  assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined, 'Advanced options should be hidden when toFlatten is 0');
+
+  // Clicking flatten while still active syncs /jobs/status and skips duplicate dispatch
+  h.fetchCalls.length = 0;
+  const skippedRes = h.ctx.onOcrFlatten({ drive: { selectedItems: sel } });
+  assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs/status')).length, 1);
+  assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 0);
+  assert.equal(skippedRes.notification.text, '1 skipped.');
+
+  // Once the active flatten job completes on the server, runAction_('flatten') syncs before dispatching a new flatten job
+  flattenDone = true;
+  h.fetchCalls.length = 0;
+  const startedRes = h.ctx.onOcrFlatten({ drive: { selectedItems: sel } });
+  const callUrls = h.fetchCalls.map((c) => c.url);
+  assert.ok(callUrls[0].endsWith('/jobs/status'), 'expected /jobs/status sync before /jobs/batch');
+  assert.ok(callUrls[1].endsWith('/jobs/batch'), 'expected /jobs/batch after reconciliation');
+  assert.equal(JSON.parse(h.fetchCalls[1].params.payload).items[0].action, 'flatten');
+  assert.equal(startedRes.notification.text, 'Started Flatten for 1 PDF.');
+
+  // Pending permission queue for flatten must also skip a file that already has an active flatten job
+  h.propsStore.OCR_PENDING = JSON.stringify({ ids: ['f_flat'], action: 'flatten', lang: 'por+eng', t: h.ctx.Date.now() });
+  h.fetchCalls.length = 0;
+  const contRes = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  assert.equal(h.fetchCalls.length, 0, 'pending flatten must not start duplicate job');
+  assert.equal(contRes.notification.text, '1 skipped.');
+});
+
+test('toFlatten count gates Advanced options and excludes active-flatten, active-blocking, non-PDF, and queued items', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_flat', fileId: 'f_flat', title: 'Flattening.pdf', action: 'flatten', startedAt: 1700000000000 },
+        { jobId: 'j_rep', fileId: 'f_rep', title: 'Replacing.pdf', action: 'replace', startedAt: 1700000000000 },
+        { jobId: 'j_flat_locked', fileId: 'f_flat_locked', title: 'LockedFlat.pdf', action: 'flatten', startedAt: 1700000000000 },
+      ]),
+    },
+    driveFiles: {
+      f_rev: { md5Checksum: 'abc', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc' } },
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: {
+                j_flat: { status: 'running', action: 'flatten', stage: 'ocr' },
+                j_rep: { status: 'running', action: 'replace', stage: 'ocr' },
+                j_flat_locked: { status: 'running', action: 'flatten', stage: 'ocr' },
+              },
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const sel = [
+    pdfItem('f_ready', 'Ready.pdf', true),
+    pdfItem('f_rev', 'Revertible.pdf', true),
+    pdfItem('f_locked', 'Locked.pdf', false),
+    pdfItem('f_flat', 'Flattening.pdf', true),
+    pdfItem('f_rep', 'Replacing.pdf', true),
+    pdfItem('f_flat_locked', 'LockedFlat.pdf', false),
+    docItem('f_doc', 'Notes.docx'),
+  ];
+
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+  assert.equal(rows[3].bottomLabel, 'Ready - Flatten copy in progress');
+  assert.equal(rows[5].bottomLabel, 'Needs permission - Flatten copy in progress');
+
+  const advanced = card.sections.find((s) => s.header === 'Advanced options');
+  assert.ok(advanced, 'expected Advanced options when toFlatten > 0');
+  const flattenBtn = advanced.widgets.find((w) => w.type === 'TextButton');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (3)');
+
+  // When f_locked is already queued for permission, toFlatten excludes it
+  const queuedCard = h.ctx.buildDriveCard_(sel, [], {}, ['f_locked'], 'flatten');
+  const queuedAdv = queuedCard.sections.find((s) => s.header === 'Advanced options');
+  assert.ok(queuedAdv);
+  assert.equal(queuedAdv.widgets.find((w) => w.type === 'TextButton').text, 'Flatten and re-OCR (new copy) (2)');
+});
+
+test('OCR language section renders above Start OCR when toStart > 0 or toFlatten > 0 and hides when both are zero', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_LANG: 'ara+heb',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_flat_rev', fileId: 'f_flat_rev', title: 'RevFlat.pdf', action: 'flatten', startedAt: 1700000000000 },
+      ]),
+    },
+    driveFiles: {
+      f_rev: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+      f_flat_rev: { md5Checksum: 'm2', appProperties: { ocrPrevRev: 'r2', ocrMd5: 'm2' } },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: { j_flat_rev: { status: 'running', action: 'flatten', stage: 'ocr' } },
+            });
+          },
+        };
+      }
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = (body.items || []).map((item) => ({
+          fileId: item.fileId,
+          http: 202,
+          status: 'queued',
+          jobId: 'j_new',
+        }));
+        return {
+          getResponseCode() { return 200; },
+          getContentText() { return JSON.stringify({ results, queued: results.length }); },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  // 1. Revertible-only PDF (toStart === 0, toFlatten === 1) still renders language section above Primary Actions
+  const revCard = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f_rev', 'Done.pdf', true)] },
+  });
+  const langIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'SelectionInput'));
+  const actionsIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert'));
+  assert.equal(langIdx, 1);
+  assert.equal(actionsIdx, 2);
+
+  // 2. Revertible PDF with active flatten (toStart === 0, toFlatten === 0) hides language section and Advanced options
+  const revFlatCard = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f_flat_rev', 'RevFlat.pdf', true)] },
+  });
+  assert.equal(revFlatCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'SelectionInput')), -1);
+  assert.equal(revFlatCard.sections.find((s) => s.header === 'Advanced options'), undefined);
+  const revertBtn = revFlatCard.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+
+  // 3. Non-PDF only (toStart === 0, toFlatten === 0) hides language section and Advanced options
+  const docCard = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [docItem('d1', 'Notes.docx')] },
+  });
+  assert.equal(docCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'SelectionInput')), -1);
+  assert.equal(docCard.sections.find((s) => s.header === 'Advanced options'), undefined);
+
+  // 4. runAction_ still falls back to saved getUserLang_() when formInputs has no ocr_lang
+  h.fetchCalls.length = 0;
+  h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f_new', 'New.pdf', true)] } });
+  const batchCall = h.fetchCalls.find((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(JSON.parse(batchCall.params.payload).items[0].lang, 'ara+heb');
+});
+
+test('buildHomepageCard_ displays local job summary without network calls and pins View OCR status in fixedFooter', () => {
+  // Empty history: no Recent activity section, fixed footer present, zero network calls
+  const hEmpty = createHarness();
+  const emptyCard = hEmpty.ctx.buildHomepageCard_();
+  assert.equal(hEmpty.fetchCalls.length, 0, 'homepage must not call /jobs/status');
+  assert.equal(emptyCard.sections.find((s) => s.header === 'Recent activity'), undefined);
+  assert.equal(
+    emptyCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrStatus'),
+    undefined,
+    'View OCR status must not be rendered inline'
+  );
+  assert.ok(emptyCard.fixedFooter, 'expected fixedFooter on homepage');
+  assert.equal(emptyCard.fixedFooter.primaryButton.text, 'View OCR status');
+  assert.equal(emptyCard.fixedFooter.primaryButton.action.functionName, 'onOcrStatus');
+
+  // Populated history: shows active and recent counts locally without network calls
+  const now = 1700000000000;
+  const hJobs = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j1', fileId: 'f1', title: 'Running.pdf', action: 'replace', startedAt: now - 1000 },
+        { jobId: 'j2', fileId: 'f2', title: 'Done.pdf', action: 'replace', status: 'done', startedAt: now - 5000 },
+        { jobId: 'j3', fileId: 'f3', title: 'Failed.pdf', action: 'replace', status: 'error', error: 'invalid_pdf', startedAt: now - 10000 },
+        { jobId: 'j4', fileId: 'f4', title: 'Stale.pdf', action: 'replace', startedAt: now - 2 * 60 * 60 * 1000 },
+      ]),
+    },
+  });
+  const card = hJobs.ctx.buildHomepageCard_();
+  assert.equal(hJobs.fetchCalls.length, 0, 'homepage must stay offline-safe with no /jobs/status calls');
+  const activity = card.sections.find((s) => s.header === 'Recent activity');
+  assert.ok(activity, 'expected Recent activity section when local jobs exist');
+  assert.match(activity.widgets[0].text, /1 active job, 3 recent jobs\./);
+  assert.ok(card.fixedFooter);
+  assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
+  assert.equal(card.fixedFooter.primaryButton.action.functionName, 'onOcrStatus');
+});
+
+test('Empty status card renders step-by-step onboarding guidance and omits Refresh primary footer button', () => {
+  const h = createHarness();
+  const card = h.ctx.buildStatusCard_();
+
+  assert.equal(card.header.title, 'OCR status');
+  assert.equal(card.sections.length, 1);
+  const para = card.sections[0].widgets[0];
+  assert.equal(para.type, 'TextParagraph');
+  assert.doesNotMatch(para.text, /<font/i);
+  assert.match(para.text, /No OCR jobs yet\./);
+  assert.match(para.text, /Select a scanned PDF in Google Drive/i);
+  assert.match(para.text, /Start OCR/);
+  assert.equal(card.fixedFooter, null, 'empty status card must not show Refresh primary footer button');
+});
+
+test('Expired jobs with fileId render explanatory text, Open Drive link, and Retry button with original action', () => {
+  const now = 1700000000000;
+  const longTitle = 'Quarterly_Financial_Report_2026_Final_Reviewed.pdf';
+  const expectedShortTitle = 'Quarterly_Financial_Report_20...';
+  const h = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-exp-no-id',
+          title: 'Legacy_Expired.pdf',
+          action: 'replace',
+          status: 'expired',
+          finishedAt: now - 2 * 60 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-flatten',
+          fileId: 'f-flat-1',
+          title: longTitle,
+          action: 'flatten',
+          status: 'expired',
+          finishedAt: now - 90 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-revert',
+          fileId: 'f-rev-1',
+          title: 'A & B <Scan>.pdf',
+          action: 'revert',
+          status: 'expired',
+          finishedAt: now - 5 * 60 * 1000,
+        },
+      ]),
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  assert.ok(recent, 'expected Recent jobs section');
+
+  const paragraphs = recent.widgets.filter((w) => w.type === 'TextParagraph');
+  assert.equal(paragraphs.length, 3);
+  paragraphs.forEach((p) => {
+    assert.doesNotMatch(p.text, /<font/i);
+    assert.match(p.text, /Expired/);
+    assert.match(p.text, /1 hour or a server restart/i);
+    assert.match(p.text, /Drive may already be updated/i);
+  });
+  assert.match(paragraphs[0].text, /A &amp; B &lt;Scan&gt;\.pdf/);
+  assert.match(paragraphs[0].text, /Expired \u00b7 5 min ago/);
+  assert.match(paragraphs[1].text, /Expired \u00b7 1 hour ago/);
+  assert.match(paragraphs[2].text, /Expired \u00b7 2 hours ago/);
+
+  // Only the 2 expired jobs with fileId should have Open + Retry buttons (4 buttons total)
+  const buttons = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(buttons.length, 4, 'expired job without fileId must not render buttons');
+
+  // Newest first: j-exp-revert (Open + Retry), then j-exp-flatten (Open + Retry)
+  assert.equal(buttons[0].text, 'Open A & B <Scan>.pdf');
+  assert.equal(buttons[0].openLink.url, 'https://drive.google.com/file/d/f-rev-1/view');
+  assert.equal(buttons[1].text, 'Retry A & B <Scan>.pdf');
+  assert.equal(buttons[1].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, buttons[1].action.parameters), {
+    fileId: 'f-rev-1',
+    title: 'A & B <Scan>.pdf',
+    action: 'revert',
+    origAction: 'revert',
+  });
+
+  assert.equal(buttons[2].text, 'Open ' + expectedShortTitle);
+  assert.equal(buttons[2].openLink.url, 'https://drive.google.com/file/d/f-flat-1/view');
+  assert.equal(buttons[3].text, 'Retry ' + expectedShortTitle);
+  assert.equal(buttons[3].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, buttons[3].action.parameters), {
+    fileId: 'f-flat-1',
+    title: longTitle,
+    action: 'flatten',
+    origAction: 'flatten',
+  });
+
+  // Triggering Retry via onOcrRecover queues the original action
+  const recoverRes = h.ctx.onOcrRecover({ parameters: buttons[3].action.parameters });
+  assert.equal(recoverRes.navigation.op, 'updateCard');
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  const sent = JSON.parse(postJobs[0].params.payload);
+  assert.equal(sent.fileId, 'f-flat-1');
+  assert.equal(sent.action, 'flatten');
+});
+
+test('Active jobs section shows manual-refresh cue, queued action labels, and non-duplicated OCR progress', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-q-ocr', fileId: 'f1', title: 'Scan_1.pdf', action: 'replace', startedAt: 1700000000000 },
+        { jobId: 'j-q-flat', fileId: 'f2', title: 'Scan_2.pdf', action: 'flatten', startedAt: 1700000001000 },
+        { jobId: 'j-q-rev', fileId: 'f3', title: 'Scan_3.pdf', action: 'revert', startedAt: 1700000002000 },
+        { jobId: 'j-run-ocr', fileId: 'f4', title: 'Book.pdf', action: 'replace', startedAt: 1700000003000 },
+        { jobId: 'j-run-prep', fileId: 'f5', title: 'Prep.pdf', action: 'replace', startedAt: 1700000004000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              jobs: {
+                'j-q-ocr': { status: 'queued', queue_pos: 1, age_s: 12 },
+                'j-q-flat': { status: 'queued', action: 'flatten', queue_pos: 2, age_s: 65 },
+                'j-q-rev': { status: 'queued', queue_pos: 3, age_s: 4 },
+                'j-run-ocr': { status: 'running', stage: 'ocr', pages_done: 3, pages_total: 12, run_s: 45 },
+                'j-run-prep': { status: 'running', stage: 'preparing', run_s: 8 },
+              },
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const active = card.sections.find((s) => s.header === 'Active jobs');
+  assert.ok(active, 'expected Active jobs section');
+
+  const texts = active.widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  texts.forEach((t) => assert.doesNotMatch(t, /<font/i));
+
+  // Reverse chronological order: j-run-prep, j-run-ocr, j-q-rev, j-q-flat, j-q-ocr, then refresh cue
+  assert.equal(texts[0], '<b>Prep.pdf</b><br>Preparing pages \u00b7 8 s');
+  assert.equal(texts[1], '<b>Book.pdf</b><br>OCR page 3 of 12 (25%) \u00b7 45 s');
+  assert.doesNotMatch(texts[1], /Stage: Running OCR/);
+  assert.equal(texts[2], '<b>Scan_3.pdf</b><br>Queued \u00b7 Revert \u00b7 position 3 \u00b7 4 s');
+  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Flatten \u00b7 position 2 \u00b7 1 min 5 s');
+  assert.equal(texts[4], '<b>Scan_1.pdf</b><br>Queued \u00b7 OCR \u00b7 position 1 \u00b7 12 s');
+  assert.match(texts[5], /Status updates when you click Refresh/i);
+
+  assert.ok(card.fixedFooter, 'active status card must include Refresh footer');
+  assert.equal(card.fixedFooter.primaryButton.text, 'Refresh');
+});
+
+test('Recent jobs display relative completion timestamps for done, error, and expired states when finishedAt is stored', () => {
+  const now = 1700000000000;
+  const h = createHarness({ nowMs: now });
+
+  assert.equal(h.ctx.formatRelativeTime_(undefined), '');
+  assert.equal(h.ctx.formatRelativeTime_(null), '');
+  assert.equal(h.ctx.formatRelativeTime_(0), '');
+  assert.equal(h.ctx.formatRelativeTime_(now + 5000), 'just now');
+  assert.equal(h.ctx.formatRelativeTime_(now - 30 * 1000), 'just now');
+  assert.equal(h.ctx.formatRelativeTime_(now - 1 * 60 * 1000), '1 min ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 17 * 60 * 1000), '17 min ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 1 * 60 * 60 * 1000), '1 hour ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 5 * 60 * 60 * 1000), '5 hours ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 24 * 60 * 60 * 1000), '1 day ago');
+  assert.equal(h.ctx.formatRelativeTime_(now - 3 * 24 * 60 * 60 * 1000), '3 days ago');
+
+  const doneWithTime = h.ctx.formatRecentJobHtml_({
+    title: 'Done.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 2,
+    run_s: 5,
+    finishedAt: now - 10 * 60 * 1000,
+  });
+  assert.match(doneWithTime, /Done, file replaced \u00b7 10 min ago/);
+
+  const errWithTime = h.ctx.formatRecentJobHtml_({
+    title: 'Err.pdf',
+    status: 'error',
+    error: 'invalid_pdf',
+    finishedAt: now - 2 * 24 * 60 * 60 * 1000,
+  });
+  assert.match(errWithTime, /Failed: Invalid PDF \u00b7 2 days ago/);
+
+  const expWithoutTime = h.ctx.formatRecentJobHtml_({
+    title: 'Old.pdf',
+    status: 'expired',
+  });
+  assert.equal(
+    expWithoutTime,
+    '<b>Old.pdf</b><br>Expired<br>Server status expired after 1 hour or a server restart. The file in Drive may already be updated.'
+  );
+});
+
 test('onOcrStart evicts HEALTH_CACHE_KEY and updates Drive card with refreshed languages on batch HTTP 400 unsupported language', () => {
   let healthCalls = 0;
   const h = createHarness({
@@ -1816,7 +2324,8 @@ test('onOcrStart evicts HEALTH_CACHE_KEY and updates Drive card with refreshed l
   assert.equal(res.navigation.op, 'updateCard');
   const card = res.navigation.card;
   const banner = card.sections[0].widgets[0].text;
-  assert.match(banner, /#ba1a1a/);
+  assert.doesNotMatch(banner, /<font/i);
+  assert.match(banner, /^<b>/);
   assert.match(banner, /1 PDF could not be started/i);
   assert.match(banner, /language/i);
   assert.doesNotMatch(banner, /HTTP 400/);
