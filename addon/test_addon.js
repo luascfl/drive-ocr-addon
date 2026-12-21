@@ -1721,6 +1721,35 @@ test('buildStatusCard_ emits no <font> tags across notice, banner, active, and r
   assert.ok(paragraphTexts.some((t) => /Err\.pdf/.test(t) && /Failed:/.test(t)));
 });
 
+test('onOcrLangChange returns a notification ActionResponse for non-empty selections and resets empty selections', () => {
+  const h = createHarness();
+
+  const saved = h.ctx.onOcrLangChange({
+    commonEventObject: {
+      formInputs: {
+        ocr_lang: { stringInputs: { value: ['por', 'eng', 'ara'] } },
+      },
+    },
+  });
+  assert.strictEqual(h.propsStore.OCR_LANG, 'por+eng+ara');
+  assert.strictEqual(saved.type, 'ActionResponse');
+  assert.ok(saved.notification, 'non-empty language update must return a notification instead of an empty ActionResponse');
+  assert.strictEqual(saved.notification.text, 'OCR languages saved: Portuguese, English, Arabic.');
+
+  const reset = h.ctx.onOcrLangChange({
+    commonEventObject: {
+      formInputs: {
+        ocr_lang: { stringInputs: { value: [] } },
+      },
+    },
+  });
+  assert.strictEqual(h.propsStore.OCR_LANG, 'por+eng');
+  assert.strictEqual(reset.type, 'ActionResponse');
+  assert.ok(reset.notification);
+  assert.ok(reset.navigation);
+  assert.strictEqual(reset.navigation.op, 'updateCard');
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

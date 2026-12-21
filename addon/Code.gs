@@ -521,7 +521,8 @@ function onOcrLangChange(e) {
       .build();
   }
   props.setProperty(PROP_LANG, selected.join('+'));
-  return CardService.newActionResponseBuilder().build();
+  var names = selected.map(function (code) { return LANG_NAMES[code] || code; });
+  return notify_('OCR languages saved: ' + names.join(', ') + '.');
 }
 
 /** Escapes HTML special characters for CardService.TextParagraph widgets. */
