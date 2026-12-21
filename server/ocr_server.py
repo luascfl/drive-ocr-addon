@@ -81,7 +81,6 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 OCR_LOCK = threading.Semaphore(1)  # one OCR CPU: ocr_pdf() runs at most one at a time
-BUSY = OCR_LOCK  # backwards-compatible alias
 ACTIVE_WORK = 0  # in-flight OCR jobs, revert jobs, and /process requests (under JOBS_LOCK)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
