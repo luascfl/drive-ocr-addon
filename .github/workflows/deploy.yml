@@ -1,0 +1,199 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or SHA to deploy
+        required: false
+        type: string
+        default: main
+      deploy_server:
+        description: Deploy OCR server to Oracle VM over Tailscale SSH
+        required: false
+        type: boolean
+        default: true
+      deploy_addon:
+        description: Push Apps Script add-on via clasp
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      deploy_server:
+        description: Deploy OCR server to Oracle VM over Tailscale SSH
+        required: false
+        type: boolean
+        default: true
+      deploy_addon:
+        description: Push Apps Script add-on via clasp
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-server:
+    name: Deploy OCR server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: inputs.deploy_server != false
+    steps:
+      - name: Check deployment secrets
+        id: gate
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          OCR_SSH_KEY: ${{ secrets.OCR_SSH_KEY }}
+          OCR_PUBLIC_IP: ${{ secrets.OCR_PUBLIC_IP }}
+          OCR_HOST: ${{ secrets.OCR_HOST }}
+        run: |
+          has_ts_oauth=false
+          has_ts_authkey=false
+          has_ssh=false
+          if [ -n "$TS_OAUTH_CLIENT_ID" ] && [ -n "$TS_OAUTH_SECRET" ]; then
+            has_ts_oauth=true
+          fi
+          if [ -n "$TS_AUTHKEY" ]; then
+            has_ts_authkey=true
+          fi
+          if [ -n "$OCR_SSH_KEY" ] && [ -n "$OCR_PUBLIC_IP" ] && [ -n "$OCR_HOST" ]; then
+            has_ssh=true
+          fi
+
+          missing=()
+          if [ "$has_ts_oauth" != true ] && [ "$has_ts_authkey" != true ]; then
+            missing+=("TS_AUTHKEY (or TS_OAUTH_CLIENT_ID + TS_OAUTH_SECRET)")
+          fi
+          [ -n "$OCR_SSH_KEY" ] || missing+=("OCR_SSH_KEY")
+          [ -n "$OCR_PUBLIC_IP" ] || missing+=("OCR_PUBLIC_IP")
+          [ -n "$OCR_HOST" ] || missing+=("OCR_HOST")
+
+          echo "has_ts_oauth=$has_ts_oauth" >> "$GITHUB_OUTPUT"
+          echo "has_ts_authkey=$has_ts_authkey" >> "$GITHUB_OUTPUT"
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Deploy OCR server skipped"
+              echo "Missing GitHub Actions secrets:"
+              for item in "${missing[@]}"; do
+                echo "- \`$item\`"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipping server deploy; missing secrets: ${missing[*]}"
+          fi
+
+      - name: Connect to Tailscale (OAuth)
+        if: steps.gate.outputs.ready == 'true' && steps.gate.outputs.has_ts_oauth == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: ${{ vars.TS_TAGS || 'tag:ci' }}
+
+      - name: Connect to Tailscale (Auth key)
+        if: steps.gate.outputs.ready == 'true' && steps.gate.outputs.has_ts_oauth != 'true' && steps.gate.outputs.has_ts_authkey == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
+      - name: Checkout repository
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Deploy OCR server via deploy/update.sh
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          OCR_SSH_KEY_CONTENT: ${{ secrets.OCR_SSH_KEY }}
+          OCR_PUBLIC_IP: ${{ secrets.OCR_PUBLIC_IP }}
+          OCR_HOST: ${{ secrets.OCR_HOST }}
+          OCR_SSH_HOST: ${{ secrets.OCR_SSH_HOST }}
+          OCR_SSH_JUMP: ${{ secrets.OCR_SSH_JUMP }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ocr"
+          chmod 700 "$RUNNER_TEMP/ocr"
+          printf '%s\n' "$OCR_SSH_KEY_CONTENT" > "$RUNNER_TEMP/ocr/id_rsa"
+          chmod 600 "$RUNNER_TEMP/ocr/id_rsa"
+          printf '%s\n' "$OCR_PUBLIC_IP" > "$RUNNER_TEMP/ocr/ocr_micro_ip"
+          printf '%s\n' "$OCR_HOST" > "$RUNNER_TEMP/ocr/ocr_host"
+          if [ -n "$OCR_SSH_HOST" ]; then
+            printf '%s\n' "$OCR_SSH_HOST" > "$RUNNER_TEMP/ocr/ocr_ssh_host"
+          fi
+          if [ -n "$OCR_SSH_JUMP" ]; then
+            printf '%s\n' "$OCR_SSH_JUMP" > "$RUNNER_TEMP/ocr/ocr_ssh_jump"
+          fi
+          OCR_IP_FILE="$RUNNER_TEMP/ocr/ocr_micro_ip" \
+          OCR_HOST_FILE="$RUNNER_TEMP/ocr/ocr_host" \
+          OCR_SSH_KEY="$RUNNER_TEMP/ocr/id_rsa" \
+          OCR_SSH_STRICT_HOST_KEY=accept-new \
+            bash deploy/update.sh --wait 300
+
+  deploy-addon:
+    name: Deploy Apps Script add-on
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    if: inputs.deploy_addon != false
+    steps:
+      - name: Check add-on deployment secrets
+        id: gate
+        env:
+          CLASP_RC_JSON: ${{ secrets.CLASP_RC_JSON }}
+          CLASP_SCRIPT_ID: ${{ secrets.CLASP_SCRIPT_ID }}
+          OCR_HOST: ${{ secrets.OCR_HOST }}
+        run: |
+          missing=()
+          [ -n "$CLASP_RC_JSON" ] || missing+=("CLASP_RC_JSON")
+          [ -n "$CLASP_SCRIPT_ID" ] || missing+=("CLASP_SCRIPT_ID")
+          [ -n "$OCR_HOST" ] || missing+=("OCR_HOST")
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Deploy Apps Script add-on skipped"
+              echo "Missing GitHub Actions secrets:"
+              for item in "${missing[@]}"; do
+                echo "- \`$item\`"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipping add-on deploy; missing secrets: ${missing[*]}"
+          fi
+
+      - name: Checkout repository
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Node.js 22
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install clasp and write credentials
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          CLASP_RC_JSON: ${{ secrets.CLASP_RC_JSON }}
+        run: |
+          npm install -g @google/clasp@3.4.1
+          printf '%s\n' "$CLASP_RC_JSON" > "$HOME/.clasprc.json"
+          chmod 600 "$HOME/.clasprc.json"
+
+      - name: Push add-on via deploy/push-addon.sh
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          OCR_HOST: ${{ secrets.OCR_HOST }}
+          CLASP_SCRIPT_ID: ${{ secrets.CLASP_SCRIPT_ID }}
+        run: bash deploy/push-addon.sh

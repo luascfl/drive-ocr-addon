@@ -22,7 +22,7 @@
  * a placeholder replaced locally when the code is pasted into the editor; the repository does not hold the real value.
  */
 var OCR_URL = '__OCR_URL__';
-var OCR_VERSION = '0.1.6';
+var OCR_VERSION = '0.1.9';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var PROP_LANG = 'OCR_LANG';
@@ -521,7 +521,8 @@ function onOcrLangChange(e) {
       .build();
   }
   props.setProperty(PROP_LANG, selected.join('+'));
-  return CardService.newActionResponseBuilder().build();
+  var names = selected.map(function (code) { return LANG_NAMES[code] || code; });
+  return notify_('OCR languages saved: ' + names.join(', ') + '.');
 }
 
 /** Escapes HTML special characters for CardService.TextParagraph widgets. */

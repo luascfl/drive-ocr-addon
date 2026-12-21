@@ -2,6 +2,21 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.9] - 2026-12-21
+
+### Changed
+- fix(addon): return notification ActionResponse from onOcrLangChange
+
+## [0.1.8] - 2026-12-21
+
+### Changed
+- fix(deploy): retry post-restart health check in deploy/update.sh
+
+## [0.1.7] - 2026-12-21
+
+### Changed
+- ci: automate Oracle VM and Apps Script deployment via Tailscale SSH and clasp
+
 ## [0.1.6] - 2026-12-20
 
 ### Changed
