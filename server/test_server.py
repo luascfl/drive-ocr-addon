@@ -3226,18 +3226,23 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
 
         S.ocr_pdf = fast_ocr
-        t1, t2, t3 = tok("u1"), tok("u2"), tok("u3")
-        jid1 = self.submit(t1, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
-        # Wait until jid1 is picked up by the worker and reaches downloading stage
+        running_jobs = []
+        for idx in range(S.OCR_WORKERS):
+            t_run = tok(f"u_run_{idx}")
+            jid_run = self.submit(t_run, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
+            running_jobs.append((jid_run, t_run))
+        # Wait until all OCR workers have picked up jobs and reached downloading stage
         end = time.time() + 5
-        while time.time() < end:
-            _, st1 = call(self.base, "GET", f"/jobs/{jid1}", token=t1)
-            if st1.get("status") == "running" and st1.get("stage") == "downloading":
-                break
-            time.sleep(0.02)
-        self.assertEqual((st1["status"], st1["stage"]), ("running", "downloading"))
-        self.assertNotIn("queue_pos", st1)
+        for jid_run, t_run in running_jobs:
+            while time.time() < end:
+                _, st_run = call(self.base, "GET", f"/jobs/{jid_run}", token=t_run)
+                if st_run.get("status") == "running" and st_run.get("stage") == "downloading":
+                    break
+                time.sleep(0.02)
+            self.assertEqual((st_run["status"], st_run["stage"]), ("running", "downloading"))
+            self.assertNotIn("queue_pos", st_run)
 
+        t2, t3 = tok("u2"), tok("u3")
         jid2 = self.submit(t2, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
         jid3 = self.submit(t3, "ARQUIVO_Q_01", action="flatten")[1]["jobId"]
 
@@ -3247,7 +3252,7 @@ class BatchStatusAndProgressTests(unittest.TestCase):
         self.assertEqual((b3["jobs"][jid3]["status"], b3["jobs"][jid3]["queue_pos"]), ("queued", 2))
 
         FakeGoogle.gate.set()
-        for jid, t in ((jid1, t1), (jid2, t2), (jid3, t3)):
+        for jid, t in (*running_jobs, (jid2, t2), (jid3, t3)):
             self.assertEqual(self.wait(jid, t)["status"], "done")
 
     def test_batch_status_ownership_isolation_and_expired_jobs(self):
@@ -3617,6 +3622,8 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
 
     def test_per_lane_queue_pos_health_queued_total_and_revert_queue_isolation(self):
         S.ocr_pdf = self._fast_ocr
+        ocr_dl_lock = threading.Lock()
+        ocr_dl_count = 0
         ocr_dl_entered = threading.Event()
         ocr_dl_gate = threading.Event()
         rev_dl_entered = threading.Event()
@@ -3624,11 +3631,15 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         orig_dl = self._saved["drive_download"]
 
         def gated_dl(file_id, token, dest, revision=None):
+            nonlocal ocr_dl_count
             if revision is not None:
                 rev_dl_entered.set()
                 rev_dl_gate.wait(10)
             else:
-                ocr_dl_entered.set()
+                with ocr_dl_lock:
+                    ocr_dl_count += 1
+                    if ocr_dl_count >= S.OCR_WORKERS:
+                        ocr_dl_entered.set()
                 ocr_dl_gate.wait(10)
             return orig_dl(file_id, token, dest, revision=revision)
 
@@ -3638,10 +3649,14 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         self.add("FILE_LANE_REV_02", revertable=True)
         self.add("FILE_LANE_REV_03", revertable=True)
 
-        # Start 1 running OCR job and 1 running revert job
-        t_o1, t_o2, t_o3 = tok("lo1"), tok("lo2"), tok("lo3")
+        # Start OCR_WORKERS running OCR jobs and 1 running revert job
+        running_ocr = []
+        for idx in range(S.OCR_WORKERS):
+            t_run = tok(f"lo_run_{idx}")
+            jid_run = self.submit(t_run, "FILE_LANE_OCR_01", action="flatten")[1]["jobId"]
+            running_ocr.append((jid_run, t_run))
+        t_o2, t_o3 = tok("lo2"), tok("lo3")
         t_r1, t_r2, t_r3 = tok("lr1"), tok("lr2"), tok("lr3")
-        o1 = self.submit(t_o1, "FILE_LANE_OCR_01", action="flatten")[1]["jobId"]
         r1 = self.submit(t_r1, "FILE_LANE_REV_01", action="revert")[1]["jobId"]
         self.assertTrue(ocr_dl_entered.wait(5))
         self.assertTrue(rev_dl_entered.wait(5))
@@ -3675,7 +3690,7 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         # Release both gates and verify all jobs finish cleanly
         ocr_dl_gate.set()
         rev_dl_gate.set()
-        for jid, t in ((o1, t_o1), (res_o2["jobId"], t_o2), (res_o3["jobId"], t_o3),
+        for jid, t in (*running_ocr, (res_o2["jobId"], t_o2), (res_o3["jobId"], t_o3),
                        (r1, t_r1), (res_r2["jobId"], t_r2), (res_r3["jobId"], t_r3)):
             self.assertEqual(self.wait(jid, t)["status"], "done")
 
@@ -3689,9 +3704,9 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         self.add("FILE_FULL_OCR_01")
         self.add("FILE_FULL_REV_01", revertable=True)
 
-        # Fill OCR queue completely (1 running + QUEUE_MAX queued)
+        # Fill OCR queue completely (OCR_WORKERS running + QUEUE_MAX queued)
         ocr_jobs = []
-        for i in range(S.QUEUE_MAX + 2):
+        for i in range(S.QUEUE_MAX + S.OCR_WORKERS + 1):
             t = tok(f"full_o_{i}")
             c, r = self.submit(t, "FILE_FULL_OCR_01", action="flatten")
             if c == 202:
@@ -3719,6 +3734,240 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         FakeGoogle.gate = None
         for jid, t in ocr_jobs:
             self.assertEqual(self.wait(jid, t)["status"], "done")
+
+    def test_ocr_workers_config_clamping_and_idempotent_start_worker(self):
+        self.assertEqual(S._parse_ocr_workers("2"), 2)
+        self.assertEqual(S._parse_ocr_workers("1"), 1)
+        self.assertEqual(S._parse_ocr_workers("4"), 4)
+        self.assertEqual(S._parse_ocr_workers("0"), S.OCR_WORKERS_MIN)
+        self.assertEqual(S._parse_ocr_workers("-5"), S.OCR_WORKERS_MIN)
+        self.assertEqual(S._parse_ocr_workers("99"), S.OCR_WORKERS_MAX)
+        self.assertEqual(S._parse_ocr_workers("invalid"), 2)
+        self.assertEqual(S._parse_ocr_workers(None), 2)
+
+        live_ocr = [t.name for t in threading.enumerate() if t.name.startswith("ocr-worker")]
+        live_rev = [t.name for t in threading.enumerate() if t.name == "revert-worker"]
+        self.assertEqual(len(live_ocr), S.OCR_WORKERS)
+        self.assertEqual(len(live_rev), 1)
+
+        orig_started = S._WORKERS_STARTED
+        orig_workers = S.OCR_WORKERS
+        orig_thread = S.threading.Thread
+        created = []
+
+        class FakeThread:
+            def __init__(self, target=None, name=None, daemon=None):
+                self.target = target
+                self.name = name
+                self.daemon = daemon
+                self.started = False
+                created.append(self)
+
+            def start(self):
+                self.started = True
+
+        try:
+            S.threading.Thread = FakeThread
+            for configured, expected_ocr in ((3, 3), (0, S.OCR_WORKERS_MIN), (10, S.OCR_WORKERS_MAX)):
+                created.clear()
+                S._WORKERS_STARTED = False
+                S.OCR_WORKERS = configured
+                S.start_worker()
+                S.start_worker()  # second call must be a no-op under _WORKERS_LOCK
+                ocr_threads = [t for t in created if t.target is S.worker]
+                rev_threads = [t for t in created if t.target is S.revert_worker]
+                self.assertEqual(len(ocr_threads), expected_ocr)
+                self.assertEqual([t.name for t in ocr_threads], [f"ocr-worker-{i}" for i in range(1, expected_ocr + 1)])
+                self.assertEqual(len(rev_threads), 1)
+                self.assertEqual(rev_threads[0].name, "revert-worker")
+                self.assertTrue(all(t.daemon and t.started for t in created))
+        finally:
+            S.threading.Thread = orig_thread
+            S.OCR_WORKERS = orig_workers
+            S._WORKERS_STARTED = orig_started
+
+    def test_second_worker_overlaps_drive_download_and_replace_stalls_and_cleans_up(self):
+        S.ocr_pdf = self._fast_ocr
+        orig_dl = self._saved["drive_download"]
+        orig_replace = self._saved["drive_replace"]
+        orig_mkdtemp = S.tempfile.mkdtemp
+        work_dirs = []
+
+        def tracked_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            work_dirs.append(d)
+            return d
+
+        S.tempfile.mkdtemp = tracked_mkdtemp
+        try:
+            # 1. Job 0 blocks in drive_download(); job 1 downloads, runs OCR, and finishes immediately
+            slow_dl_entered = threading.Event()
+            slow_dl_gate = threading.Event()
+
+            def selective_dl(file_id, token, dest, revision=None):
+                if file_id == "FILE_SLOW_DL_01":
+                    slow_dl_entered.set()
+                    slow_dl_gate.wait(10)
+                return orig_dl(file_id, token, dest, revision=revision)
+
+            S.drive_download = selective_dl
+            self.add("FILE_SLOW_DL_01")
+            self.add("FILE_FAST_DL_01")
+            t_slow, t_fast = tok("u_slow_dl"), tok("u_fast_dl")
+
+            jid_slow = self.submit(t_slow, "FILE_SLOW_DL_01", action="flatten")[1]["jobId"]
+            self.assertTrue(slow_dl_entered.wait(5), "slow download did not start")
+
+            jid_fast = self.submit(t_fast, "FILE_FAST_DL_01", action="flatten")[1]["jobId"]
+            st_fast = self.wait(jid_fast, t_fast, timeout=5)
+            self.assertEqual(st_fast["status"], "done")
+            self.assertFalse(slow_dl_gate.is_set(), "fast job must finish while slow job is still downloading")
+
+            slow_dl_gate.set()
+            self.assertEqual(self.wait(jid_slow, t_slow, timeout=5)["status"], "done")
+            S.drive_download = orig_dl
+
+            # 2. Job 0 blocks in drive_replace(); job 1 downloads, runs OCR, and finishes immediately
+            slow_rep_entered = threading.Event()
+            slow_rep_gate = threading.Event()
+
+            def selective_replace(file_id, path, token, app_properties):
+                if file_id == "FILE_SLOW_REP_01":
+                    slow_rep_entered.set()
+                    slow_rep_gate.wait(10)
+                return orig_replace(file_id, path, token, app_properties)
+
+            S.drive_replace = selective_replace
+            self.add("FILE_SLOW_REP_01")
+            self.add("FILE_FAST_REP_01")
+            t_rep_slow, t_rep_fast = tok("u_slow_rep"), tok("u_fast_rep")
+
+            jid_rep_slow = self.submit(t_rep_slow, "FILE_SLOW_REP_01", action="replace")[1]["jobId"]
+            self.assertTrue(slow_rep_entered.wait(5), "slow replace did not start")
+
+            jid_rep_fast = self.submit(t_rep_fast, "FILE_FAST_REP_01", action="flatten")[1]["jobId"]
+            st_rep_fast = self.wait(jid_rep_fast, t_rep_fast, timeout=5)
+            self.assertEqual(st_rep_fast["status"], "done")
+            self.assertFalse(slow_rep_gate.is_set(), "fast job must finish while slow job is still uploading")
+
+            slow_rep_gate.set()
+            self.assertEqual(self.wait(jid_rep_slow, t_rep_slow, timeout=5)["status"], "done")
+            S.drive_replace = orig_replace
+
+            # 3. Failing job also clears token and cleans up its temporary work directory
+            t_fail = tok("u_fail_cleanup")
+            jid_fail = self.submit(t_fail, "FILE_MISSING_999", action="flatten")[1]["jobId"]
+            st_fail = self.wait(jid_fail, t_fail, timeout=5)
+            self.assertEqual(st_fail["status"], "error")
+
+            with S.JOBS_LOCK:
+                for jid in (jid_slow, jid_fast, jid_rep_slow, jid_rep_fast, jid_fail):
+                    self.assertIsNone(S.JOBS[jid]["_token"])
+            self.assertGreaterEqual(len(work_dirs), 5)
+            for d in work_dirs:
+                self.assertFalse(os.path.exists(d), f"temporary work dir was not cleaned up: {d}")
+        finally:
+            S.tempfile.mkdtemp = orig_mkdtemp
+
+    def test_ocr_lock_serializes_concurrent_ocr_pdf_across_workers(self):
+        orig_dl = self._saved["drive_download"]
+        dl_barrier = threading.Barrier(2, timeout=5)
+        state_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+
+        def synced_dl(file_id, token, dest, revision=None):
+            res = orig_dl(file_id, token, dest, revision=revision)
+            dl_barrier.wait()
+            return res
+
+        def counting_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            nonlocal in_flight, max_in_flight
+            with state_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                self.assertTrue(call(self.base, "GET", "/health")[1]["busy"])
+                time.sleep(0.15)
+                return self._fast_ocr(src, work, langs, dpi, psm, overlay, action, prep_info, on_progress)
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+        S.drive_download = synced_dl
+        S.ocr_pdf = counting_ocr
+        self.add("FILE_LOCK_01")
+        self.add("FILE_LOCK_02")
+        t1, t2 = tok("u_lock_1"), tok("u_lock_2")
+        jid1 = self.submit(t1, "FILE_LOCK_01", action="flatten")[1]["jobId"]
+        jid2 = self.submit(t2, "FILE_LOCK_02", action="flatten")[1]["jobId"]
+
+        self.assertEqual(self.wait(jid1, t1, timeout=10)["status"], "done")
+        self.assertEqual(self.wait(jid2, t2, timeout=10)["status"], "done")
+        self.assertEqual(max_in_flight, 1, "OCR_LOCK must limit concurrent ocr_pdf() calls to 1")
+        health = call(self.base, "GET", "/health")[1]
+        self.assertEqual((health["busy"], health["queued"]), (False, 0))
+
+    def test_two_workers_finish_multi_job_batch_faster_than_single_worker(self):
+        orig_dl = self._saved["drive_download"]
+        orig_upload = S.drive_upload
+        state_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        dl_s, ocr_s, up_s = 0.08, 0.10, 0.08
+
+        def timed_dl(file_id, token, dest, revision=None):
+            time.sleep(dl_s)
+            return orig_dl(file_id, token, dest, revision=revision)
+
+        def timed_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
+            nonlocal in_flight, max_in_flight
+            with state_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                time.sleep(ocr_s)
+                return self._fast_ocr(src, work, langs, dpi, psm, overlay, action, prep_info, on_progress)
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+        def timed_upload(name, parents, path, token):
+            time.sleep(up_s)
+            return orig_upload(name, parents, path, token)
+
+        S.drive_download = timed_dl
+        S.ocr_pdf = timed_ocr
+        S.drive_upload = timed_upload
+        try:
+            self.add("FILE_BENCH_01")
+            # 1-worker serial baseline: submit 4 jobs sequentially
+            t0_serial = time.monotonic()
+            for i in range(4):
+                t = tok(f"u_ser_{i}")
+                jid = self.submit(t, "FILE_BENCH_01", action="flatten")[1]["jobId"]
+                self.assertEqual(self.wait(jid, t, timeout=10)["status"], "done")
+            serial_elapsed = time.monotonic() - t0_serial
+
+            # 2-worker bounded pool: submit 4 jobs concurrently
+            t0_pool = time.monotonic()
+            pool_jobs = []
+            for i in range(4):
+                t = tok(f"u_pool_{i}")
+                jid = self.submit(t, "FILE_BENCH_01", action="flatten")[1]["jobId"]
+                pool_jobs.append((jid, t))
+            for jid, t in pool_jobs:
+                self.assertEqual(self.wait(jid, t, timeout=10)["status"], "done")
+            pool_elapsed = time.monotonic() - t0_pool
+
+            self.assertEqual(max_in_flight, 1)
+            self.assertLess(
+                pool_elapsed,
+                serial_elapsed * 0.80,
+                f"expected 2-worker pool ({pool_elapsed:.2f}s) to beat 1-worker serial ({serial_elapsed:.2f}s) by >20%",
+            )
+        finally:
+            S.drive_upload = orig_upload
 
 
 class CheckDimsTests(unittest.TestCase):

@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.11"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.18"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -65,6 +65,19 @@ OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
 THRESHOLDING_METHOD = os.environ.get("OCR_THRESHOLDING_METHOD", "2").strip()  # 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
+OCR_WORKERS_MIN = 1
+OCR_WORKERS_MAX = 4
+
+
+def _parse_ocr_workers(raw, default=2):
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = default
+    return max(OCR_WORKERS_MIN, min(OCR_WORKERS_MAX, n))
+
+
+OCR_WORKERS = _parse_ocr_workers(os.environ.get("OCR_WORKERS", "2"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
@@ -1483,8 +1496,10 @@ def process_job(job):
             raise JobError("no_parents")  # a new file without `parents` would land in the root of My Drive
         src = os.path.join(work, "in.pdf")
         t_dl = time.time()
-        job["bytes_in"] = drive_download(job["_file_id"], token, src)
-        job["download_s"] = round(time.time() - t_dl, 2)
+        bytes_in = drive_download(job["_file_id"], token, src)
+        with JOBS_LOCK:
+            job["bytes_in"] = bytes_in
+            job["download_s"] = round(time.time() - t_dl, 2)
         _set_progress(job, stage="preparing")
         prep = {}
         try:
@@ -1535,15 +1550,17 @@ def process_job(job):
                     drive_revision_pin(job["_file_id"], old_prev, token, False)
                 except JobError:
                     pass
-            job["result_id"] = replaced["id"]
+            result_id = replaced["id"]
         else:
             base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
             created, size_out = drive_upload(base + " (flatten).pdf", parents, out, token)
             if created.get("parents") != parents:
                 raise JobError("created_elsewhere")
-            job["result_id"] = created["id"]
-        job["upload_s"] = round(time.time() - t_up, 2)
-        job["bytes_out"] = size_out
+            result_id = created["id"]
+        with JOBS_LOCK:
+            job["result_id"] = result_id
+            job["upload_s"] = round(time.time() - t_up, 2)
+            job["bytes_out"] = size_out
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1618,7 +1635,9 @@ def start_worker():
     with _WORKERS_LOCK:
         if _WORKERS_STARTED:
             return
-        threading.Thread(target=worker, name="ocr-worker", daemon=True).start()
+        count = _parse_ocr_workers(OCR_WORKERS)
+        for i in range(1, count + 1):
+            threading.Thread(target=worker, name=f"ocr-worker-{i}", daemon=True).start()
         threading.Thread(target=revert_worker, name="revert-worker", daemon=True).start()
         _WORKERS_STARTED = True
 
@@ -2030,7 +2049,7 @@ def main():
     if not ALLOWED_AUD:
         sys.exit("set OCR_ALLOWED_AUD to the add-on project's client ID (the aud field from tokeninfo)")
     langs = get_installed_languages()
-    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX, languages=langs)
+    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX, ocr_workers=OCR_WORKERS, languages=langs)
     start_worker()
     srv = BoundedHTTPServer((HOST, PORT), Handler)
 
