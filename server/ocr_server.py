@@ -26,7 +26,7 @@ live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
 OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
-OCR_GUTTER_BATCH_SIZE (16), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -63,6 +63,7 @@ CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout
 DPI = int(os.environ.get("OCR_DPI", "300"))
 OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per pdftoppm/tesseract chunk
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
+THRESHOLDING_METHOD = os.environ.get("OCR_THRESHOLDING_METHOD", "2").strip()  # 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
@@ -206,6 +207,11 @@ def log(**kw):
 def run(cmd, *, check=False, **kw):
     timeout = kw.pop("timeout", CMD_TIMEOUT)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=check, **kw)
+
+
+def _thresholding_args():
+    """Returns Tesseract CLI flags for the configured binarization method (Sauvola by default)."""
+    return ["-c", f"thresholding_method={THRESHOLDING_METHOD}"] if THRESHOLDING_METHOD in ("0", "1", "2") else []
 
 
 def installed_languages():
@@ -433,7 +439,7 @@ def detect_rotation(src, work, pages):
         base = os.path.join(work, f"osd{n:04d}")
         if run(["pdftoppm", "-r", "150", "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base]).returncode != 0:
             continue
-        r = run(["tesseract", base + ".pgm", "stdout", "--psm", "0"], env=env)
+        r = run(["tesseract", base + ".pgm", "stdout", "--psm", "0", *_thresholding_args()], env=env)
         os.remove(base + ".pgm")
         rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.MULTILINE)
         conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.MULTILINE)
@@ -639,8 +645,9 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 for n in range(start, end + 1):
                     f.write(pgms[n] + "\n")
             t1 = time.time()
-            cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3"]
-            r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env)
+            cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3", *_thresholding_args()]
+            batch_timeout = CMD_TIMEOUT * max(1.0, (end - start + 1) / 4.0)
+            r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env, timeout=batch_timeout)
             if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
                 raise RuntimeError("tesseract failed")
             parts.append(out_base + ".pdf")

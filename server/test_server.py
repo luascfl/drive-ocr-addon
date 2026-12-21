@@ -1164,6 +1164,71 @@ class JobFlow(unittest.TestCase):
             S.page_sizes = orig_sizes
             S.detect_rotation = orig_rot
 
+    def test_sauvola_thresholding_recovers_shadowed_phone_photo_page(self):
+        orig_method = S.THRESHOLDING_METHOD
+        try:
+            S.THRESHOLDING_METHOD = "2"
+            self.assertEqual(S._thresholding_args(), ["-c", "thresholding_method=2"])
+            S.THRESHOLDING_METHOD = ""
+            self.assertEqual(S._thresholding_args(), [])
+            S.THRESHOLDING_METHOD = "9"
+            self.assertEqual(S._thresholding_args(), [])
+
+            # Synthesize a phone-camera-style scan: pure-white borders around gray paper (150) with dark text.
+            # Global Otsu (method 0) splits the white border from gray paper and blanks out the text;
+            # Sauvola (method 2) preserves local contrast and recovers both OCR text and OSD.
+            paper_png = os.path.join(self.tmp, "shadow_paper.png")
+            shadow_jpg = os.path.join(self.tmp, "shadow_page.jpg")
+            shadow_pdf = os.path.join(self.tmp, "shadow_page.pdf")
+            subprocess.run(
+                [
+                    "convert", "-size", "1600x2200", "xc:gray(150)",
+                    "-fill", "gray(25)", "-pointsize", "72", "-gravity", "North",
+                    "-annotate", "+0+260", "Educacao popular e fracasso escolar no Brasil",
+                    "-annotate", "+0+420", "Linha de teste com sombra e margens brancas",
+                    "-annotate", "+0+580", "Segunda frase legivel sobre papel acinzentado",
+                    "-annotate", "+0+740", "Terceira frase para garantir orientacao clara",
+                    paper_png,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "convert", "-size", "2200x2200", "xc:white",
+                    paper_png, "-gravity", "Center", "-composite",
+                    "-quality", "90", shadow_jpg,
+                ],
+                check=True,
+            )
+            subprocess.run(["convert", shadow_jpg, "-density", "300", shadow_pdf], check=True)
+
+            # Confirm the bug reproduction under global Otsu (method 0)
+            otsu_pgm = os.path.join(self.tmp, "shadow_otsu")
+            subprocess.run(
+                ["pdftoppm", "-r", "300", "-gray", "-f", "1", "-l", "1", "-singlefile", shadow_pdf, otsu_pgm],
+                check=True,
+            )
+            otsu_res = subprocess.run(
+                ["tesseract", otsu_pgm + ".pgm", "stdout", "-l", "eng", "--dpi", "300", "--psm", "3", "-c", "thresholding_method=0"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertNotIn("Educacao", otsu_res.stdout)
+
+            # Confirm Sauvola (default method 2) recovers the text via ocr_pdf and keeps OSD working
+            S.THRESHOLDING_METHOD = "2"
+            work = tempfile.mkdtemp(dir=self.tmp)
+            out_pdf, pages, _timings, mode, skipped = S.ocr_pdf(shadow_pdf, work, "eng", 300, action="replace")
+            self.assertEqual((pages, mode, skipped), (1, "overlay", 0))
+            out_text = subprocess.run(["pdftotext", out_pdf, "-"], capture_output=True, text=True, check=True).stdout
+            self.assertIn("Educacao", out_text)
+            self.assertIn("fracasso", out_text)
+            self.assertIn("escolar", out_text)
+
+            osd_work = tempfile.mkdtemp(dir=self.tmp)
+            self.assertEqual(S.detect_rotation(shadow_pdf, osd_work, 1), 0)
+        finally:
+            S.THRESHOLDING_METHOD = orig_method
+
 
 class SlowTokenInfo(BaseHTTPRequestHandler):
     delay = 0.0
