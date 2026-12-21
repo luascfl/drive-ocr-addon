@@ -482,9 +482,12 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
         assert.equal(params.headers.Authorization, 'Bearer ya29.fake-token-for-tests');
         return [200, { id: 'REC_2', name: 'HomeRecovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }];
       }
-      if (url === 'https://ocr.example.test/jobs') {
+      if (url === 'https://ocr.example.test/jobs/batch') {
         const body = JSON.parse(params.payload);
-        return [202, { jobId: 'rec_job_' + body.fileId, fileId: body.fileId }];
+        return [200, {
+          results: body.items.map((it) => ({ fileId: it.fileId, http: 202, status: 'queued', jobId: 'rec_job_' + it.fileId })),
+          queued: body.items.length,
+        }];
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -498,7 +501,7 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
   const card = sandbox.onDriveItemsSelected({ drive: { selectedItems: makeItems(1) } });
   const driveCalls = stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
   assert.equal(driveCalls.length, 1);
-  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(propsStore.get('OCR_PENDING'), undefined);
   assert.ok(allParagraphTexts(card).some((t) => t.includes('OCR started: Recovered.pdf')));
 
@@ -515,8 +518,12 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
 test('onOcrDriveRefresh and onOcrLangChange preserve active queues, and onOcrContinue clears stale buttons on completion', () => {
   const { sandbox, propsStore } = createHarness({
     onFetch(url, params) {
-      if (url === 'https://ocr.example.test/jobs') {
-        return [202, { jobId: 'job_cont_1', fileId: JSON.parse(params.payload).fileId }];
+      if (url === 'https://ocr.example.test/jobs/batch') {
+        const body = JSON.parse(params.payload);
+        return [200, {
+          results: body.items.map((it) => ({ fileId: it.fileId, http: 202, status: 'queued', jobId: 'job_cont_1' })),
+          queued: body.items.length,
+        }];
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -576,9 +583,6 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
         const items = JSON.parse(params.payload).items;
         return [200, { results: items.map((it, i) => ({ fileId: it.fileId, http: 202, jobId: `j_${i}` })), queued: items.length }];
       }
-      if (url.endsWith('/jobs')) {
-        return [202, { jobId: 'j_locked', fileId: JSON.parse(params.payload).fileId }];
-      }
       throw new Error('Unexpected URL: ' + url);
     },
   });
@@ -595,4 +599,302 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
   const texts = allParagraphTexts(card);
   assert.ok(texts.some((t) => t.includes('Started OCR for 1 PDF.')));
   assert.ok(texts.some((t) => t.includes('OCR started: Locked2.pdf')));
+});
+
+test('onDriveItemsSelected batches OCR_PENDING for K=10 PDFs into 1 fetchAll, 1 POST /jobs/batch, and 1 OCR_JOBS write', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(10);
+  let batchPayload = null;
+  const { sandbox, stats, propsStore } = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        batchPayload = JSON.parse(params.payload);
+        const results = batchPayload.items.map((it, idx) => ({
+          fileId: it.fileId,
+          http: 202,
+          status: 'queued',
+          jobId: `pending_job_${idx + 1}`,
+        }));
+        return [200, { results, queued: results.length }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = sandbox.onDriveItemsSelected({ drive: { selectedItems: items } });
+  assert.equal(stats.driveGetCalls, 0);
+  assert.ok(stats.fetchAllCalls <= 1);
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.deepEqual(stats.fetchAllBatchSizes, [10]);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
+  assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
+
+  assert.equal(batchPayload.items.length, 10);
+  const savedJobs = JSON.parse(propsStore.get('OCR_JOBS'));
+  assert.equal(savedJobs.length, 10);
+  assert.equal(savedJobs[0].jobId, 'pending_job_1');
+  assert.equal(savedJobs[9].jobId, 'pending_job_10');
+
+  const paragraphs = allParagraphTexts(card);
+  assert.ok(paragraphs.some((p) => p.includes('OCR started: Doc 1.pdf')));
+  assert.ok(paragraphs.some((p) => p.includes('OCR started: Doc 10.pdf')));
+});
+
+test('onDriveItemsSelected reuses prefetched metadata in buildDriveCard_ on 429/503 failures and skipped items', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(10);
+  const { sandbox, stats, propsStore } = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onDriveFetch(req) {
+      if (req.url.includes('FILE_ID_0001')) {
+        return [200, { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'm1' } }];
+      }
+      return [200, { md5Checksum: 'm0', appProperties: {} }];
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = body.items.map((it, idx) => {
+          if (idx < 2) return { fileId: it.fileId, http: 202, status: 'queued', jobId: `job_${idx + 1}` };
+          if (idx < 5) return { fileId: it.fileId, http: 429, status: 'error', error: 'active_limit', error_details: { active: 2, max_active: 2 } };
+          return { fileId: it.fileId, http: 503, status: 'error', error: 'queue_full' };
+        });
+        return [200, { results, queued: 2 }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = sandbox.onDriveItemsSelected({ drive: { selectedItems: items } });
+  // 1 fetchAll wave total: buildDriveCard_ must reuse prefetched metadata for the 1 skipped + 7 failed items
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.deepEqual(stats.fetchAllBatchSizes, [10]);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
+  assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
+
+  const paragraphs = allParagraphTexts(card);
+  assert.ok(paragraphs.some((p) => p.includes('7 PDFs could not be started: The server queue is full. Try again in a minute.')));
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'decorated');
+  assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
+  assert.equal(rows[1].bottomLabel, 'OCR started');
+  assert.equal(rows[3].bottomLabel, 'Ready');
+});
+
+test('onOcrContinue batches OCR_PENDING for K=10 PDFs into 1 fetchAll, 1 POST /jobs/batch, and 1 OCR_JOBS write', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(10);
+  const { sandbox, stats, propsStore } = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        const results = body.items.map((it, idx) => ({
+          fileId: it.fileId,
+          http: 202,
+          status: 'queued',
+          jobId: `cont_job_${idx + 1}`,
+        }));
+        return [200, { results, queued: results.length }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const resp = sandbox.onOcrContinue({ drive: { selectedItems: items } });
+  assert.equal(stats.driveGetCalls, 0);
+  assert.ok(stats.fetchAllCalls <= 1);
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
+  assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.equal(propsStore.get('OCR_PENDING'), undefined);
+  assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 10);
+  assert.equal(resp.notification.text, 'Started OCR for 10 PDFs.');
+});
+
+test('pending flatten action skips Drive metadata fetches in both onDriveItemsSelected and onOcrContinue', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(10);
+
+  for (const handlerName of ['onDriveItemsSelected', 'onOcrContinue']) {
+    const { sandbox, stats, propsStore } = createHarness({
+      Date: FakeDate,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'flatten', lang: 'por', t: now }),
+      },
+      onFetch(url, params) {
+        if (url.endsWith('/jobs/batch')) {
+          const body = JSON.parse(params.payload);
+          assert.equal(body.items.length, 10);
+          assert.ok(body.items.every((it) => it.action === 'flatten'));
+          return [200, {
+            results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, status: 'queued', jobId: `flat_${idx + 1}` })),
+            queued: 10,
+          }];
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    sandbox[handlerName]({ drive: { selectedItems: items } });
+    assert.equal(stats.fetchAllCalls, 0, `${handlerName} should skip Drive metadata fetch for flatten`);
+    assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+    assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
+    assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+    assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 10);
+  }
+});
+
+test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(4);
+
+  const h429 = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        return [200, {
+          results: body.items.map((it, idx) => (
+            idx < 2
+              ? { fileId: it.fileId, http: 202, status: 'queued', jobId: `q_${idx + 1}` }
+              : { fileId: it.fileId, http: 429, status: 'error', error: 'active_limit', error_details: { active: 2, max_active: 2 } }
+          )),
+          queued: 2,
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const resp429 = h429.sandbox.onOcrContinue({ drive: { selectedItems: items } });
+  assert.equal(h429.stats.fetchAllCalls, 1);
+  assert.equal(h429.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(h429.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.equal(
+    resp429.notification.text,
+    'Started OCR for 2 PDFs. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.).'
+  );
+
+  const h503 = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [503, { error: 'queue_full' }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const resp503 = h503.sandbox.onOcrContinue({ drive: { selectedItems: items } });
+  assert.equal(h503.stats.fetchAllCalls, 1);
+  assert.equal(h503.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
+  assert.equal(h503.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 0);
+  assert.equal(resp503.notification.text, '4 failed (The server queue is full. Try again in a minute.).');
+});
+
+test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes OCR_JOBS once', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(10);
+
+  for (const [handlerName, failCode, failBody] of [
+    ['onDriveItemsSelected', 429, { error: 'active_limit', error_details: { active: 2, max_active: 2 } }],
+    ['onOcrContinue', 503, { error: 'queue_full' }],
+  ]) {
+    let serialCount = 0;
+    const { sandbox, stats, propsStore } = createHarness({
+      Date: FakeDate,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+        serialCount++;
+        if (serialCount <= 2) return [202, { jobId: `fallback_${serialCount}` }];
+        return [failCode, failBody];
+      },
+    });
+
+    const res = sandbox[handlerName]({ drive: { selectedItems: items } });
+    // 1 batch attempt (404) + 2 accepted + 1 early-stop failure = 4 total submit calls (not 11)
+    assert.equal(stats.fetchCalls.length, 4);
+    assert.equal(stats.fetchAllCalls, 1);
+    assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+    assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
+    if (handlerName === 'onDriveItemsSelected') {
+      assert.ok(allParagraphTexts(res).some((p) => p.includes('8 PDFs could not be started:')));
+    } else {
+      assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 8 failed (The server queue is full. Try again in a minute.).');
+    }
+  }
+});
+
+test('pending handlers preserve already-accepted jobs and clear OCR_PENDING on HTTP 401 re-authorization', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const items = makeItems(5);
+
+  // Direct 401 on /jobs/batch in onDriveItemsSelected
+  const hDirect = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [401, { error: 'unauthorized' }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const reauthCard = hDirect.sandbox.onDriveItemsSelected({ drive: { selectedItems: items } });
+  assert.equal(hDirect.propsStore.get('OCR_PENDING'), undefined);
+  assert.equal(reauthCard.header.title, 'Re-authorization required');
+  assert.ok(allParagraphTexts(reauthCard).some((p) => p.includes('authorization for OCR for Drive has expired')));
+
+  // 404 fallback accepts 2 jobs then hits 401 in onOcrContinue -> preserves the 2 accepted jobs & clears OCR_PENDING
+  let serialCount = 0;
+  const hFallback = createHarness({
+    Date: FakeDate,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: items.map((it) => it.id), action: 'replace', lang: 'por+eng', t: now }),
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+      serialCount++;
+      if (serialCount <= 2) return [202, { jobId: `pre_401_${serialCount}` }];
+      return [401, { error: 'unauthorized' }];
+    },
+  });
+  const contResp = hFallback.sandbox.onOcrContinue({ drive: { selectedItems: items } });
+  assert.equal(hFallback.stats.fetchCalls.length, 4);
+  assert.equal(hFallback.propsStore.get('OCR_PENDING'), undefined);
+  assert.equal(hFallback.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.deepEqual(
+    JSON.parse(hFallback.propsStore.get('OCR_JOBS')).map((j) => j.jobId),
+    ['pre_401_1', 'pre_401_2']
+  );
+  assert.ok(contResp.navigation && contResp.navigation.pushCard);
+  assert.equal(contResp.navigation.pushCard.header.title, 'Re-authorization required');
+  assert.ok(allParagraphTexts(contResp.navigation.pushCard).some((p) => p.includes('authorization for OCR for Drive has expired')));
 });
