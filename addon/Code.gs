@@ -22,7 +22,7 @@
  * a placeholder replaced locally when the code is pasted into the editor; the repository does not hold the real value.
  */
 var OCR_URL = '__OCR_URL__';
-var OCR_VERSION = '0.1.9';
+var OCR_VERSION = '0.1.11';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var PROP_LANG = 'OCR_LANG';
@@ -1262,6 +1262,7 @@ function cacheTerminalJob_(job, st) {
   if (st.pages !== undefined) job.pages = st.pages;
   if (st.rotated) job.rotated = st.rotated;
   if (st.split) job.split = st.split;
+  if (st.upgraded) job.upgraded = st.upgraded;
   if (st.run_s !== undefined) job.run_s = st.run_s;
   if (st.result_id) job.result_id = st.result_id;
   job.finishedAt = Date.now();
@@ -1311,6 +1312,7 @@ function formatRecentJobHtml_(job) {
     if (action === 'replace') {
       if (job.rotated) meta.push('rotated ' + job.rotated + '\u00b0');
       if (job.split) meta.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
+      if (job.upgraded) meta.push(job.upgraded + (job.upgraded === 1 ? ' page improved' : ' pages improved'));
     }
     lines.push(escapeHtml_(doneLabel));
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));

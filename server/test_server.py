@@ -1164,6 +1164,257 @@ class JobFlow(unittest.TestCase):
             S.page_sizes = orig_sizes
             S.detect_rotation = orig_rot
 
+    def test_sauvola_thresholding_recovers_shadowed_phone_photo_page(self):
+        orig_method = S.THRESHOLDING_METHOD
+        try:
+            S.THRESHOLDING_METHOD = "2"
+            self.assertEqual(S._thresholding_args(), ["-c", "thresholding_method=2"])
+            S.THRESHOLDING_METHOD = ""
+            self.assertEqual(S._thresholding_args(), [])
+            S.THRESHOLDING_METHOD = "9"
+            self.assertEqual(S._thresholding_args(), [])
+
+            # Synthesize a phone-camera-style scan: pure-white borders around gray paper (150) with dark text.
+            # Global Otsu (method 0) splits the white border from gray paper and blanks out the text;
+            # Sauvola (method 2) preserves local contrast and recovers both OCR text and OSD.
+            paper_png = os.path.join(self.tmp, "shadow_paper.png")
+            shadow_jpg = os.path.join(self.tmp, "shadow_page.jpg")
+            shadow_pdf = os.path.join(self.tmp, "shadow_page.pdf")
+            subprocess.run(
+                [
+                    "convert", "-size", "1600x2200", "xc:gray(150)",
+                    "-fill", "gray(25)", "-pointsize", "72", "-gravity", "North",
+                    "-annotate", "+0+260", "Educacao popular e fracasso escolar no Brasil",
+                    "-annotate", "+0+420", "Linha de teste com sombra e margens brancas",
+                    "-annotate", "+0+580", "Segunda frase legivel sobre papel acinzentado",
+                    "-annotate", "+0+740", "Terceira frase para garantir orientacao clara",
+                    paper_png,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "convert", "-size", "2200x2200", "xc:white",
+                    paper_png, "-gravity", "Center", "-composite",
+                    "-quality", "90", shadow_jpg,
+                ],
+                check=True,
+            )
+            subprocess.run(["convert", shadow_jpg, "-density", "300", shadow_pdf], check=True)
+
+            # Confirm the bug reproduction under global Otsu (method 0)
+            otsu_pgm = os.path.join(self.tmp, "shadow_otsu")
+            subprocess.run(
+                ["pdftoppm", "-r", "300", "-gray", "-f", "1", "-l", "1", "-singlefile", shadow_pdf, otsu_pgm],
+                check=True,
+            )
+            otsu_res = subprocess.run(
+                ["tesseract", otsu_pgm + ".pgm", "stdout", "-l", "eng", "--dpi", "300", "--psm", "3", "-c", "thresholding_method=0"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertNotIn("Educacao", otsu_res.stdout)
+
+            # Confirm Sauvola (default method 2) recovers the text via ocr_pdf and keeps OSD working
+            S.THRESHOLDING_METHOD = "2"
+            work = tempfile.mkdtemp(dir=self.tmp)
+            out_pdf, pages, _timings, mode, skipped = S.ocr_pdf(shadow_pdf, work, "eng", 300, action="replace")
+            self.assertEqual((pages, mode, skipped), (1, "overlay", 0))
+            out_text = subprocess.run(["pdftotext", out_pdf, "-"], capture_output=True, text=True, check=True).stdout
+            self.assertIn("Educacao", out_text)
+            self.assertIn("fracasso", out_text)
+            self.assertIn("escolar", out_text)
+
+            osd_work = tempfile.mkdtemp(dir=self.tmp)
+            self.assertEqual(S.detect_rotation(shadow_pdf, osd_work, 1), 0)
+        finally:
+            S.THRESHOLDING_METHOD = orig_method
+
+    def test_ocr_quality_helpers(self):
+        good = "Educacao popular e fracasso escolar no Brasil com texto longo e legivel."
+        garbled = "l!1~ @# x9! _^% k0# |l1! ~@# z8* q$% w&* v4# m^&"
+        good_q = S.ocr_text_quality(good)
+        garbled_q = S.ocr_text_quality(garbled)
+        self.assertGreater(good_q["clean_ratio"], 0.90)
+        self.assertLess(garbled_q["clean_ratio"], 0.30)
+        self.assertTrue(S.is_ocr_significantly_better(garbled, good))
+        self.assertFalse(S.is_ocr_significantly_better(good, good))
+        self.assertFalse(S.is_ocr_significantly_better(good, garbled))
+        self.assertTrue(S.is_suspicious_ocr_text(garbled, page_height_pt=200))
+        self.assertFalse(S.is_suspicious_ocr_text("primeira pagina laranja com texto bastante longo", page_height_pt=144))
+        self.assertTrue(S.is_suspicious_ocr_text("short clean line", page_height_pt=792))
+        self.assertTrue(S.is_suspicious_ocr_text("short clean line", page_height_pt=300, doc_median_chars=1200))
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_already_searchable_spread_is_split_without_re_ocr(self):
+        spread = self._spread_pdf(shadow=True, name="searchable_spread_src.pdf")
+        _, searchable_path = self._run_pdf(spread, "ARQUIVO_SPREAD_SRC", action="flatten")
+        with open(searchable_path, "rb") as f:
+            searchable_spread = f.read()
+        # Craft a 1-page searchable landscape spread by overlaying text on the raw spread
+        raw_spread_path = os.path.join(self.tmp, "raw_spread_ov.pdf")
+        with open(raw_spread_path, "wb") as f:
+            f.write(spread)
+        txt_base = os.path.join(self.tmp, "spread_txt")
+        subprocess.run(["pdftoppm", "-r", "150", "-gray", "-f", "1", "-l", "1", "-singlefile", raw_spread_path, txt_base + "_img"], check=True)
+        subprocess.run(
+            ["tesseract", txt_base + "_img.pgm", txt_base, "-l", "eng", "--dpi", "150", "--psm", "3", "-c", "textonly_pdf=1", "pdf"],
+            check=True, capture_output=True,
+        )
+        pre_searchable_path = os.path.join(self.tmp, "pre_searchable_spread.pdf")
+        subprocess.run(["qpdf", raw_spread_path, "--overlay", txt_base + ".pdf", "--", pre_searchable_path], check=True)
+        with open(pre_searchable_path, "rb") as f:
+            pre_searchable_bytes = f.read()
+        self.assertEqual(len(S.pages_with_text(pre_searchable_path, 1)), 1)
+        self.assertTrue(searchable_spread)  # ensure baseline spread was valid
+
+        self.add("ARQUIVO_SEARCHABLE_SPREAD", data=pre_searchable_bytes)
+        t = tok("ana")
+        st = self.wait(self.submit(t, "ARQUIVO_SEARCHABLE_SPREAD")[1]["jobId"], t)
+        self.assertEqual((st["status"], st["split"], st["pages"], st["rotated"]), ("done", 1, 2, 0), st)
+        self.assertEqual(st["skipped"], 1)
+        out_path = os.path.join(self.tmp, "split_searchable_out.pdf")
+        with open(out_path, "wb") as f:
+            f.write(FakeGoogle.files["ARQUIVO_SEARCHABLE_SPREAD"]["data"])
+        left = subprocess.run(["pdftotext", "-f", "1", "-l", "1", out_path, "-"], capture_output=True, text=True, check=True).stdout.lower()
+        right = subprocess.run(["pdftotext", "-f", "2", "-l", "2", out_path, "-"], capture_output=True, text=True, check=True).stdout.lower()
+        self.assertIn("alpha", left)
+        self.assertIn("juliet", right)
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_already_searchable_sideways_pdf_is_rotated_upright(self):
+        upright_png = os.path.join(self.tmp, "upright_rot.png")
+        sideways_png = os.path.join(self.tmp, "sideways_rot.png")
+        lines = [
+            "alpha bravo charlie delta echo foxtrot",
+            "golf hotel india juliet kilo lima mike",
+            "november oscar papa quebec romeo sierra",
+            "tango uniform victor whiskey xray yankee",
+            "zulu first second third fourth fifth",
+            "sixth seventh eighth ninth tenth line",
+        ]
+        subprocess.run(
+            ["convert", "-size", "1200x1000", "xc:white", "-font", "DejaVu-Sans", "-pointsize", "42", "-fill", "black",
+             "-gravity", "NorthWest", "-annotate", "+60+80", "\n".join(lines), upright_png],
+            check=True,
+        )
+        subprocess.run(["convert", upright_png, "-rotate", "90", sideways_png], check=True)
+        sideways_pdf = os.path.join(self.tmp, "sideways_src.pdf")
+        subprocess.run(["convert", sideways_png, "-units", "PixelsPerInch", "-density", "150", sideways_pdf], check=True)
+        # Rotate upright temporarily to embed a valid OCR text layer, then store sideways with /Rotate? Wait:
+        # emulate a sideways scan that already has OCR embedded in its rotated orientation.
+        txt_base = os.path.join(self.tmp, "sideways_txt")
+        subprocess.run(
+            ["tesseract", upright_png, txt_base, "-l", "eng", "--dpi", "150", "--psm", "3", "-c", "textonly_pdf=1", "pdf"],
+            check=True, capture_output=True,
+        )
+        upright_pdf = os.path.join(self.tmp, "upright_src.pdf")
+        subprocess.run(["convert", upright_png, "-units", "PixelsPerInch", "-density", "150", upright_pdf], check=True)
+        upright_ocr = os.path.join(self.tmp, "upright_ocr.pdf")
+        subprocess.run(["qpdf", upright_pdf, "--overlay", txt_base + ".pdf", "--", upright_ocr], check=True)
+        sideways_ocr = os.path.join(self.tmp, "sideways_ocr.pdf")
+        subprocess.run(["qpdf", "--rotate=+90", upright_ocr, "--", sideways_ocr], check=True)
+        with open(sideways_ocr, "rb") as f:
+            data = f.read()
+
+        self.add("ARQUIVO_SEARCHABLE_ROT", data=data)
+        t = tok("ana")
+        st = self.wait(self.submit(t, "ARQUIVO_SEARCHABLE_ROT")[1]["jobId"], t)
+        self.assertEqual((st["status"], st["rotated"], st["split"], st["pages"]), ("done", 270, 0, 1), st)
+        self.assertEqual(st["skipped"], 1)
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_significantly_worse_existing_ocr_is_replaced_losslessly(self):
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        png = os.path.join(self.tmp, "upgrade_scan.png")
+        scan_pdf = os.path.join(self.tmp, "upgrade_scan.pdf")
+        subprocess.run(
+            ["convert", "-size", "1400x450", "xc:white", "-font", "DejaVu-Sans", "-pointsize", "48", "-fill", "black",
+             "-annotate", "+40+180", "primeira pagina laranja com texto muito limpo",
+             "-annotate", "+40+280", "segunda linha com palavras corretas e legiveis",
+             png],
+            check=True,
+        )
+        subprocess.run(["convert", png, "-units", "PixelsPerInch", "-density", "150", scan_pdf], check=True)
+
+        # Attach a garbled invisible OCR layer (Tr 3) over the crisp image
+        reader = PdfReader(scan_pdf)
+        writer = PdfWriter()
+        writer.append(reader)
+        page = writer.pages[0]
+        res = page["/Resources"].get_object()
+        fonts = res.get("/Font").get_object() if "/Font" in res else DictionaryObject()
+        font_obj = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        fonts[NameObject("/F9")] = writer._add_object(font_obj)
+        res[NameObject("/Font")] = fonts
+        garbled = "l!1~ @# x9! _^% k0# |l1! ~@# z8* q$% w&* v4#"
+        overlay_stream = DecodedStreamObject()
+        overlay_stream.set_data(f"q BT 3 Tr /F9 12 Tf 20 20 Td ({garbled}) Tj ET Q\n".encode("latin-1"))
+        orig_contents = page.raw_get("/Contents")
+        if not hasattr(orig_contents, "idnum"):
+            orig_contents = writer._add_object(orig_contents)
+        from pypdf.generic import ArrayObject
+        page[NameObject("/Contents")] = ArrayObject([orig_contents, writer._add_object(overlay_stream)])
+        bad_pdf = os.path.join(self.tmp, "upgrade_bad.pdf")
+        with open(bad_pdf, "wb") as f:
+            writer.write(f)
+
+        self.assertEqual(S.inspect_replaceable_ocr_pages(bad_pdf, {1}), {1})
+        before_text = subprocess.run(["pdftotext", bad_pdf, "-"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("l!1~", before_text)
+
+        with open(bad_pdf, "rb") as f:
+            data = f.read()
+        self.add("ARQUIVO_UPGRADE_OCR", data=data)
+        t = tok("ana")
+        st = self.wait(self.submit(t, "ARQUIVO_UPGRADE_OCR")[1]["jobId"], t)
+        self.assertEqual((st["status"], st["upgraded"], st["skipped"], st["pages"]), ("done", 1, 0, 1), st)
+
+        out_path = os.path.join(self.tmp, "upgrade_out.pdf")
+        with open(out_path, "wb") as f:
+            f.write(FakeGoogle.files["ARQUIVO_UPGRADE_OCR"]["data"])
+        after_text = subprocess.run(["pdftotext", out_path, "-"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("primeira", after_text)
+        self.assertIn("laranja", after_text)
+        self.assertIn("legiveis", after_text)
+        self.assertNotIn("l!1~", after_text)
+        imgs = subprocess.run(["pdfimages", "-list", out_path], capture_output=True, text=True, check=True).stdout.strip().splitlines()
+        self.assertGreaterEqual(len(imgs) - 2, 1)
+
+    def test_born_digital_pdf_is_never_stripped_or_re_ocrd(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        font_obj = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font_obj)}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 14 Tf 72 700 Td (Short visible born-digital text only.) Tj ET\n")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        digital_pdf = os.path.join(self.tmp, "born_digital.pdf")
+        with open(digital_pdf, "wb") as f:
+            writer.write(f)
+
+        self.assertEqual(S.inspect_replaceable_ocr_pages(digital_pdf, {1}), set())
+        with open(digital_pdf, "rb") as f:
+            data = f.read()
+        self.add("ARQUIVO_BORN_DIGITAL", data=data)
+        t = tok("ana")
+        st = self.wait(self.submit(t, "ARQUIVO_BORN_DIGITAL")[1]["jobId"], t)
+        self.assertEqual((st["status"], st["error"]), ("error", "already_searchable"), st)
+
 
 class SlowTokenInfo(BaseHTTPRequestHandler):
     delay = 0.0

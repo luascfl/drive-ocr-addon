@@ -1809,6 +1809,33 @@ test('onOcrLangChange returns a notification ActionResponse for non-empty select
   assert.strictEqual(reset.navigation.op, 'updateCard');
 });
 
+test('formatRecentJobHtml_ displays upgraded page count with singular and plural forms', () => {
+  const h = createHarness();
+  const one = h.ctx.formatRecentJobHtml_({
+    title: 'Scan.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 5,
+    upgraded: 1,
+    run_s: 4.2,
+  });
+  assert.match(one, /1 page improved/);
+
+  const many = h.ctx.formatRecentJobHtml_({
+    title: 'Book.pdf',
+    status: 'done',
+    action: 'replace',
+    pages: 10,
+    rotated: 90,
+    split: 2,
+    upgraded: 3,
+    run_s: 12.0,
+  });
+  assert.match(many, /rotated 90°/);
+  assert.match(many, /2 pages split/);
+  assert.match(many, /3 pages improved/);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
