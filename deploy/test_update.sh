@@ -20,6 +20,14 @@ mkdir -p "$BIN" "$REMOTE_BIN" "$TMP/cache"
 cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$MOCK_LOG"
+if [ -n "${MOCK_HEALTH_FAIL_AFTER_SCP_FILE:-}" ] && [ -f "$MOCK_HEALTH_FAIL_AFTER_SCP_FILE" ] && grep -q '^scp ' "$MOCK_LOG"; then
+  remaining="$(cat "$MOCK_HEALTH_FAIL_AFTER_SCP_FILE")"
+  if [ "$remaining" -gt 0 ]; then
+    printf '%s\n' "$((remaining - 1))" > "$MOCK_HEALTH_FAIL_AFTER_SCP_FILE"
+    echo 'simulated transient 502' >&2
+    exit 22
+  fi
+fi
 cat "$MOCK_HEALTH"
 EOF
 
@@ -286,6 +294,17 @@ grep -Fq ' -W %h:%p ubuntu@100.88.159.110' "$TMP/log"
 grep -Fq 'test@10.0.1.252' "$TMP/log"
 grep -Fq 'scp ' "$TMP/log"
 ! grep -Fq 'test@127.0.0.1' "$TMP/log"
+
+# 5c. Post-restart health check retries transient 502 errors while the server binds its port
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf 'VERSION = "0.1.2"\n' > "$TMP/installed.py"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+printf '2\n' > "$TMP/health_fail_count"
+OUTPUT="$(OCR_HEALTH_RETRY_SLEEP=0 MOCK_HEALTH_FAIL_AFTER_SCP_FILE="$TMP/health_fail_count" run)"
+grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
+[ "$(cat "$TMP/health_fail_count")" = "0" ]
+[ "$(grep -c '^curl ' "$TMP/log")" = "4" ]  # 1 pre-deploy + 2 transient failures + 1 healthy retry
 
 # 6. Mismatched add-on version refusal
 : > "$TMP/log"

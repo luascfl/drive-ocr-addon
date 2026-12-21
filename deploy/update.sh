@@ -235,7 +235,19 @@ if [ "$REMOTE_RC" -ne 0 ]; then
   exit "$REMOTE_RC"
 fi
 
-STATUS="$(health)" || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
+HEALTH_RETRY_ATTEMPTS="${OCR_HEALTH_RETRY_ATTEMPTS:-10}"
+HEALTH_RETRY_SLEEP="${OCR_HEALTH_RETRY_SLEEP:-1}"
+STATUS=""
+for attempt in $(seq 1 "$HEALTH_RETRY_ATTEMPTS"); do
+  if STATUS="$(health)"; then
+    break
+  fi
+  STATUS=""
+  if [ "$attempt" -lt "$HEALTH_RETRY_ATTEMPTS" ]; then
+    sleep "$HEALTH_RETRY_SLEEP"
+  fi
+done
+[ -n "$STATUS" ] || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
 [ "$REMOTE_VERSION" = "$VERSION" ] || { echo "deployed server reports version '$REMOTE_VERSION', expected '$VERSION'" >&2; exit 1; }
 [ "$BUSY" = false ] && [ "$QUEUED" = 0 ] || { echo "unexpected post-deploy health: $STATUS" >&2; exit 1; }
