@@ -1047,42 +1047,71 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 }
 
 /**
+ * Drains a loaded pending permission queue against the current selected items:
+ * starts eligible permitted PDFs, retains still-ungranted PDFs, persists or clears PROP_PENDING,
+ * and stops immediately on an auth error.
+ */
+function drainPendingPermissions_(pending, items) {
+  var itemsById = {};
+  (items || []).forEach(function (it) { if (it && it.id) itemsById[it.id] = it; });
+  var activeFiles = activeFileActions_(loadJobs_());
+  var startedIds = {};
+  var startedMessages = [];
+  var remaining = [];
+  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
+  var authFailed = false;
+  pending.ids.forEach(function (id) {
+    if (authFailed) return;
+    var it = itemsById[id];
+    var decision = actionEligibility_(classifyItem_(it, activeFiles, startedIds), pending.action);
+    if (decision === 'run') {
+      try {
+        startedMessages.push(startJob_(it, pending.action, pending.lang));
+        startedIds[it.id] = pending.action;
+        counts.started++;
+      } catch (err) {
+        if (err && err.isAuthError) { authFailed = true; return; }
+        var errMsg = String((err && err.message) || err).slice(0, 140);
+        startedMessages.push(errMsg);
+        counts.failed++;
+        counts.lastError = errMsg;
+      }
+    } else if (decision === 'need_access') {
+      remaining.push(id);
+    } else {
+      counts.skipped++;
+    }
+  });
+  if (remaining.length && !authFailed) savePending_(remaining, pending.action, pending.lang);
+  else clearPending_();
+  return {
+    startedIds: startedIds,
+    startedMessages: startedMessages,
+    remaining: remaining,
+    counts: counts,
+    authFailed: authFailed
+  };
+}
+
+/**
  * Contextual card. If a permission queue is active and Drive now says we have access to a queued PDF, the job starts
  * here right after the user clicked Allow, and a Continue button guides the user through any remaining queued PDFs.
  */
 function onDriveItemsSelected(e) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
   var items = allItems.slice(0, MAX_SELECTION);
-  var itemsById = {};
-  items.forEach(function (it) { itemsById[it.id] = it; });
   var pending = loadPending_();
   var pendingAction = pending ? pending.action : 'replace';
   var startedIds = {};
   var startedMessages = [];
   var remainingQueue = [];
-  var authFailed = false;
   if (pending) {
-    var activeFiles = activeFileActions_(loadJobs_());
-    pending.ids.forEach(function (id) {
-      if (authFailed) return;
-      var it = itemsById[id];
-      var decision = actionEligibility_(classifyItem_(it, activeFiles, startedIds), pending.action);
-      if (decision === 'run') {
-        try {
-          startedMessages.push(startJob_(it, pending.action, pending.lang));
-          startedIds[it.id] = pending.action;
-        } catch (err) {
-          if (err && err.isAuthError) { authFailed = true; return; }
-          startedMessages.push(String((err && err.message) || err).slice(0, 140));
-        }
-      } else if (decision === 'need_access') {
-        remainingQueue.push(id);
-      }
-    });
-    if (remainingQueue.length && !authFailed) savePending_(remainingQueue, pending.action, pending.lang);
-    else clearPending_();
+    var drained = drainPendingPermissions_(pending, items);
+    if (drained.authFailed) return buildReauthCard_();
+    startedIds = drained.startedIds;
+    startedMessages = drained.startedMessages;
+    remainingQueue = drained.remaining;
   }
-  if (authFailed) return buildReauthCard_();
   return buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction);
 }
 
@@ -1172,45 +1201,16 @@ function onOcrContinue(e) {
   if (!pending || !pending.ids.length) return notify_('No pending permission requests.');
 
   var items = ((e && e.drive && e.drive.selectedItems) || []).slice(0, MAX_SELECTION);
-  var itemsById = {};
-  items.forEach(function (it) { itemsById[it.id] = it; });
-
-  var activeFiles = activeFileActions_(loadJobs_());
-  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
-  var remaining = [];
-  var authFailed = false;
-  pending.ids.forEach(function (id) {
-    if (authFailed) return;
-    var it = itemsById[id];
-    var decision = actionEligibility_(classifyItem_(it, activeFiles), pending.action);
-    if (decision === 'run') {
-      try {
-        startJob_(it, pending.action, pending.lang);
-        counts.started++;
-      } catch (err) {
-        if (err && err.isAuthError) { authFailed = true; return; }
-        counts.failed++;
-        counts.lastError = String((err && err.message) || err).slice(0, 140);
-      }
-    } else if (decision === 'need_access') {
-      remaining.push(id);
-    } else {
-      counts.skipped++;
-    }
-  });
-
-  if (authFailed) {
-    clearPending_();
+  var drained = drainPendingPermissions_(pending, items);
+  if (drained.authFailed) {
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
       .build();
   }
-  if (remaining.length) {
-    savePending_(remaining, pending.action, pending.lang);
-    return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(remaining[0]).build();
+  if (drained.remaining.length) {
+    return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(drained.remaining[0]).build();
   }
-  clearPending_();
-  return notify_(formatBatchSummary_(pending.action, counts));
+  return notify_(formatBatchSummary_(pending.action, drained.counts));
 }
 
 /** Clears the pending permission queue and refreshes the contextual card. */

@@ -1122,6 +1122,110 @@ test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules 
   assert.equal(contRes.notification.text, '1 skipped.');
 });
 
+test('drainPendingPermissions_ and onOcrContinue skip duplicate IDs via startedIds and preserve PROP_PENDING updates', () => {
+  // Direct helper test with duplicate IDs in pending.ids
+  const hDirect = createHarness();
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', false),
+  ];
+  const drained = hDirect.ctx.drainPendingPermissions_(
+    { ids: ['f1', 'f1', 'f2'], action: 'replace', lang: 'por+eng', t: 1700000000000 },
+    sel
+  );
+  const directJobs = hDirect.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(directJobs.length, 1, 'duplicate ID must only start once via startedIds');
+  assert.equal(JSON.parse(directJobs[0].params.payload).fileId, 'f1');
+  assert.equal(drained.startedIds.f1, 'replace');
+  assert.equal(drained.startedMessages.length, 1);
+  assert.deepEqual(Array.from(drained.remaining), ['f2']);
+  assert.equal(drained.counts.started, 1);
+  assert.equal(drained.counts.skipped, 1);
+  assert.equal(drained.counts.failed, 0);
+  assert.equal(drained.authFailed, false);
+  const savedDirect = JSON.parse(hDirect.propsStore.OCR_PENDING);
+  assert.deepEqual(savedDirect.ids, ['f2']);
+  assert.equal(savedDirect.action, 'replace');
+  assert.equal(savedDirect.lang, 'por+eng');
+
+  // onOcrContinue with duplicate IDs returned from loadPending_ skips the duplicate via startedIds
+  const hCont = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f1', 'f2'], action: 'flatten', lang: 'eng', t: 1700000000000 }),
+    },
+  });
+  hCont.ctx.loadPending_ = () => ({ ids: ['f1', 'f1', 'f2'], action: 'flatten', lang: 'eng', t: 1700000000000 });
+  const contRes = hCont.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  const contJobs = hCont.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(contJobs.length, 1, 'onOcrContinue must not start duplicate IDs twice');
+  assert.equal(JSON.parse(contJobs[0].params.payload).fileId, 'f1');
+  assert.equal(contRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(contRes.requestedFileScopes, ['f2']);
+  const savedCont = JSON.parse(hCont.propsStore.OCR_PENDING);
+  assert.deepEqual(savedCont.ids, ['f2']);
+  assert.equal(savedCont.action, 'flatten');
+  assert.equal(savedCont.lang, 'eng');
+});
+
+test('onOcrContinue and onDriveItemsSelected stop on auth error, clear PROP_PENDING, and show reauth card', () => {
+  const makeAuthErrorHarness = () => createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f1', 'f2', 'f3'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode() { return 401; },
+          getContentText() { return JSON.stringify({ error: 'unauthorized' }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const sel = [
+    pdfItem('f1', 'One.pdf', true),
+    pdfItem('f2', 'Two.pdf', true),
+    pdfItem('f3', 'Three.pdf', false),
+  ];
+
+  // onOcrContinue stops after first 401, clears PROP_PENDING, and pushes reauth card
+  const hCont = makeAuthErrorHarness();
+  const contRes = hCont.ctx.onOcrContinue({ drive: { selectedItems: sel } });
+  const contJobs = hCont.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(contJobs.length, 1, 'must stop launching further jobs immediately on auth error');
+  assert.equal(hCont.propsStore.OCR_PENDING, undefined, 'must clear PROP_PENDING before showing reauth card');
+  assert.equal(contRes.type, 'ActionResponse');
+  assert.equal(contRes.navigation.op, 'pushCard');
+  assert.equal(contRes.navigation.card.header.title, 'Re-authorization required');
+
+  // onDriveItemsSelected stops after first 401, clears PROP_PENDING, and returns reauth card
+  const hSel = makeAuthErrorHarness();
+  const selCard = hSel.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+  const selJobs = hSel.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(selJobs.length, 1, 'must stop launching further jobs immediately on auth error');
+  assert.equal(hSel.propsStore.OCR_PENDING, undefined, 'must clear PROP_PENDING before showing reauth card');
+  assert.equal(selCard.header.title, 'Re-authorization required');
+});
+
+test('onOcrContinue truncates non-auth errors to 140 characters and clears PROP_PENDING when queue empties', () => {
+  const longError = 'X'.repeat(200);
+  const h = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f1'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        throw new Error(longError);
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const res = h.ctx.onOcrContinue({ drive: { selectedItems: [pdfItem('f1', 'One.pdf', true)] } });
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+  assert.equal(res.type, 'ActionResponse');
+  assert.equal(res.notification.text, '1 failed (' + 'X'.repeat(140) + ').');
+});
+
 test('Drive card reconciles finished and expired jobs on load, updating PROP_JOBS and unlocking actions', () => {
   const h = createHarness({
     initialProps: {
