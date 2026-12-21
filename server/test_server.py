@@ -1028,9 +1028,9 @@ class JobFlow(unittest.TestCase):
             return e.code, json.loads(e.read() or b"{}")
 
     def _assert_busy_released(self):
-        acquired = S.BUSY.acquire(timeout=2)
-        self.assertTrue(acquired, "BUSY semaphore was not released")
-        S.BUSY.release()
+        acquired = S.OCR_LOCK.acquire(timeout=2)
+        self.assertTrue(acquired, "OCR_LOCK semaphore was not released")
+        S.OCR_LOCK.release()
         self.assertEqual(call(self.base, "GET", "/health")[1]["busy"], False)
 
     def test_oversized_page_is_rejected_before_pdftoppm_on_process_and_jobs(self):
@@ -1134,7 +1134,7 @@ class JobFlow(unittest.TestCase):
             S.run = orig_run
             S.CMD_TIMEOUT = orig_timeout
 
-        # BUSY is released and normal processing works again
+        # OCR_LOCK is released and normal processing works again
         code, _ = self._post_process(self.pdf_bytes)
         self.assertEqual(code, 200)
 
@@ -2009,7 +2009,7 @@ class StreamingIO(unittest.TestCase):
             self.assertEqual(r.headers.get("X-OCR-Pages"), "3")
             self.assertIsNotNone(r.headers.get("X-OCR-Seconds"))
             got = r.read()
-        with S.BUSY:
+        with S.OCR_LOCK:
             pass
         self.assertEqual(got, payload)
         ok_logs = [l for l in logs if l.get("ev") == "ok"]
@@ -2074,7 +2074,7 @@ class StreamingIO(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=30) as r:
                 while chunk := r.read(65536):
                     received += len(chunk)
-            with S.BUSY:
+            with S.OCR_LOCK:
                 pass
             self.assertEqual(received, 6 * 1024 * 1024)
 
