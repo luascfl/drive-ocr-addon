@@ -4181,6 +4181,111 @@ class BatchJobApiTests(unittest.TestCase):
         for secret in (ana, "ARQUIVO_SECRET_99", "perm_ana", "ana"):
             self.assertNotIn(secret, log_dump)
 
+    def _call_with_headers(self, path, body, token):
+        req = urllib.request.Request(
+            self.base + path,
+            method="POST",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + token},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, json.loads(r.read() or b"{}"), dict(r.headers.items())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}"), dict(e.headers.items())
+
+    def test_single_and_batch_validation_and_normalization_parity(self):
+        ana = tok("ana")
+        # Missing fileId / non-dict payloads keep endpoint-specific error messages
+        for bad_item in ("not_a_dict", {}):
+            c_single, b_single = call(self.base, "POST", "/jobs", bad_item, token=ana)
+            c_batch, b_batch = call(self.base, "POST", "/jobs/batch", {"items": [bad_item]}, token=ana)
+            self.assertEqual((c_single, b_single), (400, {"error": "invalid JSON: fileId is required"}))
+            self.assertEqual((c_batch, b_batch), (400, {"error": "invalid item: fileId is required"}))
+
+        # Shared validation rules return identical 400 error strings
+        cases = [
+            ({"fileId": 12345}, "invalid fileId"),
+            ({"fileId": "../bad"}, "invalid fileId"),
+            ({"fileId": "ARQUIVO_0001", "lang": "../x"}, "invalid lang or psm"),
+            ({"fileId": "ARQUIVO_0001", "psm": 99}, "invalid lang or psm"),
+            ({"fileId": "ARQUIVO_0001", "lang": "fra"}, "unsupported language"),
+            ({"fileId": "ARQUIVO_0001", "action": "delete"}, "invalid action: use replace, flatten or revert"),
+        ]
+        for payload, expected_err in cases:
+            with self.subTest(payload=payload):
+                c_single, b_single = call(self.base, "POST", "/jobs", payload, token=ana)
+                c_batch, b_batch = call(self.base, "POST", "/jobs/batch", {"items": [payload]}, token=ana)
+                self.assertEqual((c_single, b_single), (400, {"error": expected_err}))
+                self.assertEqual((c_batch, b_batch), (400, {"error": expected_err}))
+
+        # Normalization parity: defaults, lang whitespace -> '+', psm int -> str
+        S.USER_ACTIVE_MAX = 10
+        S.QUEUE_MAX = 10
+        S.QUEUE = S.queue.Queue(maxsize=10)
+        norm_payloads = [
+            {"fileId": "ARQUIVO_NORM_01"},
+            {"fileId": "ARQUIVO_NORM_02", "lang": "por eng", "psm": 6, "action": "flatten"},
+        ]
+        expected_fields = [
+            ("por+eng", None, "replace"),
+            ("por+eng", "6", "flatten"),
+        ]
+        for payload, expected in zip(norm_payloads, expected_fields, strict=True):
+            c_s, b_s = call(self.base, "POST", "/jobs", payload, token=ana)
+            c_b, b_b = call(self.base, "POST", "/jobs/batch", {"items": [payload]}, token=ana)
+            self.assertEqual(c_s, 202)
+            self.assertEqual(c_b, 200)
+            self.assertEqual(b_b["results"][0]["http"], 202)
+            with S.JOBS_LOCK:
+                j_s = S.JOBS[b_s["jobId"]]
+                j_b = S.JOBS[b_b["results"][0]["jobId"]]
+            self.assertEqual((j_s["lang"], j_s["psm"], j_s["action"]), expected)
+            self.assertEqual((j_b["lang"], j_b["psm"], j_b["action"]), expected)
+
+    def test_single_and_batch_quota_429_and_retry_after_parity(self):
+        ana = tok("ana")
+        # 1. Active limit parity (USER_ACTIVE_MAX = 2)
+        for i in range(2):
+            c, _ = call(self.base, "POST", "/jobs", {"fileId": f"ARQUIVO_ACT_{i:02d}"}, token=ana)
+            self.assertEqual(c, 202)
+
+        c_s, b_s, h_s = self._call_with_headers("/jobs", {"fileId": "ARQUIVO_ACT_99"}, token=ana)
+        c_b, b_b, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_ACT_99"}]}, token=ana)
+        self.assertEqual(c_s, 429)
+        self.assertEqual(h_s.get("Retry-After"), "60")
+        self.assertEqual(b_s, {"error": "active_limit", "error_details": {"active": 2, "max_active": 2}})
+        self.assertEqual(c_b, 200)
+        self.assertEqual(b_b["results"][0], {
+            "fileId": "ARQUIVO_ACT_99",
+            "http": 429,
+            "status": "error",
+            "error": "usage limit reached, try again later",
+            "error_code": "active_limit",
+            "error_details": {"active": 2, "max_active": 2},
+        })
+
+        # 2. Daily limit parity (clear active jobs, cap USER_DAILY_MAX = 2)
+        with S.JOBS_LOCK:
+            for job in S.JOBS.values():
+                job["status"] = "done"
+        S.USER_DAILY_MAX = 2
+
+        c_s2, b_s2, h_s2 = self._call_with_headers("/jobs", {"fileId": "ARQUIVO_DAY_99"}, token=ana)
+        c_b2, b_b2, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_DAY_99"}]}, token=ana)
+        self.assertEqual(c_s2, 429)
+        self.assertEqual(h_s2.get("Retry-After"), "300")
+        self.assertEqual(b_s2, {"error": "daily_limit", "error_details": {"used": 2, "max_daily": 2}})
+        self.assertEqual(c_b2, 200)
+        self.assertEqual(b_b2["results"][0], {
+            "fileId": "ARQUIVO_DAY_99",
+            "http": 429,
+            "status": "error",
+            "error": "usage limit reached, try again later",
+            "error_code": "daily_limit",
+            "error_details": {"used": 2, "max_daily": 2},
+        })
+
 
 if __name__ == "__main__":
     unittest.main()
