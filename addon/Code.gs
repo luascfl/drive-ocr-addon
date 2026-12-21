@@ -914,7 +914,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
           if (latestJob && latestJob.status === 'error') {
             var errInfo = formatJobError_(latestJob.error, latestJob.error_details);
             var errAction = { replace: 'OCR', flatten: 'flatten', revert: 'revert' }[latestJob.action] || 'OCR';
-            note = '<font color="#ba1a1a">Last ' + errAction + ' failed: ' + escapeHtml_(errInfo.title) + '</font>';
+            note = 'Last ' + errAction + ' failed: ' + escapeHtml_(errInfo.title);
           }
         }
       }
@@ -934,7 +934,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 
   if (syncBanner) {
     card.addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('<font color="#ba1a1a"><b>' + escapeHtml_(syncBanner) + '</b></font>'))
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(syncBanner) + '</b>'))
       .addWidget(CardService.newTextButton().setText('Refresh status')
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh'))));
   }
@@ -980,7 +980,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
   if (toStart > 0 && (toStart + activeJobCount) > maxActiveJobs) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(
-      '<font color="#93000a">' + escapeHtml_(formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs)) + '</font>'
+      escapeHtml_(formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs))
     ));
   }
   if (toStart > 0) {
