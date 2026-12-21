@@ -267,7 +267,7 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
   assert.equal(rows[4].text, 'Doc 5.pdf');
   assert.equal(rows[4].bottomLabel, 'OCR done, can be reverted');
 
-  const actionButtons = card.sections[1].widgets.filter((w) => w.type === 'button').map((w) => w.text);
+  const actionButtons = card.sections[2].widgets.filter((w) => w.type === 'button').map((w) => w.text);
   assert.deepEqual(actionButtons, ['Start OCR (8)', 'Revert OCR (2)']);
   assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
 });
@@ -303,7 +303,7 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later.).');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later).');
 });
 
 test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips ungranted PDFs', () => {
@@ -364,7 +364,7 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
   assert.equal(
     resp.notification.text,
-    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.).'
+    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
   );
 });
 
@@ -794,7 +794,7 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
   assert.equal(h429.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
   assert.equal(
     resp429.notification.text,
-    'Started OCR for 2 PDFs. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.).'
+    'Started OCR for 2 PDFs. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
   );
 
   const h503 = createHarness({
@@ -811,7 +811,7 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
   assert.equal(h503.stats.fetchAllCalls, 1);
   assert.equal(h503.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(h503.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 0);
-  assert.equal(resp503.notification.text, '4 failed (The server queue is full. Try again in a minute.).');
+  assert.equal(resp503.notification.text, '4 failed (The server queue is full. Try again in a minute).');
 });
 
 test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes OCR_JOBS once', () => {
@@ -846,7 +846,7 @@ test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes
     if (handlerName === 'onDriveItemsSelected') {
       assert.ok(allParagraphTexts(res).some((p) => p.includes('8 PDFs could not be started:')));
     } else {
-      assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 8 failed (The server queue is full. Try again in a minute.).');
+      assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 8 failed (The server queue is full. Try again in a minute).');
     }
   }
 });
