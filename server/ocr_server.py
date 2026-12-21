@@ -1661,6 +1661,56 @@ def _public_state_locked(job, queued_positions=None):
     return out
 
 
+def _validate_job_params(payload, *, missing_error):
+    """Validates and normalizes job submission parameters; returns ((file_id, langs, psm, action), err)."""
+    if not isinstance(payload, dict) or "fileId" not in payload:
+        return None, missing_error
+    file_id = payload["fileId"]
+    langs = str(payload.get("lang", "por+eng")).replace(" ", "+")
+    psm = payload.get("psm")
+    action = payload.get("action", "replace")
+    if not isinstance(file_id, str) or not ID_RE.match(file_id):
+        return None, "invalid fileId"
+    if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
+        return None, "invalid lang or psm"
+    if not langs_installed(langs):
+        return None, "unsupported language"
+    if action not in ("replace", "flatten", "revert"):
+        return None, "invalid action: use replace, flatten or revert"
+    return (file_id, langs, str(psm) if psm is not None else None, action), None
+
+
+def _user_quota_state_locked(user, now):
+    """Returns (recent_24h_timestamps, active_job_count) for a user; caller must hold JOBS_LOCK."""
+    recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
+    active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
+    return recent, active
+
+
+def _check_user_quota(active, recent_count):
+    """Checks active and 24-hour user quotas; returns (error_code, error_details, retry_after) or None."""
+    if active >= USER_ACTIVE_MAX:
+        return "active_limit", {"active": active, "max_active": USER_ACTIVE_MAX}, "60"
+    if recent_count >= USER_DAILY_MAX:
+        return "daily_limit", {"used": recent_count, "max_daily": USER_DAILY_MAX}, "300"
+    return None
+
+
+def _build_queued_job(now, file_id, langs, psm, action, utoken, user):
+    """Builds a new queued job dictionary."""
+    return {
+        "id": secrets.token_urlsafe(9),
+        "status": "queued",
+        "created": now,
+        "lang": langs,
+        "action": action,
+        "psm": psm,
+        "_file_id": file_id,
+        "_token": utoken,
+        "_user": user,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ocr/" + VERSION
 
@@ -1831,39 +1881,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(*err)
         try:
             req = json.loads(self.rfile.read(size))
-            file_id = req["fileId"]
-            langs = str(req.get("lang", "por+eng")).replace(" ", "+")
-            psm = req.get("psm")
-            action = req.get("action", "replace")
-        except (ValueError, KeyError, TypeError):
+        except ValueError:
             return self._json(400, {"error": "invalid JSON: fileId is required"})
-        if not isinstance(file_id, str) or not ID_RE.match(file_id):
-            return self._json(400, {"error": "invalid fileId"})
-        if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
-            return self._json(400, {"error": "invalid lang or psm"})
-        if not langs_installed(langs):
-            return self._json(400, {"error": "unsupported language"})
-        if action not in ("replace", "flatten", "revert"):
-            return self._json(400, {"error": "invalid action: use replace, flatten or revert"})
+        params, param_err = _validate_job_params(req, missing_error="invalid JSON: fileId is required")
+        if param_err:
+            return self._json(400, {"error": param_err})
+        file_id, langs, psm, action = params
         now = time.time()
-        job = {"id": secrets.token_urlsafe(9), "status": "queued", "created": now, "lang": langs, "action": action,
-               "psm": str(psm) if psm is not None else None, "_file_id": file_id, "_token": utoken, "_user": user}
+        job = _build_queued_job(now, file_id, langs, psm, action, utoken, user)
         prune_jobs()
         with JOBS_LOCK:
-            recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
-            active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
-            if active >= USER_ACTIVE_MAX:
+            recent, active = _user_quota_state_locked(user, now)
+            quota_err = _check_user_quota(active, len(recent))
+            if quota_err is not None:
+                error_code, error_details, retry_after = quota_err
                 USER_JOBS[user] = recent
                 return self._json(429, {
-                    "error": "active_limit",
-                    "error_details": {"active": active, "max_active": USER_ACTIVE_MAX},
-                }, extra={"Retry-After": "60"})
-            if len(recent) >= USER_DAILY_MAX:
-                USER_JOBS[user] = recent
-                return self._json(429, {
-                    "error": "daily_limit",
-                    "error_details": {"used": len(recent), "max_daily": USER_DAILY_MAX},
-                }, extra={"Retry-After": "300"})
+                    "error": error_code,
+                    "error_details": error_details,
+                }, extra={"Retry-After": retry_after})
             USER_JOBS[user] = recent + [now]
             JOBS[job["id"]] = job
         target_queue = _job_queue(action)
@@ -1926,50 +1962,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": f"items must be a list of 1 to {BATCH_MAX} items"})
         validated = []
         for item in raw_items:
-            if not isinstance(item, dict) or "fileId" not in item:
-                return self._json(400, {"error": "invalid item: fileId is required"})
-            file_id = item["fileId"]
-            langs = str(item.get("lang", "por+eng")).replace(" ", "+")
-            psm = item.get("psm")
-            action = item.get("action", "replace")
-            if not isinstance(file_id, str) or not ID_RE.match(file_id):
-                return self._json(400, {"error": "invalid fileId"})
-            if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
-                return self._json(400, {"error": "invalid lang or psm"})
-            if not langs_installed(langs):
-                return self._json(400, {"error": "unsupported language"})
-            if action not in ("replace", "flatten", "revert"):
-                return self._json(400, {"error": "invalid action: use replace, flatten or revert"})
-            validated.append((file_id, langs, str(psm) if psm is not None else None, action))
+            params, param_err = _validate_job_params(item, missing_error="invalid item: fileId is required")
+            if param_err:
+                return self._json(400, {"error": param_err})
+            validated.append(params)
         now = time.time()
         prune_jobs()
         results = []
         with JOBS_LOCK:
-            recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
-            active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
+            recent, active = _user_quota_state_locked(user, now)
             for file_id, langs, psm, action in validated:
-                if active >= USER_ACTIVE_MAX:
+                quota_err = _check_user_quota(active, len(recent))
+                if quota_err is not None:
+                    error_code, error_details, _ = quota_err
                     results.append({
                         "fileId": file_id,
                         "http": 429,
                         "status": "error",
                         "error": "usage limit reached, try again later",
-                        "error_code": "active_limit",
-                        "error_details": {"active": active, "max_active": USER_ACTIVE_MAX},
+                        "error_code": error_code,
+                        "error_details": error_details,
                     })
                     continue
-                if len(recent) >= USER_DAILY_MAX:
-                    results.append({
-                        "fileId": file_id,
-                        "http": 429,
-                        "status": "error",
-                        "error": "usage limit reached, try again later",
-                        "error_code": "daily_limit",
-                        "error_details": {"used": len(recent), "max_daily": USER_DAILY_MAX},
-                    })
-                    continue
-                job = {"id": secrets.token_urlsafe(9), "status": "queued", "created": now, "lang": langs, "action": action,
-                       "psm": psm, "_file_id": file_id, "_token": utoken, "_user": user}
+                job = _build_queued_job(now, file_id, langs, psm, action, utoken, user)
                 JOBS[job["id"]] = job
                 try:
                     _job_queue(action).put_nowait(job)
