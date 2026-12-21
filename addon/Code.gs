@@ -724,8 +724,9 @@ function formatBatchSummary_(action, counts) {
   if (queued) parts.push(queued + ' queued for access.');
   if (skipped) parts.push(skipped + ' skipped.');
   if (failed) {
-    parts.push(counts.lastError
-      ? failed + ' failed (' + counts.lastError + ').'
+    var cleanError = counts.lastError ? String(counts.lastError).replace(/[\s.]+$/, '') : '';
+    parts.push(cleanError
+      ? failed + ' failed (' + cleanError + ').'
       : failed + ' failed.');
   }
   return parts.length ? parts.join(' ') : 'Select a PDF first.';
@@ -755,31 +756,114 @@ function formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs) {
     ' already running). Wait for a running job to finish before starting another.';
 }
 
+function formatTransportError_(err) {
+  var raw = String((err && err.message) || err || '');
+  if (raw.indexOf('__OCR_URL__') !== -1 || /invalid (argument|url)/i.test(raw)) {
+    return 'The OCR server is not configured. Check the add-on server URL and try again.';
+  }
+  return 'Could not reach the OCR server. Check your connection and try again.';
+}
+
+function makeSubmissionError_(message, flags) {
+  var err = new Error(message);
+  err.isSubmissionError = true;
+  if (flags) {
+    if (flags.isAuthError) err.isAuthError = true;
+    if (flags.isStaleLanguage) err.isStaleLanguage = true;
+    if (flags.isActiveLimit) err.isActiveLimit = true;
+  }
+  return err;
+}
+
+function formatSubmissionCatchError_(err) {
+  if (err && err.isSubmissionError && err.message) return err.message;
+  return formatTransportError_(err);
+}
+
+function classifySubmissionHttpError_(code, body) {
+  var errCode = (body && (body.error_code || body.error)) || '';
+  if (code === 400) {
+    if (errCode === 'unsupported language' || (body && body.error === 'unsupported language')) {
+      try { CacheService.getScriptCache().remove(HEALTH_CACHE_KEY); } catch (e) { /* ignore */ }
+      return {
+        kind: 'stale_language',
+        message: 'Selected OCR language is no longer available on the server. Review the updated OCR languages and try again.',
+        isAuthError: false,
+        isStaleLanguage: true,
+        isActiveLimit: false,
+        stopBatch: true
+      };
+    }
+    return {
+      kind: 'bad_request',
+      message: 'The request was rejected by the OCR server. Check your selection and try again.',
+      isAuthError: false,
+      isStaleLanguage: false,
+      isActiveLimit: false,
+      stopBatch: false
+    };
+  }
+  if (code === 401) {
+    return {
+      kind: 'auth',
+      message: 'Authorization expired or missing. Re-authorize OCR for Drive and try again.',
+      isAuthError: true,
+      isStaleLanguage: false,
+      isActiveLimit: false,
+      stopBatch: true
+    };
+  }
+  if (code === 429) {
+    var quotaBody = { error: errCode, error_details: body && body.error_details };
+    var isActiveLimit = errCode === 'active_limit';
+    return {
+      kind: isActiveLimit ? 'active_limit' : 'quota',
+      message: formatQuotaError_(quotaBody),
+      isAuthError: false,
+      isStaleLanguage: false,
+      isActiveLimit: isActiveLimit,
+      stopBatch: true
+    };
+  }
+  if (code === 503) {
+    return {
+      kind: 'unavailable',
+      message: 'The server queue is full. Try again in a minute.',
+      isAuthError: false,
+      isStaleLanguage: false,
+      isActiveLimit: false,
+      stopBatch: true
+    };
+  }
+  return {
+    kind: 'server_error',
+    message: 'Server error (HTTP ' + code + ')',
+    isAuthError: false,
+    isStaleLanguage: false,
+    isActiveLimit: false,
+    stopBatch: false
+  };
+}
+
 /** Sends one job to the server. Returns a short message for the user. */
 function startJob_(item, action, lang) {
   var activeLang = lang || getUserLang_();
-  var res = UrlFetchApp.fetch(OCR_URL + '/jobs', {
-    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-    payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
-  });
+  var res;
+  try {
+    res = UrlFetchApp.fetch(OCR_URL + '/jobs', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
+    });
+  } catch (err) {
+    throw makeSubmissionError_(formatTransportError_(err));
+  }
   var code = res.getResponseCode();
   var body = parseJsonSafe_(res.getContentText());
-  if (code === 400) {
-    if (body && body.error === 'unsupported language') {
-      try { CacheService.getScriptCache().remove(HEALTH_CACHE_KEY); } catch (e) { /* ignore */ }
-      throw new Error('Selected OCR language is no longer available on the server. Reopen the add-on to refresh available languages.');
-    }
-    throw new Error('The request was rejected by the OCR server. Check your selection and try again.');
+  if (code !== 202) {
+    var classified = classifySubmissionHttpError_(code, body);
+    throw makeSubmissionError_(classified.message, classified);
   }
-  if (code === 401) {
-    var authErr = new Error('Authorization expired or missing. Re-authorize OCR for Drive and try again.');
-    authErr.isAuthError = true;
-    throw authErr;
-  }
-  if (code === 429) throw new Error(formatQuotaError_(body));
-  if (code === 503) throw new Error('The server queue is full. Try again in a minute.');
-  if (code !== 202) throw new Error('Server error (HTTP ' + code + ')');
   appendJobs_([{
     jobId: body.jobId,
     fileId: item.id,
@@ -790,9 +874,17 @@ function startJob_(item, action, lang) {
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
 }
 
-/** Sends a batch of jobs in one request (falls back to serial /jobs with early stop on 401/429/503 if server returns 404). */
+/** Sends a batch of jobs in one request (falls back to serial /jobs with early stop on 400 stale language/401/429/503 if server returns 404). */
 function startJobsBatch_(items, action, lang) {
-  var out = { newJobs: [], started: 0, failed: 0, lastError: '', authFailed: false };
+  var out = {
+    newJobs: [],
+    started: 0,
+    failed: 0,
+    lastError: '',
+    authFailed: false,
+    staleLanguage: false,
+    activeLimit: false
+  };
   if (!items || !items.length) return out;
   var activeLang = lang || getUserLang_();
   var token = ScriptApp.getOAuthToken();
@@ -819,15 +911,16 @@ function startJobsBatch_(items, action, lang) {
             startedAt: now
           });
           out.started++;
-        } else if (r.http === 429) {
-          out.failed++;
-          out.lastError = formatQuotaError_({ error: r.error_code || r.error, error_details: r.error_details });
-        } else if (r.http === 503) {
-          out.failed++;
-          out.lastError = 'The server queue is full. Try again in a minute.';
         } else {
+          var itemErr = classifySubmissionHttpError_(r.http || code, r);
+          if (itemErr.isAuthError) {
+            out.authFailed = true;
+            return out;
+          }
           out.failed++;
-          out.lastError = String(r.error || ('Server error (HTTP ' + (r.http || code) + ')')).slice(0, 140);
+          out.lastError = itemErr.message;
+          if (itemErr.isStaleLanguage) out.staleLanguage = true;
+          if (itemErr.isActiveLimit) out.activeLimit = true;
         }
       }
       return out;
@@ -855,37 +948,42 @@ function startJobsBatch_(items, action, lang) {
             startedAt: Date.now()
           });
           out.started++;
-        } else if (scode === 401) {
-          out.authFailed = true;
-          break;
-        } else if (scode === 429) {
-          out.failed += items.length - j;
-          out.lastError = formatQuotaError_(sbody);
-          break;
-        } else if (scode === 503) {
-          out.failed += items.length - j;
-          out.lastError = 'The server queue is full. Try again in a minute.';
-          break;
         } else {
+          var sErr = classifySubmissionHttpError_(scode, sbody);
+          if (sErr.isAuthError) {
+            out.authFailed = true;
+            break;
+          }
+          if (sErr.isStaleLanguage) out.staleLanguage = true;
+          if (sErr.isActiveLimit) out.activeLimit = true;
+          out.lastError = sErr.message;
+          if (sErr.stopBatch) {
+            out.failed += items.length - j;
+            break;
+          }
           out.failed++;
-          out.lastError = 'Server error (HTTP ' + scode + ')';
         }
       }
       return out;
     }
     var errBody = parseJsonSafe_(res.getContentText());
+    var batchErr = classifySubmissionHttpError_(code, errBody);
+    if (batchErr.isAuthError) {
+      out.authFailed = true;
+      return out;
+    }
     out.failed = items.length;
-    if (code === 429) out.lastError = formatQuotaError_(errBody);
-    else if (code === 503) out.lastError = 'The server queue is full. Try again in a minute.';
-    else out.lastError = 'Server error (HTTP ' + code + ')';
+    out.lastError = batchErr.message;
+    if (batchErr.isStaleLanguage) out.staleLanguage = true;
+    if (batchErr.isActiveLimit) out.activeLimit = true;
   } catch (err) {
-    out.failed = items.length;
-    out.lastError = String((err && err.message) || err).slice(0, 140);
+    out.failed = items.length - out.started;
+    out.lastError = formatTransportError_(err);
   }
   return out;
 }
 
-function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults) {
+function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner) {
   allItems = allItems || [];
   startedMessages = startedMessages || [];
   startedIds = startedIds || {};
@@ -988,6 +1086,11 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 
   var card = CardService.newCardBuilder()
     .setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION));
+
+  if (errorBanner) {
+    card.addSection(CardService.newCardSection()
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(errorBanner) + '</b>')));
+  }
 
   if (syncBanner) {
     card.addSection(CardService.newCardSection()
@@ -1192,7 +1295,8 @@ function notify_(text) {
  * dialog per user click); each granted PDF auto-starts in onDriveItemsSelected.
  */
 function runAction_(e, action) {
-  var items = ((e && e.drive && e.drive.selectedItems) || []).slice(0, MAX_SELECTION);
+  var allItems = (e && e.drive && e.drive.selectedItems) || [];
+  var items = allItems.slice(0, MAX_SELECTION);
   var formLangs = extractLangSelection_(e);
   var lang = (formLangs && formLangs.length) ? formLangs.join('+') : getUserLang_();
   var jobs = loadJobs_();
@@ -1209,7 +1313,7 @@ function runAction_(e, action) {
     jobs = sync.jobs;
     activeFiles = activeFileActions_(jobs);
   }
-  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' };
+  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
   var needAccessIds = [];
   var permittedIds = [];
   items.forEach(function (it) {
@@ -1231,6 +1335,8 @@ function runAction_(e, action) {
     counts.started += batch.started;
     counts.failed += batch.failed;
     if (batch.lastError) counts.lastError = batch.lastError;
+    if (batch.staleLanguage) counts.staleLanguage = true;
+    if (batch.activeLimit) counts.activeLimit = true;
     authFailed = batch.authFailed;
     appendJobs_(batch.newJobs);
   }
@@ -1250,6 +1356,21 @@ function runAction_(e, action) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice)))
+      .build();
+  }
+  if (counts.failed > 0) {
+    var failureNotice = formatBatchFailureNotice_(counts);
+    if (counts.activeLimit) {
+      return CardService.newActionResponseBuilder()
+        .setNotification(CardService.newNotification().setText(summary))
+        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice)))
+        .build();
+    }
+    return CardService.newActionResponseBuilder()
+      .setNotification(CardService.newNotification().setText(summary))
+      .setNavigation(CardService.newNavigation().updateCard(
+        buildDriveCard_(allItems, [], {}, [], action, null, failureNotice)
+      ))
       .build();
   }
   return notify_(summary);
@@ -1535,7 +1656,7 @@ function onOcrRecover(e) {
         .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
         .build();
     }
-    var notice = String((err && err.message) || err);
+    var notice = formatSubmissionCatchError_(err);
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(notice.slice(0, 140)))
       .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_(notice)))

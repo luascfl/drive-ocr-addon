@@ -863,7 +863,7 @@ test('Canary HTML strings are single-escaped across all TextParagraph and Decora
   assert.ok(!ampParagraph.text.includes('&amp;amp;'), 'Detected double-escaped ampersand');
 });
 
-test('Error messages in pending start are HTML-escaped', () => {
+test('Error banners and pending start messages are HTML-escaped while raw UrlFetchApp errors are masked', () => {
   const h = createHarness({
     onFetch() {
       throw new Error('<b>Boom</b> <a href="https://example.invalid">x</a>');
@@ -889,35 +889,37 @@ test('Error messages in pending start are HTML-escaped', () => {
     },
   });
 
-  const errPara = h.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Boom&lt;/b&gt;'));
-  assert.ok(errPara, 'Expected caught error message to be HTML-escaped');
-  assert.ok(!errPara.text.includes('<b>Boom</b>'));
-  assert.ok(!errPara.text.includes('<a href='));
+  const connPara = h.recordedParagraphs.find((p) => p.text.includes('Could not reach the OCR server.'));
+  assert.ok(connPara, 'Expected plain connectivity message instead of raw exception');
+  assert.ok(!h.recordedParagraphs.some((p) => p.text.includes('Boom')), 'Raw exception text must not leak');
+
+  // Verify buildDriveCard_ HTML-escapes both startedMessages and errorBanner
+  const h2 = createHarness();
+  h2.ctx.buildDriveCard_(
+    [pdfItem('file-err', 'normal.pdf', true)],
+    ['<b>Started</b> <a href="https://example.invalid">x</a>'],
+    {},
+    [],
+    'replace',
+    null,
+    '<b>Banner</b> <a href="https://example.invalid">y</a>'
+  );
+  const startedPara = h2.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Started&lt;/b&gt;'));
+  const bannerPara = h2.recordedParagraphs.find((p) => p.text.includes('&lt;b&gt;Banner&lt;/b&gt;'));
+  assert.ok(startedPara, 'Expected startedMessages to be HTML-escaped');
+  assert.ok(bannerPara, 'Expected errorBanner to be HTML-escaped');
+  assert.ok(!startedPara.text.includes('<b>Started</b>'));
+  assert.ok(!bannerPara.text.includes('<b>Banner</b>'));
+  assert.ok(!bannerPara.text.includes('<a href='));
 });
 
 test('Notification text remains unescaped plain text', () => {
-  const canaryError = '<b>Canary</b> & R&D';
-  const h = createHarness({
-    onFetch() {
-      throw new Error(canaryError);
-    },
-  });
-
-  h.ctx.onOcrStart({
-    drive: {
-      selectedItems: [
-        {
-          id: 'file-notify',
-          title: 'normal.pdf',
-          mimeType: 'application/pdf',
-          addonHasFileScopePermission: true,
-        },
-      ],
-    },
-  });
+  const canaryText = '<b>Canary</b> & R&D';
+  const h = createHarness();
+  h.ctx.notify_(canaryText);
 
   assert.equal(h.recordedNotifications.length, 1);
-  assert.equal(h.recordedNotifications[0], '1 failed (' + canaryError + ').');
+  assert.equal(h.recordedNotifications[0], canaryText);
 });
 
 test('Start OCR (1) on 1 ready PDF and 1 revertible PDF sends exactly 1 POST /jobs request', () => {
@@ -1065,7 +1067,7 @@ test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR statu
   assert.match(res.notification.text, /2 failed \(Active job limit reached \(2 of 2 running\)/);
 });
 
-test('Batch with 0 started and 3 failed displays notification with 3 failed and quota error reason', () => {
+test('Batch with 0 started and 3 failed (active_limit) pushes OCR status card with persistent notice and clean toast', () => {
   const h = createHarness({
     onFetch(url, params) {
       if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
@@ -1092,9 +1094,16 @@ test('Batch with 0 started and 3 failed displays notification with 3 failed and 
   ];
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
-  assert.equal(res.navigation, null);
+  assert.equal(res.navigation.op, 'pushCard');
+  const statusCard = res.navigation.card;
+  assert.equal(statusCard.header.title, 'OCR status');
+  const topNotice = statusCard.sections[0].widgets[0].text;
+  assert.match(topNotice, /3 PDFs could not be started/);
+  assert.match(topNotice, /Active job limit reached \(2 of 2 running\)/);
+  assert.doesNotMatch(topNotice, /<font/i);
   assert.match(res.notification.text, /3 failed/);
   assert.match(res.notification.text, /Active job limit reached \(2 of 2 running\)/);
+  assert.ok(!res.notification.text.includes('.).'), 'toast must not contain double punctuation .).');
   assert.ok(!res.notification.text.includes('active_limit'), 'must not expose internal error code');
 });
 
@@ -2281,6 +2290,244 @@ test('Recent jobs display relative completion timestamps for done, error, and ex
   assert.equal(
     expWithoutTime,
     '<b>Old.pdf</b><br>Expired<br>Server status expired after 1 hour or a server restart. The file in Drive may already be updated.'
+  );
+});
+
+test('onOcrStart evicts HEALTH_CACHE_KEY and updates Drive card with refreshed languages on batch HTTP 400 unsupported language', () => {
+  let healthCalls = 0;
+  const h = createHarness({
+    initialProps: { OCR_LANG: 'fra' },
+    onHealth() {
+      healthCalls++;
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
+      };
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) {
+        return {
+          getResponseCode() { return 400; },
+          getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'Scan.pdf', true)] } });
+  assert.equal(healthCalls, 1, 'expected /health to be re-fetched after HEALTH_CACHE_KEY eviction');
+  const refreshedCache = JSON.parse(h.scriptCache.get('OCR_SERVER_HEALTH'));
+  assert.deepEqual(refreshedCache.languages, ['por', 'eng']);
+
+  assert.equal(res.navigation.op, 'updateCard');
+  const card = res.navigation.card;
+  const banner = card.sections[0].widgets[0].text;
+  assert.doesNotMatch(banner, /<font/i);
+  assert.match(banner, /^<b>/);
+  assert.match(banner, /1 PDF could not be started/i);
+  assert.match(banner, /language/i);
+  assert.doesNotMatch(banner, /HTTP 400/);
+
+  const langSection = card.sections.find((s) => s.widgets.some((w) => w.type === 'SelectionInput'));
+  assert.ok(langSection, 'expected refreshed language section');
+  const langInput = langSection.widgets.find((w) => w.type === 'SelectionInput');
+  assert.deepEqual(langInput.items.map((it) => it.value), ['por', 'eng']);
+  assert.deepEqual(langInput.items.filter((it) => it.selected).map((it) => it.value), ['por', 'eng']);
+  assert.ok(!res.notification.text.includes('.).'), 'toast must not contain double punctuation');
+});
+
+test('onOcrStart evicts HEALTH_CACHE_KEY and stops early on 404 fallback HTTP 400 unsupported language', () => {
+  let healthCalls = 0;
+  let serialCalls = 0;
+  const h = createHarness({
+    initialProps: { OCR_LANG: 'fra' },
+    onHealth() {
+      healthCalls++;
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
+      };
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) {
+        return {
+          getResponseCode() { return 404; },
+          getContentText() { return JSON.stringify({ error: 'not found' }); },
+        };
+      }
+      if (url.endsWith('/jobs')) {
+        serialCalls++;
+        return {
+          getResponseCode() { return 400; },
+          getContentText() { return JSON.stringify({ error: 'unsupported language' }); },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+
+  const sel = [pdfItem('f1', 'One.pdf', true), pdfItem('f2', 'Two.pdf', true)];
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+
+  assert.equal(serialCalls, 1, '404 fallback should stop early after HTTP 400 unsupported language');
+  assert.equal(healthCalls, 1, 'expected /health to be re-fetched after cache eviction');
+  assert.equal(res.navigation.op, 'updateCard');
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /2 PDFs could not be started/);
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /language/i);
+  assert.doesNotMatch(res.notification.text, /HTTP 400/);
+  assert.ok(!res.notification.text.includes('.).'));
+});
+
+test('onOcrStart evicts HEALTH_CACHE_KEY on per-item batch HTTP 400 unsupported language', () => {
+  let healthCalls = 0;
+  const h = createHarness({
+    initialProps: { OCR_LANG: 'fra' },
+    onHealth() {
+      healthCalls++;
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
+      };
+    },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              results: [{ fileId: 'f1', http: 400, status: 'error', error: 'unsupported language' }],
+              queued: 0,
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'Scan.pdf', true)] } });
+  assert.equal(healthCalls, 1);
+  assert.equal(res.navigation.op, 'updateCard');
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /language/i);
+});
+
+test('UrlFetchApp connectivity and placeholder OCR_URL errors never expose raw exception text across handlers', () => {
+  const rawDnsError = 'Exception: DNS error: https://secret-host.internal/jobs';
+  const rawPlaceholderError = 'Exception: Invalid argument: __OCR_URL__/jobs/batch';
+
+  // 1. onOcrStart connectivity error -> Drive card update with plain connectivity banner
+  const hStartConn = createHarness({
+    onFetch() { throw new Error(rawDnsError); },
+  });
+  const startConnRes = hStartConn.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'A.pdf', true)] } });
+  assert.equal(startConnRes.navigation.op, 'updateCard');
+  assert.match(startConnRes.notification.text, /Could not reach the OCR server\. Check your connection and try again/);
+  assert.ok(!startConnRes.notification.text.includes('secret-host.internal'));
+  assert.ok(!startConnRes.notification.text.includes('.).'));
+  assert.match(startConnRes.navigation.card.sections[0].widgets[0].text, /Could not reach the OCR server\./);
+
+  // 2. onOcrStart placeholder OCR_URL error -> plain misconfigured URL message
+  const hStartCfg = createHarness({
+    onFetch() { throw new Error(rawPlaceholderError); },
+  });
+  const startCfgRes = hStartCfg.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'A.pdf', true)] } });
+  assert.equal(startCfgRes.navigation.op, 'updateCard');
+  assert.match(startCfgRes.notification.text, /OCR server is not configured/);
+  assert.ok(!startCfgRes.notification.text.includes('__OCR_URL__'));
+  assert.ok(!startCfgRes.notification.text.includes('Invalid argument'));
+
+  // 3. onDriveItemsSelected pending auto-start -> plain connectivity message
+  const hSelect = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f1'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetch() { throw new Error(rawDnsError); },
+  });
+  hSelect.ctx.onDriveItemsSelected({ drive: { selectedItems: [pdfItem('f1', 'A.pdf', true)] } });
+  assert.ok(hSelect.recordedParagraphs.some((p) => p.text.includes('Could not reach the OCR server.')));
+  assert.ok(!hSelect.recordedParagraphs.some((p) => p.text.includes('secret-host.internal')));
+
+  // 4. onOcrContinue -> plain connectivity message without double punctuation
+  const hCont = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: ['f1'], action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetch() { throw new Error(rawDnsError); },
+  });
+  const contRes = hCont.ctx.onOcrContinue({ drive: { selectedItems: [pdfItem('f1', 'A.pdf', true)] } });
+  assert.match(contRes.notification.text, /1 failed \(Could not reach the OCR server\. Check your connection and try again\)\./);
+  assert.ok(!contRes.notification.text.includes('secret-host.internal'));
+  assert.ok(!contRes.notification.text.includes('.).'));
+
+  // 5. onOcrRecover -> status card updated with plain connectivity message
+  const hRec = createHarness({
+    onFetch() { throw new Error(rawDnsError); },
+  });
+  const recRes = hRec.ctx.onOcrRecover({
+    parameters: { fileId: 'f1', title: 'A.pdf', action: 'replace', origAction: 'replace' },
+  });
+  assert.equal(recRes.navigation.op, 'updateCard');
+  assert.equal(recRes.notification.text, 'Could not reach the OCR server. Check your connection and try again.');
+  assert.ok(!recRes.notification.text.includes('secret-host.internal'));
+  assert.equal(recRes.navigation.card.sections[0].widgets[0].text, 'Could not reach the OCR server. Check your connection and try again.');
+});
+
+test('Total failure on non-active_limit errors updates Drive card with persistent banner and clean toast', () => {
+  const h = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) {
+        return {
+          getResponseCode() { return 200; },
+          getContentText() {
+            return JSON.stringify({
+              results: [{
+                fileId: 'f1',
+                http: 429,
+                status: 'error',
+                error_code: 'daily_limit',
+                error_details: { used: 50, max_daily: 50 },
+              }],
+              queued: 0,
+            });
+          },
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const res = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'Scan.pdf', true)] } });
+  assert.equal(res.navigation.op, 'updateCard');
+  assert.equal(res.navigation.card.header.title, 'OCR for Drive');
+  assert.match(res.navigation.card.sections[0].widgets[0].text, /1 PDF could not be started: Daily job limit reached \(50 of 50 used in the last 24 hours\)\. Try again tomorrow\./);
+  assert.equal(
+    res.notification.text,
+    '1 failed (Daily job limit reached (50 of 50 used in the last 24 hours). Try again tomorrow).'
+  );
+  assert.ok(!res.notification.text.includes('.).'));
+});
+
+test('formatBatchSummary_ normalizes trailing punctuation and never emits .).', () => {
+  const { ctx } = createHarness();
+  assert.equal(
+    ctx.formatBatchSummary_('replace', {
+      started: 1,
+      failed: 2,
+      lastError: 'Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.',
+    }),
+    'Started OCR for 1 PDF. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
+  );
+  assert.equal(
+    ctx.formatBatchSummary_('replace', {
+      started: 0,
+      failed: 1,
+      lastError: 'Server error (HTTP 500)',
+    }),
+    '1 failed (Server error (HTTP 500)).'
   );
 });
 
