@@ -303,7 +303,7 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later.).');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later).');
 });
 
 test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips ungranted PDFs', () => {
@@ -364,7 +364,7 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   assert.equal(JSON.parse(propsStore.get('OCR_JOBS')).length, 2);
   assert.equal(
     resp.notification.text,
-    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.).'
+    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
   );
 });
 
