@@ -2,6 +2,46 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.19] - 2026-12-21
+
+### Changed
+- perf(server): parse pdfinfo once and check overlay safety before prepare_pdf
+
+## [0.1.18] - 2026-12-21
+
+### Changed
+- Run a bounded pool of OCR workers sharing OCR_LOCK
+
+## [0.1.17] - 2026-12-21
+
+### Changed
+- Centralize permission queue reconciliation and auto-start recovery
+
+## [0.1.16] - 2026-12-21
+
+### Changed
+- Unify add-on submission errors and add persistent failure cards
+
+## [0.1.15] - 2026-12-21
+
+### Changed
+- Add action-scoped flatten guard and reorder Drive sidebar cards
+
+## [0.1.14] - 2026-12-21
+
+### Changed
+- Add expired recovery, empty guidance, and refresh cues to status card
+
+## [0.1.13] - 2026-12-21
+
+### Changed
+- Batch Drive metadata and job submission in pending handlers
+
+## [0.1.12] - 2026-12-21
+
+### Changed
+- Remove hardcoded font color tags in buildDriveCard_
+
 ## [0.1.11] - 2026-12-21
 
 ### Changed

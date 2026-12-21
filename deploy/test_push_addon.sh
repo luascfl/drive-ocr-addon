@@ -18,7 +18,6 @@ printf '0.1.6\n' > "$MINI/VERSION"
 printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.6';\n" > "$MINI/addon/Code.gs"
 printf '{"timeZone":"America/Bahia","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
 printf '// test only\n' > "$MINI/addon/test_addon.js"
-printf '// test only\n' > "$MINI/addon/test_addon.mjs"
 printf '{"scriptId":"SCRIPT_ID_123","rootDir":"addon"}\n' > "$MINI/.clasp.json"
 printf 'ocr.example.nip.io\n' > "$TMP/ocr_host"
 
@@ -50,7 +49,7 @@ grep -Fq 'Dry run: add-on release 0.1.6 staged for https://ocr.example.nip.io' <
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js addon/test_addon.mjs deploy/push-addon.sh
+git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/push-addon.sh
 git -C "$MINI" commit -q -m "initial"
 
 # Ignore .clasp.json like the real repo

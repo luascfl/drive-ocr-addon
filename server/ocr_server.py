@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.11"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.19"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -65,6 +65,19 @@ OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
 THRESHOLDING_METHOD = os.environ.get("OCR_THRESHOLDING_METHOD", "2").strip()  # 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
+OCR_WORKERS_MIN = 1
+OCR_WORKERS_MAX = 4
+
+
+def _parse_ocr_workers(raw, default=2):
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = default
+    return max(OCR_WORKERS_MIN, min(OCR_WORKERS_MAX, n))
+
+
+OCR_WORKERS = _parse_ocr_workers(os.environ.get("OCR_WORKERS", "2"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
@@ -262,18 +275,20 @@ def _size_details(size_bytes):
     return {"size_mb": round(size_bytes / 1048576, 1), "max_mb": max_mb}
 
 
-def overlay_safe(src, pages):
+def overlay_safe(src, pages, box_output=None):
     """The overlay is used only when qpdf exists and every page has a CropBox equal to its MediaBox.
     Rotations 0, 90, 180 and 270 were measured as aligned (0.0 pt deviation against full mode, with a 96 pt negative control).
     A CropBox different from the MediaBox does NOT align (14 pt deviation, even with `pdftoppm -cropbox`), so it falls back."""
     if not shutil.which("qpdf"):
         return False
-    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
-    if r.returncode != 0:
-        return False
-    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", r.stdout, re.MULTILINE)
-    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
-    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", r.stdout, re.MULTILINE)
+    if box_output is None:
+        r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+        if r.returncode != 0:
+            return False
+        box_output = r.stdout
+    rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", box_output, re.MULTILINE)
+    media = re.findall(r"^Page\s+\d+\s+MediaBox:\s+(.+?)\s*$", box_output, re.MULTILINE)
+    crop = re.findall(r"^Page\s+\d+\s+CropBox:\s+(.+?)\s*$", box_output, re.MULTILINE)
     return (len(rots) == len(media) == len(crop) == pages and all(x in ("0", "90", "180", "270") for x in rots)
             and media == crop)
 
@@ -757,21 +772,28 @@ def _check_dims(w, h, dpi, page_idx):
 
 
 def validate_page_sizes(src, pages, dpi):
-    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages."""
-    sizes = page_sizes(src, pages)
+    """Validates displayed page sizes as well as MediaBox/CropBox dimensions for every page 1..pages.
+
+    Returns (sizes, box_output) parsed from a single `pdfinfo -box` invocation so callers can reuse both.
+    """
+    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
+    if r.returncode != 0:
+        raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
+    sizes = [
+        (float(a), float(b))
+        for a, b in re.findall(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", r.stdout, re.MULTILINE)
+    ]
     if len(sizes) != pages:
         raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
     for idx, (w, h) in enumerate(sizes, 1):
         _check_dims(w, h, dpi, idx)
-    r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
-    if r.returncode != 0:
-        raise PdfRejected("invalid_pdf", "could not read PDF page boxes")
     for pno, x0, y0, x1, y1 in re.findall(
         r"^Page\s+(\d+)\s+(?:MediaBox|CropBox):\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)",
         r.stdout,
         re.MULTILINE,
     ):
         _check_dims(abs(float(x1) - float(x0)), abs(float(y1) - float(y0)), dpi, int(pno))
+    return sizes, r.stdout
 
 
 def rewrite_pages(src, dst, cuts):
@@ -798,7 +820,7 @@ def rewrite_pages(src, dst, cuts):
         writer.write(fh)
 
 
-def prepare_pdf(src, work, pages, info):
+def prepare_pdf(src, work, pages, info, src_sizes=None):
     """Prepares orientation and finds double-page cuts before OCR.
 
     Returns the oriented PDF and its requested cuts. The cuts are deliberately applied only after OCR: text and image
@@ -820,7 +842,8 @@ def prepare_pdf(src, work, pages, info):
             cur, info["rotated"] = rotated, rot
     cuts, landscape = {}, []
     try:
-        landscape = [i for i, (w, h) in enumerate(page_sizes(cur, pages)) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
+        sizes = src_sizes if cur == src and src_sizes is not None else page_sizes(cur, pages)
+        landscape = [i for i, (w, h) in enumerate(sizes) if h > 0 and w / h >= SPREAD_MIN_ASPECT]
         for start_i, end_i in _contiguous_chunks(landscape, GUTTER_BATCH_SIZE):
             pgms = {}
             try:
@@ -952,19 +975,12 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     if pages > MAX_PAGES:
         raise PdfRejected("too_many_pages", f"PDF has {pages} pages; the limit is {MAX_PAGES}",
                           details={"pages": pages, "max_pages": MAX_PAGES})
-    validate_page_sizes(src, pages, dpi)
+    orig_src = src
+    src_sizes, box_output = validate_page_sizes(src, pages, dpi)
     if prep_info is not None:
         prep_info.setdefault("rotated", 0)
         prep_info.setdefault("split", 0)
         prep_info.setdefault("upgraded", 0)
-    cuts = {}
-    if prep_info is not None and action == "replace":
-        # Prepare orientation and spread cuts first so already-searchable PDFs can still be straightened and split.
-        if on_progress:
-            on_progress(stage="preparing")
-        prepared, cuts = prepare_pdf(src, work, pages, prep_info)
-        if prepared != src:
-            src = prepared
     existing_texts = {}
     if action != "flatten":
         if pages_with_text is _DEFAULT_PAGES_WITH_TEXT:
@@ -977,10 +993,20 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             has_text = pages_with_text(src, pages)
     else:
         has_text = set()
-    use_overlay = action != "flatten" and overlay and overlay_safe(src, pages)
-    missing_pages = [n for n in range(1, pages + 1) if not (use_overlay and n in has_text)]
-    if action == "replace" and missing_pages and not use_overlay:
+    use_overlay = action != "flatten" and overlay and overlay_safe(src, pages, box_output=box_output)
+    if action == "replace" and not use_overlay:
+        if len(has_text) == pages:
+            raise PdfRejected("already_searchable", "PDF already has text on every page")
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
+    cuts = {}
+    if prep_info is not None and action == "replace":
+        # Prepare orientation and spread cuts first so already-searchable PDFs can still be straightened and split.
+        if on_progress:
+            on_progress(stage="preparing")
+        prepared, cuts = prepare_pdf(src, work, pages, prep_info, src_sizes=src_sizes)
+        if prepared != src:
+            src = prepared
+    missing_pages = [n for n in range(1, pages + 1) if not (use_overlay and n in has_text)]
 
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
     cand_pdfs = {}
@@ -997,7 +1023,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     if allow_upgrade:
         replaceable = inspect_replaceable_ocr_pages(src, has_text)
         if replaceable:
-            sizes = page_sizes(src, pages)
+            sizes = src_sizes if src == orig_src else page_sizes(src, pages)
             char_counts = sorted(
                 len(re.sub(r"\s", "", existing_texts.get(n, "")))
                 for n in range(1, pages + 1)
@@ -1469,8 +1495,10 @@ def process_job(job):
             raise JobError("no_parents")  # a new file without `parents` would land in the root of My Drive
         src = os.path.join(work, "in.pdf")
         t_dl = time.time()
-        job["bytes_in"] = drive_download(job["_file_id"], token, src)
-        job["download_s"] = round(time.time() - t_dl, 2)
+        bytes_in = drive_download(job["_file_id"], token, src)
+        with JOBS_LOCK:
+            job["bytes_in"] = bytes_in
+            job["download_s"] = round(time.time() - t_dl, 2)
         _set_progress(job, stage="preparing")
         prep = {}
         try:
@@ -1521,15 +1549,17 @@ def process_job(job):
                     drive_revision_pin(job["_file_id"], old_prev, token, False)
                 except JobError:
                     pass
-            job["result_id"] = replaced["id"]
+            result_id = replaced["id"]
         else:
             base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
             created, size_out = drive_upload(base + " (flatten).pdf", parents, out, token)
             if created.get("parents") != parents:
                 raise JobError("created_elsewhere")
-            job["result_id"] = created["id"]
-        job["upload_s"] = round(time.time() - t_up, 2)
-        job["bytes_out"] = size_out
+            result_id = created["id"]
+        with JOBS_LOCK:
+            job["result_id"] = result_id
+            job["upload_s"] = round(time.time() - t_up, 2)
+            job["bytes_out"] = size_out
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1604,7 +1634,9 @@ def start_worker():
     with _WORKERS_LOCK:
         if _WORKERS_STARTED:
             return
-        threading.Thread(target=worker, name="ocr-worker", daemon=True).start()
+        count = _parse_ocr_workers(OCR_WORKERS)
+        for i in range(1, count + 1):
+            threading.Thread(target=worker, name=f"ocr-worker-{i}", daemon=True).start()
         threading.Thread(target=revert_worker, name="revert-worker", daemon=True).start()
         _WORKERS_STARTED = True
 
@@ -2016,7 +2048,7 @@ def main():
     if not ALLOWED_AUD:
         sys.exit("set OCR_ALLOWED_AUD to the add-on project's client ID (the aud field from tokeninfo)")
     langs = get_installed_languages()
-    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX, languages=langs)
+    log(ev="start", port=PORT, max_mb=MAX_BYTES // 1048576, max_pages=MAX_PAGES, dpi=DPI, queue_max=QUEUE_MAX, ocr_workers=OCR_WORKERS, languages=langs)
     start_worker()
     srv = BoundedHTTPServer((HOST, PORT), Handler)
 
