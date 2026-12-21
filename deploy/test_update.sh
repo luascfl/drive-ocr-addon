@@ -273,6 +273,20 @@ if run >/dev/null 2>&1; then
 fi
 ! grep -qE '^(scp|ssh) ' "$TMP/log"  # refusal happens before SCP or SSH
 
+# 5b. Optional SSH target host and ProxyJump keep curl pinned to public IP while routing SSH/SCP via jump
+: > "$TMP/log"
+: > "$STAGE_RECORD"
+printf 'VERSION = "0.1.2"\n' > "$TMP/installed.py"
+printf '%s\n' '{"ok":true,"version":"0.1.2","busy":false,"queued":0}' > "$TMP/health"
+OUTPUT="$(OCR_SSH_HOST=10.0.1.252 OCR_SSH_JUMP=ubuntu@100.88.159.110 run)"
+grep -Fq 'Server update complete: 0.1.3, idle.' <<< "$OUTPUT"
+grep -Fq -- '--resolve ocr.example.test:443:127.0.0.1' "$TMP/log"
+grep -Fq 'ProxyCommand=ssh ' "$TMP/log"
+grep -Fq ' -W %h:%p ubuntu@100.88.159.110' "$TMP/log"
+grep -Fq 'test@10.0.1.252' "$TMP/log"
+grep -Fq 'scp ' "$TMP/log"
+! grep -Fq 'test@127.0.0.1' "$TMP/log"
+
 # 6. Mismatched add-on version refusal
 : > "$TMP/log"
 printf "var OCR_VERSION = '0.1.2';\n" > "$MINI/addon/Code.gs"
@@ -281,4 +295,4 @@ if run --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 [ ! -s "$TMP/log" ]  # version validation happens before any network action
-printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal and version guard passed\n'
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal, SSH jump routing and version guard passed\n'

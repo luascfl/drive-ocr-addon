@@ -11,6 +11,7 @@ on:
       - web/**
       - deploy/setup.sh
       - deploy/update.sh
+      - deploy/push-addon.sh
   workflow_dispatch:
 
 permissions:
@@ -25,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: "!startsWith(github.event.head_commit.message, 'chore: bump version')"
+    outputs:
+      target_sha: ${{ steps.commit.outputs.target_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -43,9 +46,11 @@ jobs:
           fi
 
       - name: Verify and commit bumped version
+        id: commit
         run: |
           if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then
             echo "No version bump needed."
+            echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           python3 scripts/bump_version.py --check
@@ -57,3 +62,11 @@ jobs:
           git add VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md
           git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"
           git push origin HEAD:main
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: bump
+    uses: ./.github/workflows/deploy.yml
+    with:
+      ref: ${{ needs.bump.outputs.target_sha }}
+    secrets: inherit

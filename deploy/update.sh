@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Deploys the checked-out OCR server to the existing Oracle VM without interrupting an OCR job.
-# It deliberately does not update Apps Script: the add-on source is in addon/Code.gs, but the repository has no
-# Apps Script deployment credential. Paste that file in the editor after this script reports success.
+# It does not push Apps Script: use ./deploy/push-addon.sh for that separate step.
 #
 # usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
 #
 # Overrides for a recreated VM or a nonstandard workstation:
-#   OCR_IP_FILE, OCR_HOST_FILE, OCR_SSH_KEY, OCR_REMOTE_USER
+#   OCR_IP_FILE, OCR_HOST_FILE, OCR_SSH_KEY, OCR_REMOTE_USER,
+#   OCR_SSH_HOST, OCR_SSH_HOST_FILE, OCR_SSH_JUMP, OCR_SSH_JUMP_FILE,
+#   OCR_SSH_STRICT_HOST_KEY
 #
 # The cached host and IP are operator-local, intentionally outside git. The HTTPS health check is pinned to the cached
 # IP with curl --resolve: a stale nip.io DNS answer cannot make the script inspect or deploy to another server.
@@ -18,6 +19,8 @@ VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
 IP_FILE="${OCR_IP_FILE:-$HOME/.cache/ocr_micro_ip}"
 HOST_FILE="${OCR_HOST_FILE:-$HOME/.cache/ocr_host}"
+SSH_HOST_FILE="${OCR_SSH_HOST_FILE:-$(dirname "$IP_FILE")/ocr_ssh_host}"
+SSH_JUMP_FILE="${OCR_SSH_JUMP_FILE:-$(dirname "$IP_FILE")/ocr_ssh_jump}"
 SSH_KEY="${OCR_SSH_KEY:-$HOME/.ssh/oci_console_rsa}"
 REMOTE_USER="${OCR_REMOTE_USER:-ubuntu}"
 CHECK_ONLY=0
@@ -98,18 +101,45 @@ HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
 case "$IP" in *[!0-9.]*|*.*.*.*.*|.*|*.) echo "invalid cached IP: $IP" >&2; exit 2 ;; esac
 case "$HOST" in ''|*'/'*|*' '* ) echo "invalid cached host: $HOST" >&2; exit 2 ;; esac
 
+if [ -n "${OCR_SSH_HOST:-}" ]; then
+  SSH_HOST="$OCR_SSH_HOST"
+elif [ -f "$SSH_HOST_FILE" ]; then
+  SSH_HOST="$(tr -d '[:space:]' < "$SSH_HOST_FILE")"
+else
+  SSH_HOST="$IP"
+fi
+if ! [[ "$SSH_HOST" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "invalid SSH target host: $SSH_HOST" >&2
+  exit 2
+fi
+
+if [ -n "${OCR_SSH_JUMP:-}" ]; then
+  SSH_JUMP="$OCR_SSH_JUMP"
+elif [ -f "$SSH_JUMP_FILE" ]; then
+  SSH_JUMP="$(tr -d '[:space:]' < "$SSH_JUMP_FILE")"
+else
+  SSH_JUMP=""
+fi
+if [ -n "$SSH_JUMP" ] && ! [[ "$SSH_JUMP" =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+(:[0-9]+)?$ ]]; then
+  echo "invalid SSH jump host: $SSH_JUMP" >&2
+  exit 2
+fi
+
 print_addon_step() {
   cat <<EOF
-Add-on update still required:
-  1. Open the Apps Script editor for OCR for Drive.
-  2. Replace Code.gs with addon/Code.gs after replacing __OCR_URL__ with https://$HOST.
-  3. Save, reopen the Drive panel and check Version $VERSION.
+Add-on update step (separate from server deploy):
+  Run ./deploy/push-addon.sh (via clasp) to push addon/Code.gs with https://$HOST.
+  Or manually replace Code.gs in Apps Script with __OCR_URL__ set to https://$HOST and check Version $VERSION.
 EOF
 }
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "Dry run: local release $VERSION is consistent."
-  echo "Would check https://$HOST/health pinned to $IP, upload $SERVER_SRC, restart ocr, and require health version $VERSION."
+  if [ -n "$SSH_JUMP" ]; then
+    echo "Would check https://$HOST/health pinned to $IP, upload $SERVER_SRC to $REMOTE_USER@$SSH_HOST via jump $SSH_JUMP, restart ocr, and require health version $VERSION."
+  else
+    echo "Would check https://$HOST/health pinned to $IP, upload $SERVER_SRC to $REMOTE_USER@$SSH_HOST, restart ocr, and require health version $VERSION."
+  fi
   print_addon_step
   exit 0
 fi
@@ -142,9 +172,23 @@ if [ "$CHECK_ONLY" = 1 ]; then
 fi
 echo "Server is idle (currently $REMOTE_VERSION); deploying $VERSION."
 
-REMOTE="$REMOTE_USER@$IP"
-SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 "$REMOTE")
-SCP=(scp -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15)
+REMOTE="$REMOTE_USER@$SSH_HOST"
+CONNECT_TIMEOUT=15
+if [ -n "$SSH_JUMP" ]; then
+  CONNECT_TIMEOUT=45
+fi
+SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT")
+STRICT_HOST_KEY="${OCR_SSH_STRICT_HOST_KEY:-}"
+if [ -n "$STRICT_HOST_KEY" ] || [ -n "$SSH_JUMP" ]; then
+  EFFECTIVE_STRICT="${STRICT_HOST_KEY:-accept-new}"
+  SSH_OPTS+=(-o "StrictHostKeyChecking=$EFFECTIVE_STRICT")
+fi
+if [ -n "$SSH_JUMP" ]; then
+  PROXY_STRICT="${STRICT_HOST_KEY:-accept-new}"
+  SSH_OPTS+=(-o "ProxyCommand=ssh -i $SSH_KEY -o BatchMode=yes -o ConnectTimeout=$CONNECT_TIMEOUT -o StrictHostKeyChecking=$PROXY_STRICT -W %h:%p $SSH_JUMP")
+fi
+SSH=(ssh "${SSH_OPTS[@]}" "$REMOTE")
+SCP=(scp "${SSH_OPTS[@]}")
 
 REMOTE_DIR=""
 cleanup_remote_dir() {

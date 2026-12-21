@@ -14,7 +14,11 @@ Instructions and guidelines for contributors and coding agents working in `drive
 
 - `server/ocr_server.py` must stay **Python standard library only** — do not add third-party production dependencies.
 - Keep `VERSION`, `VERSION` in `server/ocr_server.py`, `OCR_VERSION` in `addon/Code.gs`, and `CHANGELOG.md` aligned when cutting a release (`server/test_server.py`, `scripts/bump_version.py --check`, and `deploy/update.sh --dry-run` verify version alignment).
-- Pushes to `main` touching runtime or deploy files trigger `.github/workflows/bump-version.yml`, which runs `scripts/bump_version.py --if-unchanged-since` to automatically bump the patch version across all four files unless the version was already changed in that push. It also supports `workflow_dispatch` for an on-demand patch bump.
+- Pushes to `main` touching runtime or deploy files trigger `.github/workflows/bump-version.yml`, which runs `scripts/bump_version.py --if-unchanged-since` to automatically bump the patch version across all four files unless the version was already changed in that push, then invokes `.github/workflows/deploy.yml` to deploy the OCR server (`deploy/update.sh` over Tailscale SSH) and push the Apps Script add-on (`deploy/push-addon.sh` via `clasp`). It also supports `workflow_dispatch` for an on-demand patch bump and deploy.
+- Required GitHub Actions secrets for automated deployment:
+  - Add-on (`deploy-addon`): `CLASP_RC_JSON`, `CLASP_SCRIPT_ID`, `OCR_HOST`.
+  - Server (`deploy-server`): `OCR_SSH_KEY`, `OCR_PUBLIC_IP`, `OCR_HOST`, optional `OCR_SSH_HOST` / `OCR_SSH_JUMP` (for private VCN jump routing), and either `TS_AUTHKEY` or `TS_OAUTH_CLIENT_ID` + `TS_OAUTH_SECRET` (optional `TS_TAGS` repository variable, defaulting to `tag:ci`).
+  - Jobs skip cleanly with a summary listing any missing secrets instead of failing when credentials are not configured.
 - Never commit real user documents; `samples/*` is ignored except `samples/synthetic/` and `samples/README.md`.
 - Private local notes and agent scratch files stay untracked (`.context/`, `GEMINI.md`, `CLAUDE.md`).
 
