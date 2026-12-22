@@ -1342,10 +1342,6 @@ def _ident_cache_put(h, key, exp, now):
     _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
 
 
-def _neg_cache_hit(h, now):
-    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
-
-
 def _neg_cache_put(h, now):
     _ttl_cache_put(IDENT_NEG_CACHE, IDENT_NEG_CACHE_MAX, h, True, now + IDENT_NEG_TTL, now)
 
