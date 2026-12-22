@@ -3922,6 +3922,322 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
   assert.ok(texts.some((t) => t.includes('OCR started: Locked2.pdf')));
 });
 
+test('Retrying failed or expired recent job supersedes old entry and hides stale retry buttons', () => {
+  const now = Date.now();
+  let jobCounter = 0;
+  let serverStatus = { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 3, run_s: 4 };
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-err-1',
+          fileId: 'f-1',
+          title: 'Invoice.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'ocr_timeout',
+          startedAt: now - 10 * 60 * 1000,
+          finishedAt: now - 9 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-2',
+          fileId: 'f-2',
+          title: 'Archive.pdf',
+          action: 'flatten',
+          status: 'expired',
+          startedAt: now - 70 * 60 * 1000,
+          finishedAt: now - 5 * 60 * 1000,
+        },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        jobCounter++;
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'j-retry-' + jobCounter }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const ids = JSON.parse(params.payload).jobIds;
+        const jobs = {};
+        ids.forEach((id) => { jobs[id] = serverStatus; });
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ jobs }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Initial status card shows Retry for both f-1 (error) and f-2 (expired)
+  const initialCard = h.ctx.buildStatusCard_();
+  const initialRecent = initialCard.sections.find((s) => s.header === 'Recent jobs');
+  const initialBtns = initialRecent.widgets.filter((w) => w.type === 'TextButton');
+  const f1RetryBtn = initialBtns.find((b) => b.text === 'Retry Invoice.pdf');
+  const f2RetryBtn = initialBtns.find((b) => b.text === 'Retry Archive.pdf');
+  assert.ok(f1RetryBtn, 'expected Retry button for f-1');
+  assert.ok(f2RetryBtn, 'expected Retry button for f-2');
+
+  // Click Retry on f-1 -> starts 1 job, marks j-err-1 superseded, hides Retry on j-err-1
+  const res1 = h.ctx.onOcrRecover({ parameters: f1RetryBtn.action.parameters });
+  assert.equal(res1.navigation.op, 'updateCard');
+  const stored1 = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(stored1.find((j) => j.jobId === 'j-err-1').superseded, true);
+  assert.ok(stored1.find((j) => j.jobId === 'j-retry-1'), 'expected new retry job appended');
+
+  const active1 = res1.navigation.card.sections.find((s) => s.header === 'Active jobs');
+  assert.ok(active1, 'expected Active jobs section');
+  assert.match(active1.widgets[0].text, /Invoice\.pdf/);
+  const recent1 = res1.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const recentBtns1 = recent1.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(recentBtns1.some((b) => b.text === 'Retry Invoice.pdf'), false, 'superseded error must hide Retry button');
+  assert.equal(recentBtns1.some((b) => b.text === 'Retry Archive.pdf'), true, 'unrelated expired job keeps Retry button');
+
+  // Click Retry on f-2 (expired) -> hides Retry on j-exp-2 while keeping Open link and history text
+  const res2 = h.ctx.onOcrRecover({ parameters: f2RetryBtn.action.parameters });
+  const stored2 = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(stored2.find((j) => j.jobId === 'j-exp-2').superseded, true);
+  const recent2 = res2.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const recentBtns2 = recent2.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(recentBtns2.some((b) => b.text === 'Retry Archive.pdf'), false, 'superseded expired job must hide Retry button');
+  assert.equal(recentBtns2.some((b) => b.text === 'Open Archive.pdf'), true, 'expired job retains Open link');
+
+  // Once j-retry-1 finishes, Recent jobs shows Open for completed job and keeps old error as history without Retry
+  serverStatus = { status: 'done', pages: 3, run_s: 12, result_id: 'res-f1' };
+  const doneCard = h.ctx.buildStatusCard_();
+  const doneRecent = doneCard.sections.find((s) => s.header === 'Recent jobs');
+  const doneParas = doneRecent.widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  assert.ok(doneParas.some((t) => t.includes('Invoice.pdf') && t.includes('Failed: OCR timed out')), 'older error remains readable as history');
+  const doneBtns = doneRecent.widgets.filter((w) => w.type === 'TextButton');
+  assert.ok(doneBtns.some((b) => b.text === 'Open Invoice.pdf' && b.openLink && b.openLink.url.includes('res-f1')));
+  assert.equal(doneBtns.some((b) => b.action && b.action.functionName === 'onOcrRecover'), false, 'no stale retry buttons remain');
+});
+
+test('buildStatusCard_ hides recovery buttons on non-latest records and respects active action conflict rules', () => {
+  const now = Date.now();
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        // Legacy older error (without superseded flag) followed by newer done job for same fileId
+        { jobId: 'j-old-err', fileId: 'f-done', title: 'Finished.pdf', action: 'replace', status: 'error', error: 'drive_error', startedAt: now - 50000 },
+        { jobId: 'j-new-done', fileId: 'f-done', title: 'Finished.pdf', action: 'replace', status: 'done', result_id: 'res-done', startedAt: now - 40000 },
+        // Active flatten does NOT block replace recovery, but DOES block flatten recovery
+        { jobId: 'j-act-flat', fileId: 'f-flat-ok', title: 'FlatOk.pdf', action: 'flatten', startedAt: now - 30000 },
+        { jobId: 'j-err-rep', fileId: 'f-flat-ok', title: 'FlatOk.pdf', action: 'replace', status: 'error', error: 'ocr_timeout', startedAt: now - 20000 },
+        { jobId: 'j-act-flat2', fileId: 'f-flat-blk', title: 'FlatBlock.pdf', action: 'flatten', startedAt: now - 30000 },
+        { jobId: 'j-err-flat', fileId: 'f-flat-blk', title: 'FlatBlock.pdf', action: 'replace', status: 'error', error: 'already_searchable', startedAt: now - 20000 },
+        // Active replace blocks flatten recovery
+        { jobId: 'j-act-rep', fileId: 'f-rep-blk', title: 'RepBlock.pdf', action: 'replace', startedAt: now - 30000 },
+        { jobId: 'j-err-flat2', fileId: 'f-rep-blk', title: 'RepBlock.pdf', action: 'replace', status: 'error', error: 'already_searchable', startedAt: now - 20000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const ids = JSON.parse(params.payload).jobIds;
+        const jobs = {};
+        ids.forEach((id) => { jobs[id] = { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2 }; });
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ jobs }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  const btns = recent.widgets.filter((w) => w.type === 'TextButton');
+  const labels = btns.map((b) => b.text);
+
+  assert.ok(labels.includes('Open Finished.pdf'));
+  assert.equal(labels.includes('Retry Finished.pdf'), false, 'non-latest error must not render Retry');
+  assert.equal(labels.includes('Retry FlatOk.pdf'), true, 'active flatten does not block replace recovery');
+  assert.equal(labels.includes('Flatten and re-OCR FlatBlock.pdf'), false, 'active flatten blocks duplicate flatten recovery');
+  assert.equal(labels.includes('Flatten and re-OCR RepBlock.pdf'), false, 'active replace blocks flatten recovery');
+});
+
+test('onOcrRecover blocks duplicate submissions while conflicting job is active and allows non-conflicting replace during flatten', () => {
+  const now = Date.now();
+  const makeHarnessForActive = (activeAction) => createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-err', fileId: 'f-1', title: 'A <B>.pdf', action: activeAction, status: 'error', error: 'ocr_timeout', startedAt: now - 60000 },
+        { jobId: 'j-act', fileId: 'f-1', title: 'A <B>.pdf', action: activeAction, startedAt: now - 10000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            jobs: { 'j-act': { status: 'running', stage: 'ocr', pages_done: 2, pages_total: 5 } },
+          }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'j-new' }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Active replace blocks replace, revert, and flatten
+  for (const targetAction of ['replace', 'revert', 'flatten']) {
+    const h = makeHarnessForActive('replace');
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: targetAction, origAction: 'replace' } });
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, `active replace must block ${targetAction}`);
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs/status')).length, 1, 'should sync active jobs once without duplicate status poll');
+    assert.equal(res.navigation.op, 'updateCard');
+    assert.match(res.notification.text, /OCR is already running for A <B>\.pdf/i);
+    const noticeText = res.navigation.card.sections[0].widgets[0].text;
+    assert.match(noticeText, /OCR is already running for A &lt;B&gt;\.pdf/);
+    assert.doesNotMatch(noticeText, /<font/i);
+  }
+
+  // Active revert blocks replace, revert, and flatten
+  for (const targetAction of ['replace', 'revert', 'flatten']) {
+    const h = makeHarnessForActive('revert');
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: targetAction, origAction: 'revert' } });
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, `active revert must block ${targetAction}`);
+    assert.match(res.notification.text, /Revert is already running/i);
+  }
+
+  // Active flatten blocks duplicate flatten, but allows replace
+  const hFlatBlock = makeHarnessForActive('flatten');
+  const resFlatBlock = hFlatBlock.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'flatten', origAction: 'flatten' } });
+  assert.equal(hFlatBlock.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, 'active flatten must block duplicate flatten');
+  assert.match(resFlatBlock.notification.text, /Flatten is already running/i);
+
+  const hFlatAllow = makeHarnessForActive('flatten');
+  const resFlatAllow = hFlatAllow.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'replace', origAction: 'replace' } });
+  assert.equal(hFlatAllow.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 1, 'active flatten must allow replace');
+  assert.equal(resFlatAllow.navigation.op, 'updateCard');
+});
+
+test('onOcrRecover succeeds after prior active job finishes, fails, or expires during syncActiveJobs_', () => {
+  const now = Date.now();
+  const terminalPayloads = [
+    { label: 'done', state: { status: 'done', pages: 2, run_s: 5, result_id: 'res-1' } },
+    { label: 'error', state: { status: 'error', error: 'drive_error' } },
+    { label: 'expired', state: { status: 'expired' } },
+  ];
+
+  for (const tc of terminalPayloads) {
+    let statusCalls = 0;
+    const h = createHarness({
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          { jobId: 'j-prev-act', fileId: 'f-1', title: 'Scan.pdf', action: 'replace', startedAt: now - 20000 },
+        ]),
+      },
+      onFetch(url, params) {
+        if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+          statusCalls++;
+          const ids = JSON.parse(params.payload).jobIds;
+          const jobs = {};
+          ids.forEach((id) => {
+            jobs[id] = id === 'j-prev-act' ? tc.state : { status: 'queued', action: 'replace', queue_pos: 1 };
+          });
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ jobs }) };
+        }
+        if (params && params.method === 'post' && url.endsWith('/jobs')) {
+          return { getResponseCode: () => 202, getContentText: () => JSON.stringify({ jobId: 'j-after-' + tc.label }) };
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'Scan.pdf', action: 'replace', origAction: 'replace' } });
+    assert.ok(statusCalls >= 1, `${tc.label}: expected syncActiveJobs_ to poll /jobs/status`);
+    const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+    assert.equal(postJobs.length, 1, `${tc.label}: expected startJob_ to run after sync`);
+    assert.equal(res.navigation.op, 'updateCard');
+    assert.match(res.notification.text, /OCR started: Scan\.pdf/);
+  }
+});
+
+test('no_parents error renders Start OCR recovery button and submits replace action when clicked', () => {
+  const now = Date.now();
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-np-no-id',
+          title: 'OrphanNoId.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'no_parents',
+          startedAt: now - 30000,
+          finishedAt: now - 20000,
+        },
+        {
+          jobId: 'j-np-1',
+          fileId: 'f-np-1',
+          title: 'SharedFile.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'no_parents',
+          startedAt: now - 15000,
+          finishedAt: now - 10000,
+        },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return { getResponseCode: () => 202, getContentText: () => JSON.stringify({ jobId: 'j-np-replace' }) };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ jobs: { 'j-np-replace': { status: 'queued', action: 'replace' } } }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  const btns = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(btns.length, 1, 'only no_parents entry with fileId renders a recovery button');
+  assert.equal(btns[0].text, 'Start OCR SharedFile.pdf');
+  assert.equal(btns[0].style, 'FILLED');
+  assert.equal(btns[0].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, btns[0].action.parameters), {
+    fileId: 'f-np-1',
+    title: 'SharedFile.pdf',
+    action: 'replace',
+    origAction: 'flatten',
+  });
+
+  // Clicking Start OCR submits a replace job and supersedes the no_parents failure
+  const res = h.ctx.onOcrRecover({ parameters: btns[0].action.parameters });
+  assert.equal(res.navigation.op, 'updateCard');
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  const sent = JSON.parse(postJobs[0].params.payload);
+  assert.equal(sent.fileId, 'f-np-1');
+  assert.equal(sent.action, 'replace');
+
+  const updatedRecent = res.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const updatedBtns = updatedRecent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(updatedBtns.length, 0, 'superseded no_parents entry hides Start OCR button');
+});
+
+test('onOcrRecover grant and reauthorize flows remain unaffected when no job is running', () => {
+  const h = createHarness();
+  const reauthRes = h.ctx.onOcrRecover({ parameters: { fileId: 'f-auth', title: 'Auth.pdf', action: 'reauthorize', origAction: 'replace' } });
+  assert.equal(reauthRes.navigation.op, 'pushCard');
+  assert.equal(h.fetchCalls.length, 0);
+
+  const grantRes = h.ctx.onOcrRecover({ parameters: { fileId: 'f-grant', title: 'Grant.pdf', action: 'grant', origAction: 'replace' } });
+  assert.deepEqual(grantRes.requestedFileScopes, ['f-grant']);
+  assert.equal(h.fetchCalls.length, 0);
+});
+
 
 let passed = 0;
 for (const t of tests) {
