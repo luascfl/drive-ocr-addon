@@ -196,14 +196,38 @@ def _ensure_worker():
         _WORKER_STARTED = True
 
 
-ensure_worker = _ensure_worker
+class _ServerHarnessTestCase(unittest.TestCase):
+    """Shared local FakeGoogle + S.Handler integration test harness."""
 
+    GOOGLE_HANDLER: ClassVar[type[BaseHTTPRequestHandler]] = FakeGoogle
+    SERVER_FACTORY: ClassVar[type[ThreadingHTTPServer]] = ThreadingHTTPServer
+    SERVER_KWARGS: ClassVar[dict[str, object]] = {}
+    START_WORKER: ClassVar[bool] = False
+    USE_TEMP_DIR: ClassVar[bool] = False
+    _BASE_SAVED_ATTRS: ClassVar[tuple[str, ...]] = (
+        "TOKEN",
+        "ALLOWED_AUD",
+        "TOKENINFO",
+        "DRIVE_API",
+        "DRIVE_UPLOAD",
+        "log",
+        "USER_ACTIVE_MAX",
+        "USER_DAILY_MAX",
+    )
+    EXTRA_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
+    RESET_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
+    DEFAULT_FILE_NAME: ClassVar[str] = "Relatorio.pdf"
+    DEFAULT_FILE_PARENTS: ClassVar[tuple[str, ...]] = ("PASTA_1",)
+    DEFAULT_FILE_DATA: ClassVar[bytes] = b"%PDF-1.4\n%fake\n"
+    DEFAULT_SUBMIT_EXTRA: ClassVar[dict[str, object]] = {}
+    DEFAULT_WAIT_TIMEOUT: ClassVar[float] = 15
+    DEFAULT_WAIT_INTERVAL: ClassVar[float] = 0.05
 
-@unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
-class JobFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        saved_names = dict.fromkeys((*cls._BASE_SAVED_ATTRS, *cls.EXTRA_SAVED_ATTRS))
+        cls._saved = {name: getattr(S, name) for name in saved_names}
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), cls.GOOGLE_HANDLER)
         threading.Thread(target=cls.google.serve_forever, daemon=True).start()
         port = cls.google.server_port
         S.TOKEN = SERVICE_TOKEN
@@ -211,55 +235,116 @@ class JobFlow(unittest.TestCase):
         S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
         S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
         S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        S.INSTALLED_LANGS = None
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
-        _ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        if cls.START_WORKER:
+            _ensure_worker()
+        cls.srv = cls.SERVER_FACTORY(("127.0.0.1", 0), S.Handler, **cls.SERVER_KWARGS)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.tmp = tempfile.mkdtemp()
-        cls.pdf = os.path.join(cls.tmp, "a.pdf")
-        synthetic_pdf(cls.pdf)
-        with open(cls.pdf, "rb") as f:
-            cls.pdf_bytes = f.read()
+        if cls.USE_TEMP_DIR:
+            cls.tmp = tempfile.mkdtemp()
 
     @classmethod
     def tearDownClass(cls):
-        cls.google.shutdown()
         cls.srv.shutdown()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        cls.srv.server_close()
+        cls.google.shutdown()
+        cls.google.server_close()
+        for name, value in cls._saved.items():
+            setattr(S, name, value)
+        if cls.USE_TEMP_DIR and hasattr(cls, "tmp"):
+            shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.files = {}
+        FakeGoogle.uploads = []
+        FakeGoogle.gate = None
+        FakeGoogle.after_download = None
         FakeGoogle.pins = []
         FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.IDENT_NEG_CACHE.clear()
+        FakeGoogle.multipart_requests = []
+        FakeGoogle.next_status = None
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+            S.USER_JOBS.clear()
         S.IP_LIMITER.clear()
-        S.USER_JOBS.clear()
         S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        for name in self.RESET_SAVED_ATTRS:
+            setattr(S, name, self._saved[name])
         self.logs.clear()
 
-    def add(self, fid, data=None, **meta):
-        data = self.pdf_bytes if data is None else data
-        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_ORIGINAL_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+    def tearDown(self):
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+            FakeGoogle.gate = None
+        for name in self.RESET_SAVED_ATTRS:
+            setattr(S, name, self._saved[name])
 
-    def wait(self, jid, token, timeout=60):
+    def _default_file_data(self):
+        return self.DEFAULT_FILE_DATA
+
+    def add(self, fid, data=None, *, head="rev1", revisions=None, props=None, pinned=None, **meta):
+        if data is None:
+            data = self._default_file_data()
+        m = {
+            "id": fid,
+            "name": self.DEFAULT_FILE_NAME,
+            "mimeType": "application/pdf",
+            "parents": list(self.DEFAULT_FILE_PARENTS),
+            "size": str(len(data)),
+        }
+        m.update(meta)
+        FakeGoogle.files[fid] = {
+            "meta": m,
+            "data": data,
+            "revisions": dict(revisions) if revisions is not None else {head: data},
+            "head": head,
+            "pinned": set(pinned) if pinned is not None else set(),
+            "props": dict(props) if props is not None else {},
+        }
+        return FakeGoogle.files[fid]
+
+    def submit(self, token, fid="ARQUIVO_0001", **extra):
+        payload = {"fileId": fid, **self.DEFAULT_SUBMIT_EXTRA, **extra}
+        return call(self.base, "POST", "/jobs", payload, token=token)
+
+    def wait(self, jid, token, timeout=None, interval=None):
+        timeout = self.DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+        interval = self.DEFAULT_WAIT_INTERVAL if interval is None else interval
         end = time.time() + timeout
         while time.time() < end:
             code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
             self.assertEqual(code, 200)
             if st["status"] in ("done", "error"):
                 return st
-            time.sleep(0.3)
-        self.fail("job did not finish")
+            time.sleep(interval)
+        self.fail(f"job {jid} did not finish in {timeout}s")
 
-    def submit(self, token, fid="ARQUIVO_0001", **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+@unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
+class JobFlow(_ServerHarnessTestCase):
+    START_WORKER = True
+    USE_TEMP_DIR = True
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS",)
+    DEFAULT_FILE_PARENTS = ("PASTA_ORIGINAL_1",)
+    DEFAULT_WAIT_TIMEOUT = 60
+    DEFAULT_WAIT_INTERVAL = 0.3
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        S.INSTALLED_LANGS = None
+        cls.pdf = os.path.join(cls.tmp, "a.pdf")
+        synthetic_pdf(cls.pdf)
+        with open(cls.pdf, "rb") as f:
+            cls.pdf_bytes = f.read()
+
+    def _default_file_data(self):
+        return self.pdf_bytes
 
     def test_replace_overwrites_the_original_content_with_the_user_token(self):
         self.add("ARQUIVO_0001")
@@ -2285,41 +2370,8 @@ class DriveMultipartTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "drive_not_found")
 
 
-class TokenInfoPostTest(unittest.TestCase):
+class TokenInfoPostTest(_ServerHarnessTestCase):
     """Verifies that /tokeninfo receives OAuth tokens in a POST form body with no query string."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        FakeGoogle.requests = []
-        FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.IDENT_NEG_CACHE.clear()
-        S.IP_LIMITER.clear()
-        self.logs.clear()
 
     def test_tokeninfo_receives_post_form_body_and_empty_query_string(self):
         token = tok("ana+1=2&3")
@@ -2413,68 +2465,17 @@ class FindGutterTests(unittest.TestCase):
         self.assertAlmostEqual(cut, (84 + 90) / 2 / w, delta=1e-9)
 
 
-class RevisionValidationTest(unittest.TestCase):
+class RevisionValidationTest(_ServerHarnessTestCase):
     """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
+
+    START_WORKER = True
+    USE_TEMP_DIR = True
+    DEFAULT_FILE_NAME = "Doc.pdf"
+    DEFAULT_FILE_PARENTS = ("FOLDER_1",)
 
     SHARED_PDF = b"%PDF-1.4\n%shared ocr pdf\n"
     ORIG_PDF = b"%PDF-1.4\n%original pdf\n"
     CANARY_PDF = b"%PDF-1.4\n%secret canary pdf\n"
-
-    @classmethod
-    def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        S.start_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.tmp = tempfile.mkdtemp()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        FakeGoogle.requests = []
-        FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        self.logs.clear()
-
-    def _add(self, fid, data, head="rev1", revisions=None, props=None):
-        FakeGoogle.files[fid] = {
-            "meta": {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))},
-            "data": data,
-            "revisions": dict(revisions or {head: data}),
-            "head": head,
-            "pinned": set(),
-            "props": dict(props or {}),
-        }
-
-    def _wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
 
     def test_revert_rejects_traversal_and_malformed_revision_ids(self):
         malicious_revs = (
@@ -2497,13 +2498,13 @@ class RevisionValidationTest(unittest.TestCase):
                 FakeGoogle.uploads.clear()
                 FakeGoogle.pins.clear()
                 FakeGoogle.requests.clear()
-                self._add("canaryTargetFileId123", self.CANARY_PDF)
-                self._add("sharedFileId123456", self.SHARED_PDF, head="rev2",
-                          revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
-                          props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
+                self.add("canaryTargetFileId123", self.CANARY_PDF)
+                self.add("sharedFileId123456", self.SHARED_PDF, head="rev2",
+                         revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
+                         props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
                 code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
                 self.assertEqual(code, 202)
-                st = self._wait(r["jobId"], t)
+                st = self.wait(r["jobId"], t)
                 self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"))
                 for method, raw_path in FakeGoogle.requests:
                     norm = posixpath.normpath(urlparse(raw_path).path)
@@ -2522,23 +2523,23 @@ class RevisionValidationTest(unittest.TestCase):
                 FakeGoogle.uploads.clear()
                 FakeGoogle.pins.clear()
                 FakeGoogle.requests.clear()
-                self._add("sharedFileId123456", self.SHARED_PDF, head="head1",
-                          revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
-                          props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
+                self.add("sharedFileId123456", self.SHARED_PDF, head="head1",
+                         revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
+                         props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
                 FakeGoogle.files["sharedFileId123456"]["pinned"].add(rev_id)
                 code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
                 self.assertEqual(code, 202)
-                st = self._wait(r["jobId"], t)
+                st = self.wait(r["jobId"], t)
                 self.assertEqual((st["status"], st["action"]), ("done", "revert"), st)
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.ORIG_PDF)
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["props"], {})
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["pinned"], set())
 
     def test_replace_skips_unpinning_malformed_old_prev_revision(self):
-        self._add("canaryTargetFileId123", self.CANARY_PDF)
-        self._add("sharedFileId123456", self.ORIG_PDF, head="rev1",
-                  revisions={"rev1": self.ORIG_PDF},
-                  props={"ocrPrevRev": "../../canaryTargetFileId123"})
+        self.add("canaryTargetFileId123", self.CANARY_PDF)
+        self.add("sharedFileId123456", self.ORIG_PDF, head="rev1",
+                 revisions={"rev1": self.ORIG_PDF},
+                 props={"ocrPrevRev": "../../canaryTargetFileId123"})
         old_ocr_pdf = S.ocr_pdf
 
         def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
@@ -2552,7 +2553,7 @@ class RevisionValidationTest(unittest.TestCase):
             t = tok("ana")
             code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "replace"}, token=t)
             self.assertEqual(code, 202)
-            st = self._wait(r["jobId"], t)
+            st = self.wait(r["jobId"], t)
         finally:
             S.ocr_pdf = old_ocr_pdf
         self.assertEqual(st["status"], "done", st)
@@ -2662,83 +2663,15 @@ class LanguageSupport(unittest.TestCase):
         self.assertEqual(code, 400, body)
 
 
-class StructuredErrorTests(unittest.TestCase):
+class StructuredErrorTests(_ServerHarnessTestCase):
     """Tests for structured error_details, 429 quota differentiation, and privacy invariants (no external OCR binaries needed)."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = {
-            "TOKEN": S.TOKEN,
-            "ALLOWED_AUD": S.ALLOWED_AUD,
-            "TOKENINFO": S.TOKENINFO,
-            "DRIVE_API": S.DRIVE_API,
-            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
-            "log": S.log,
-            "MAX_PAGES": S.MAX_PAGES,
-            "MAX_BYTES": S.MAX_BYTES,
-            "USER_ACTIVE_MAX": S.USER_ACTIVE_MAX,
-            "USER_DAILY_MAX": S.USER_DAILY_MAX,
-            "run": S.run,
-        }
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        _ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        for k, v in cls._saved.items():
-            setattr(S, k, v)
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        S.IDENT_CACHE.clear()
-        S.USER_JOBS.clear()
-        S.JOBS.clear()
-        S.MAX_PAGES = self._saved["MAX_PAGES"]
-        S.MAX_BYTES = self._saved["MAX_BYTES"]
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.run = self._saved["run"]
-        self.logs.clear()
-
-    def tearDown(self):
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-        S.MAX_PAGES = self._saved["MAX_PAGES"]
-        S.MAX_BYTES = self._saved["MAX_BYTES"]
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.run = self._saved["run"]
-
-    def add(self, fid, data=b"%PDF-1.4\n%%EOF\n", **meta):
-        m = {"id": fid, "name": "Scan_livro.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
-
-    def submit(self, token, fid, **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
-
-    def wait(self, jid, token, timeout=10):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("MAX_PAGES", "MAX_BYTES", "run")
+    RESET_SAVED_ATTRS = ("MAX_PAGES", "MAX_BYTES", "run")
+    DEFAULT_FILE_NAME = "Scan_livro.pdf"
+    DEFAULT_FILE_DATA = b"%PDF-1.4\n%%EOF\n"
+    DEFAULT_WAIT_TIMEOUT = 10
 
     def test_too_many_pages_returns_error_details_with_active_limit(self):
         self.add("FILE_PAGES_01")
@@ -2836,66 +2769,10 @@ class StructuredErrorTests(unittest.TestCase):
         self.assertNotIn("error_details", st2)
 
 
-_ORIG_OCR_PDF = S.ocr_pdf
-
-
-class BatchStatusAndProgressTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        cls.google.shutdown()
-        cls.srv.shutdown()
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.ocr_pdf = _ORIG_OCR_PDF
-        self.logs.clear()
-
-    def tearDown(self):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-
-    def add(self, fid, data=b"%PDF-1.4\n%fake\n", **meta):
-        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
-
-    def submit(self, token, fid="ARQUIVO_0001", **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
-
-    def wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
+class BatchStatusAndProgressTests(_ServerHarnessTestCase):
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("ocr_pdf",)
+    RESET_SAVED_ATTRS = ("ocr_pdf",)
 
     def test_progress_stages_and_page_updates_in_get_and_batch_status(self):
         self.add("ARQUIVO_PROG_01")
@@ -3576,66 +3453,20 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
 
 
-class OcrLockAndRevertLaneTests(unittest.TestCase):
+class OcrLockAndRevertLaneTests(_ServerHarnessTestCase):
     """Regression tests for CPU-scoped OCR_LOCK, dedicated revert lane, per-lane queue_pos, and /health."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = {
-            "TOKEN": S.TOKEN,
-            "ALLOWED_AUD": S.ALLOWED_AUD,
-            "TOKENINFO": S.TOKENINFO,
-            "DRIVE_API": S.DRIVE_API,
-            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
-            "INSTALLED_LANGS": S.INSTALLED_LANGS,
-            "log": S.log,
-            "ocr_pdf": S.ocr_pdf,
-            "drive_replace": S.drive_replace,
-            "drive_download": S.drive_download,
-        }
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        ensure_worker()
-        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=15.0)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        for k, v in cls._saved.items():
-            setattr(S, k, v)
+    START_WORKER = True
+    SERVER_FACTORY = S.BoundedHTTPServer
+    SERVER_KWARGS: ClassVar[dict[str, object]] = {"max_workers": 16, "socket_timeout": 15.0}
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS", "ocr_pdf", "drive_replace", "drive_download")
+    RESET_SAVED_ATTRS = ("ocr_pdf", "drive_replace", "drive_download")
+    DEFAULT_SUBMIT_EXTRA: ClassVar[dict[str, object]] = {"lang": "eng"}
+    DEFAULT_WAIT_INTERVAL = 0.02
 
     def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        super().setUp()
         S.INSTALLED_LANGS = ["eng", "por"]
-        S.ocr_pdf = _ORIG_OCR_PDF
-        S.drive_replace = self._saved["drive_replace"]
-        S.drive_download = self._saved["drive_download"]
-        self.logs.clear()
-
-    def tearDown(self):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        S.drive_replace = self._saved["drive_replace"]
-        S.drive_download = self._saved["drive_download"]
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-            FakeGoogle.gate = None
 
     @staticmethod
     def _fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
@@ -3645,32 +3476,14 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
 
     def add(self, fid, data=b"%PDF-1.4\n%fake\n", revertable=False, orig=b"%PDF-1.4\n%orig\n"):
-        entry = {
-            "meta": {"id": fid, "name": fid + ".pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))},
-            "data": data,
-            "revisions": {"rev1": data},
-            "head": "rev1",
-            "pinned": set(),
-            "props": {},
-        }
+        revisions = {"rev1": data}
+        pinned = set()
+        props = {}
         if revertable:
-            entry["revisions"]["rev0"] = orig
-            entry["pinned"].add("rev0")
-            entry["props"] = {"ocrPrevRev": "rev0", "ocrMd5": hashlib.md5(data).hexdigest(), "ocrAt": "2026-12-18"}
-        FakeGoogle.files[fid] = entry
-
-    def submit(self, token, fid, **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, "lang": "eng", **extra}, token=token)
-
-    def wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.02)
-        self.fail(f"job {jid} did not finish in {timeout}s")
+            revisions["rev0"] = orig
+            pinned.add("rev0")
+            props = {"ocrPrevRev": "rev0", "ocrMd5": hashlib.md5(data).hexdigest(), "ocrAt": "2026-12-18"}
+        return super().add(fid, data, name=fid + ".pdf", revisions=revisions, pinned=pinned, props=props)
 
     def _post_process(self, pdf_bytes=b"%PDF-1.4\n%sync\n", query="lang=eng"):
         req = urllib.request.Request(
@@ -4257,49 +4070,23 @@ class CountingFakeGoogle(FakeGoogle):
         return super().do_POST()
 
 
-class BatchJobApiTests(unittest.TestCase):
+class BatchJobApiTests(_ServerHarnessTestCase):
     """Unit and regression tests for POST /jobs/status and POST /jobs/batch (no OCR binaries required)."""
+
+    GOOGLE_HANDLER = CountingFakeGoogle
+    EXTRA_SAVED_ATTRS = ("QUEUE", "QUEUE_MAX", "INSTALLED_LANGS")
 
     @classmethod
     def setUpClass(cls):
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
-                      S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS)
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), CountingFakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        super().setUpClass()
         S.INSTALLED_LANGS = ("por", "eng", "ara", "heb")
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.shutdown()
-        cls.google.shutdown()
-        (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
-         S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS) = cls._saved
 
     def setUp(self):
+        super().setUp()
         CountingFakeGoogle.tokeninfo_calls = 0
         CountingFakeGoogle.about_calls = 0
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.USER_JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.IDENT_NEG_CACHE.clear()
-        S.IP_LIMITER.clear()
         S.QUEUE_MAX = 5
         S.QUEUE = S.queue.Queue(maxsize=S.QUEUE_MAX)
-        S.USER_ACTIVE_MAX = 2
-        S.USER_DAILY_MAX = 30
-        self.logs.clear()
 
     def test_batch_status_polls_10_jobs_with_single_identify_and_isolates_foreign_and_pruned(self):
         ana, bia = tok("ana"), tok("bia")
