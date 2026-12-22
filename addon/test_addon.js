@@ -3773,6 +3773,219 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
   assert.ok(texts.some((t) => t.includes('OCR started: Locked2.pdf')));
 });
 
+test('queued job records truncate titles to MAX_TITLE_LEN and preserve timestamp semantics across startJob_, batch, and 404 fallback', () => {
+  const longTitle = 'A'.repeat(150) + '.pdf';
+  const expectedTitle = longTitle.slice(0, 120);
+
+  // 1. startJob_ uses Date.now() and truncates title
+  let clockSingle = 1_700_000_001_000;
+  const hSingle = createHarness({
+    Date: { now: () => ++clockSingle },
+    onFetch(url) {
+      if (url.endsWith('/jobs')) return [202, { jobId: 'single_1' }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hSingle.ctx.startJob_({ id: 'F_SINGLE', title: longTitle }, 'replace', 'por');
+  const singleSaved = JSON.parse(hSingle.propsStore.OCR_JOBS);
+  assert.equal(singleSaved.length, 1);
+  assert.deepEqual(singleSaved[0], {
+    jobId: 'single_1',
+    fileId: 'F_SINGLE',
+    title: expectedTitle,
+    action: 'replace',
+    startedAt: 1_700_000_001_001,
+  });
+
+  // 2. /jobs/batch success path truncates title and shares one `now` timestamp across all accepted items
+  let clockBatch = 1_700_000_002_000;
+  const hBatch = createHarness({
+    Date: { now: () => ++clockBatch },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        return [200, {
+          results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: `batch_${idx + 1}` })),
+          queued: body.items.length,
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const batchOut = hBatch.ctx.startJobsBatch_(
+    [
+      { id: 'F_B1', title: longTitle },
+      { id: 'F_B2', title: '' },
+    ],
+    'flatten',
+    'eng'
+  );
+  assert.equal(batchOut.started, 2);
+  assert.equal(batchOut.newJobs.length, 2);
+  assert.deepEqual(Object.assign({}, batchOut.newJobs[0]), {
+    jobId: 'batch_1',
+    fileId: 'F_B1',
+    title: expectedTitle,
+    action: 'flatten',
+    startedAt: 1_700_000_002_001,
+  });
+  assert.deepEqual(Object.assign({}, batchOut.newJobs[1]), {
+    jobId: 'batch_2',
+    fileId: 'F_B2',
+    title: '',
+    action: 'flatten',
+    startedAt: 1_700_000_002_001,
+  });
+
+  // 3. 404 serial fallback truncates title and uses per-item Date.now()
+  let clockFallback = 1_700_000_003_000;
+  let serialIdx = 0;
+  const hFallback = createHarness({
+    Date: { now: () => ++clockFallback },
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+      if (url.endsWith('/jobs')) {
+        serialIdx++;
+        return [202, { jobId: `fb_${serialIdx}` }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const fbOut = hFallback.ctx.startJobsBatch_(
+    [
+      { id: 'F_FB1', title: longTitle },
+      { id: 'F_FB2', title: longTitle },
+    ],
+    'revert',
+    'por'
+  );
+  assert.equal(fbOut.started, 2);
+  assert.equal(fbOut.newJobs.length, 2);
+  assert.equal(fbOut.newJobs[0].title, expectedTitle);
+  assert.equal(fbOut.newJobs[1].title, expectedTitle);
+  // First Date.now() is captured at startJobsBatch_ entry (..3001), then per-item calls get ..3002 and ..3003
+  assert.equal(fbOut.newJobs[0].startedAt, 1_700_000_003_002);
+  assert.equal(fbOut.newJobs[1].startedAt, 1_700_000_003_003);
+});
+
+test('startJobsBatch_ preserves error-flag parity across per-item, 404 fallback, and top-level error branches', () => {
+  const cases = [
+    {
+      name: '401 auth error leaves failed and lastError untouched',
+      httpCode: 401,
+      body: { error: 'unauthorized' },
+      expectFlags: {
+        authFailed: true,
+        rateLimited: false,
+        queueFull: false,
+        staleLanguage: false,
+        activeLimit: false,
+      },
+      expectEmptyLastError: true,
+      expectFailed: { perItem: 0, fallback: 0, topLevel: 0 },
+    },
+    {
+      name: '429 active_limit sets rateLimited and activeLimit',
+      httpCode: 429,
+      body: { error: 'active_limit', error_details: { active: 2, max_active: 2 } },
+      expectFlags: {
+        authFailed: false,
+        rateLimited: true,
+        queueFull: false,
+        staleLanguage: false,
+        activeLimit: true,
+      },
+      expectLastErrorMatch: /Active job limit reached/,
+      expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
+    },
+    {
+      name: '503 queue_full sets queueFull',
+      httpCode: 503,
+      body: { error: 'queue_full' },
+      expectFlags: {
+        authFailed: false,
+        rateLimited: false,
+        queueFull: true,
+        staleLanguage: false,
+        activeLimit: false,
+      },
+      expectLastErrorMatch: /server queue is full/i,
+      expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
+    },
+    {
+      name: '400 unsupported language sets staleLanguage',
+      httpCode: 400,
+      body: { error: 'unsupported language' },
+      expectFlags: {
+        authFailed: false,
+        rateLimited: false,
+        queueFull: false,
+        staleLanguage: true,
+        activeLimit: false,
+      },
+      expectLastErrorMatch: /language/i,
+      expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
+    },
+  ];
+
+  const twoItems = [
+    { id: 'F1', title: 'One.pdf' },
+    { id: 'F2', title: 'Two.pdf' },
+  ];
+
+  for (const tc of cases) {
+    // 1. Per-item /jobs/batch error branch
+    const hPerItem = createHarness({
+      onFetch(url, params) {
+        if (url.endsWith('/jobs/batch')) {
+          const items = JSON.parse(params.payload).items;
+          return [200, {
+            results: items.map((it) => Object.assign({ fileId: it.fileId, http: tc.httpCode }, tc.body)),
+            queued: 0,
+          }];
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const outPerItem = hPerItem.ctx.startJobsBatch_(twoItems, 'replace', 'por');
+
+    // 2. 404 serial fallback error branch
+    const hFallback = createHarness({
+      onFetch(url) {
+        if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+        if (url.endsWith('/jobs')) return [tc.httpCode, tc.body];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const outFallback = hFallback.ctx.startJobsBatch_(twoItems, 'replace', 'por');
+
+    // 3. Top-level /jobs/batch non-200/404 error branch
+    const hTopLevel = createHarness({
+      onFetch(url) {
+        if (url.endsWith('/jobs/batch')) return [tc.httpCode, tc.body];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const outTopLevel = hTopLevel.ctx.startJobsBatch_(twoItems, 'replace', 'por');
+
+    for (const [branch, out] of [
+      ['perItem', outPerItem],
+      ['fallback', outFallback],
+      ['topLevel', outTopLevel],
+    ]) {
+      for (const [flag, expected] of Object.entries(tc.expectFlags)) {
+        assert.equal(out[flag], expected, `${tc.name} [${branch}] ${flag}`);
+      }
+      assert.equal(out.failed, tc.expectFailed[branch], `${tc.name} [${branch}] failed`);
+      if (tc.expectEmptyLastError) {
+        assert.equal(out.lastError, '', `${tc.name} [${branch}] lastError should remain empty`);
+      } else {
+        assert.match(out.lastError, tc.expectLastErrorMatch, `${tc.name} [${branch}] lastError`);
+      }
+    }
+  }
+});
+
 
 let passed = 0;
 for (const t of tests) {

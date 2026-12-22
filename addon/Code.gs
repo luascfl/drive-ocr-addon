@@ -1062,6 +1062,17 @@ function classifySubmissionHttpError_(code, body) {
   };
 }
 
+/** Builds a queued job record for PROP_JOBS with title truncated to MAX_TITLE_LEN. */
+function buildQueuedJobRecord_(jobId, item, action, startedAt) {
+  return {
+    jobId: jobId,
+    fileId: item.id,
+    title: String(item.title || '').slice(0, MAX_TITLE_LEN),
+    action: action,
+    startedAt: startedAt != null ? startedAt : Date.now()
+  };
+}
+
 /** Sends one job to the server. Returns a short message for the user. */
 function startJob_(item, action, lang) {
   var activeLang = lang || getUserLang_();
@@ -1081,14 +1092,23 @@ function startJob_(item, action, lang) {
     var classified = classifySubmissionHttpError_(code, body);
     throw makeSubmissionError_(classified.message, classified);
   }
-  appendJobs_([{
-    jobId: body.jobId,
-    fileId: item.id,
-    title: String(item.title || '').slice(0, MAX_TITLE_LEN),
-    action: action,
-    startedAt: Date.now()
-  }]);
+  appendJobs_([buildQueuedJobRecord_(body.jobId, item, action)]);
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
+}
+
+/** Classifies a batch submission HTTP error and updates shared error flags on out. */
+function applyBatchSubmissionError_(out, httpCode, body) {
+  var classified = classifySubmissionHttpError_(httpCode, body);
+  if (classified.isAuthError) {
+    out.authFailed = true;
+    return classified;
+  }
+  if (httpCode === 429) out.rateLimited = true;
+  if (httpCode === 503) out.queueFull = true;
+  if (classified.isStaleLanguage) out.staleLanguage = true;
+  if (classified.isActiveLimit) out.activeLimit = true;
+  out.lastError = classified.message;
+  return classified;
 }
 
 /** Sends a batch of jobs in one request (falls back to serial /jobs with early stop on 400 stale language/401/429/503 if server returns 404). */
@@ -1122,26 +1142,12 @@ function startJobsBatch_(items, action, lang) {
       for (var i = 0; i < items.length; i++) {
         var it = items[i], r = results[i] || {};
         if (r.http === 202 && r.jobId) {
-          out.newJobs.push({
-            jobId: r.jobId,
-            fileId: it.id,
-            title: String(it.title || '').slice(0, MAX_TITLE_LEN),
-            action: action,
-            startedAt: now
-          });
+          out.newJobs.push(buildQueuedJobRecord_(r.jobId, it, action, now));
           out.started++;
         } else {
-          var itemErr = classifySubmissionHttpError_(r.http || code, r);
-          if (itemErr.isAuthError) {
-            out.authFailed = true;
-            return out;
-          }
-          if ((r.http || code) === 429) out.rateLimited = true;
-          if ((r.http || code) === 503) out.queueFull = true;
+          var itemErr = applyBatchSubmissionError_(out, r.http || code, r);
+          if (itemErr.isAuthError) return out;
           out.failed++;
-          out.lastError = itemErr.message;
-          if (itemErr.isStaleLanguage) out.staleLanguage = true;
-          if (itemErr.isActiveLimit) out.activeLimit = true;
         }
       }
       return out;
@@ -1161,25 +1167,11 @@ function startJobsBatch_(items, action, lang) {
         var scode = sres.getResponseCode();
         var sbody = parseJsonSafe_(sres.getContentText());
         if (scode === 202 && sbody.jobId) {
-          out.newJobs.push({
-            jobId: sbody.jobId,
-            fileId: item.id,
-            title: String(item.title || '').slice(0, MAX_TITLE_LEN),
-            action: action,
-            startedAt: Date.now()
-          });
+          out.newJobs.push(buildQueuedJobRecord_(sbody.jobId, item, action));
           out.started++;
         } else {
-          var sErr = classifySubmissionHttpError_(scode, sbody);
-          if (sErr.isAuthError) {
-            out.authFailed = true;
-            break;
-          }
-          if (scode === 429) out.rateLimited = true;
-          if (scode === 503) out.queueFull = true;
-          if (sErr.isStaleLanguage) out.staleLanguage = true;
-          if (sErr.isActiveLimit) out.activeLimit = true;
-          out.lastError = sErr.message;
+          var sErr = applyBatchSubmissionError_(out, scode, sbody);
+          if (sErr.isAuthError) break;
           if (sErr.stopBatch) {
             out.failed += items.length - j;
             break;
@@ -1190,17 +1182,9 @@ function startJobsBatch_(items, action, lang) {
       return out;
     }
     var errBody = parseJsonSafe_(res.getContentText());
-    var batchErr = classifySubmissionHttpError_(code, errBody);
-    if (batchErr.isAuthError) {
-      out.authFailed = true;
-      return out;
-    }
+    var batchErr = applyBatchSubmissionError_(out, code, errBody);
+    if (batchErr.isAuthError) return out;
     out.failed = items.length;
-    if (code === 429) out.rateLimited = true;
-    if (code === 503) out.queueFull = true;
-    out.lastError = batchErr.message;
-    if (batchErr.isStaleLanguage) out.staleLanguage = true;
-    if (batchErr.isActiveLimit) out.activeLimit = true;
   } catch (err) {
     out.failed = items.length - out.started;
     out.lastError = formatTransportError_(err);
