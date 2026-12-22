@@ -1587,7 +1587,7 @@ function onOcrDriveRefresh(e) {
 /** Requests file access for the next queued PDF, starting any queued PDFs that already gained access. */
 function onOcrContinue(e) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var rec = reconcilePendingQueue_(allItems);
+  var rec = reconcilePendingQueue_(allItems, { recoveryOnly: !allItems.length });
   if (!rec.hadPending) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText('No pending permission requests.'))
@@ -1600,6 +1600,10 @@ function onOcrContinue(e) {
       .build();
   }
   if (rec.remainingQueue.length) {
+    if (!allItems.length && rec.remainingEntries.length && rec.remainingEntries[0].source !== 'recovery') {
+      rec.remainingEntries[0].source = 'recovery';
+      savePending_(rec.remainingEntries, rec.pendingAction, rec.pendingLang, rec.batchNotice);
+    }
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(rec.remainingQueue[0]).build();
   }
   var messages = [];

@@ -2683,6 +2683,155 @@ test('Unselected recovery grant auto-starts on homepage, keeps denied recovery i
   assert.equal(loaded.entries[0].source, 'selection');
 });
 
+test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-starts on grant, and handles denied grant', () => {
+  // 1. Multi-file selection queue continued from homepage: promotes first PDF, auto-starts on grant, preserves later PDFs
+  const h = createHarness({
+    driveFiles: {
+      sel_1: {
+        id: 'sel_1',
+        name: 'First_Scan.pdf',
+        mimeType: 'application/pdf',
+        md5Checksum: 'm1',
+        appProperties: {},
+      },
+      sel_2: {
+        id: 'sel_2',
+        name: 'Second_Scan.pdf',
+        mimeType: 'application/pdf',
+        md5Checksum: 'm2',
+        appProperties: {},
+      },
+    },
+  });
+  const startRes = h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('sel_1', 'First_Scan.pdf', false),
+        pdfItem('sel_2', 'Second_Scan.pdf', false),
+      ],
+    },
+  });
+  assert.equal(startRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(startRes.requestedFileScopes, ['sel_1']);
+
+  // User returns to homepage with empty selection; both selection entries remain queued without Drive v3 lookups
+  const homeBefore = h.ctx.onHomepage();
+  assert.equal(homeBefore.length, 1);
+  assert.equal(
+    h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length,
+    0,
+    'selection-only queue should not query Drive v3 on homepage before continue'
+  );
+  const homeContBtn = homeBefore[0].sections[0].widgets.find(
+    (w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'
+  );
+  assert.ok(homeContBtn, 'expected Grant access to next PDF button on homepage');
+  assert.match(homeContBtn.text, /\(2 left\)/);
+
+  // User clicks Grant access to next PDF from homepage (empty selection)
+  const contRes1 = h.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(contRes1.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(contRes1.requestedFileScopes, ['sel_1']);
+
+  const promotedPending = JSON.parse(h.propsStore.OCR_PENDING);
+  assert.deepEqual(promotedPending.entries, [
+    { id: 'sel_1', title: 'First_Scan.pdf', source: 'recovery' },
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'selection' },
+  ]);
+
+  // User grants access to sel_1 -> onHomepage verifies and auto-starts sel_1 while preserving sel_2 without querying sel_2
+  const homeAfterFirst = h.ctx.onHomepage();
+  const driveLookupsAfterFirst = h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(driveLookupsAfterFirst.length, 1, 'should only query Drive v3 for promoted sel_1');
+  assert.ok(driveLookupsAfterFirst[0].url.includes('/sel_1?'));
+  const postBatches1 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches1.length, 1);
+  assert.equal(JSON.parse(postBatches1[0].params.payload).items[0].fileId, 'sel_1');
+  assert.ok(
+    homeAfterFirst[0].sections[0].widgets.some(
+      (w) => w.type === 'TextParagraph' && w.text.includes('OCR started: First_Scan.pdf')
+    )
+  );
+  const contBtnAfterFirst = homeAfterFirst[0].sections[0].widgets.find(
+    (w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'
+  );
+  assert.ok(contBtnAfterFirst, 'expected remaining queue button for sel_2');
+  assert.match(contBtnAfterFirst.text, /\(1 left\)/);
+  assert.deepEqual(JSON.parse(h.propsStore.OCR_PENDING).entries, [
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'selection' },
+  ]);
+
+  // Clicking Grant access on homepage promotes sel_2 and subsequent grant auto-starts it and clears queue
+  const contRes2 = h.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(contRes2.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(contRes2.requestedFileScopes, ['sel_2']);
+  assert.deepEqual(JSON.parse(h.propsStore.OCR_PENDING).entries, [
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'recovery' },
+  ]);
+
+  const homeAfterSecond = h.ctx.onHomepage();
+  const postBatches2 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches2.length, 2);
+  assert.equal(JSON.parse(postBatches2[1].params.payload).items[0].fileId, 'sel_2');
+  assert.equal(h.propsStore.OCR_PENDING, undefined, 'queue should be cleared after last PDF starts');
+  assert.ok(
+    homeAfterSecond[0].sections[0].widgets.some(
+      (w) => w.type === 'TextParagraph' && w.text.includes('OCR started: Second_Scan.pdf')
+    )
+  );
+  assert.equal(
+    homeAfterSecond[0].sections[0].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'),
+    undefined
+  );
+
+  // 2. Denied grant (HTTP 404 from Drive v3) keeps promoted entry queued with retry notice and preserves later selection entries
+  const hDenied = createHarness();
+  hDenied.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('den_1', 'Denied_First.pdf', false),
+        pdfItem('den_2', 'Queued_Second.pdf', false),
+      ],
+    },
+  });
+  const deniedCont1 = hDenied.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(deniedCont1.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(deniedCont1.requestedFileScopes, ['den_1']);
+
+  const homeDenied = hDenied.ctx.onHomepage();
+  const driveLookupsDenied = hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(driveLookupsDenied.length, 1, 'should only query Drive v3 for promoted den_1');
+  assert.ok(driveLookupsDenied[0].url.includes('/den_1?'));
+  assert.ok(
+    homeDenied[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && /not granted yet/i.test(w.text)),
+    'expected denied-grant retry guidance on homepage'
+  );
+  assert.deepEqual(JSON.parse(hDenied.propsStore.OCR_PENDING).entries, [
+    { id: 'den_1', title: 'Denied_First.pdf', source: 'recovery' },
+    { id: 'den_2', title: 'Queued_Second.pdf', source: 'selection' },
+  ]);
+
+  // Clicking Grant access again retries den_1 without dropping den_2
+  const retryRes = hDenied.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(retryRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(retryRes.requestedFileScopes, ['den_1']);
+
+  // 3. Reselecting a promoted PDF in Drive before granting skips Drive v3 lookup in reconcilePendingQueue_
+  const hResel = createHarness();
+  hResel.ctx.onOcrStart({
+    drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
+  });
+  hResel.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].source, 'recovery');
+
+  hResel.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
+  });
+  const reselDriveCalls = hResel.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger Drive v3 lookup');
+  assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].id, 'sel_r1');
+});
+
 test('Completing or expiring the last queued PDF in onOcrContinue updates Drive card and removes stale queue buttons', () => {
   // 1. Finishing the last queued PDF via onOcrContinue updates the Drive card
   const h = createHarness();
