@@ -142,6 +142,10 @@ function isTerminalStatus_(status) {
   return status === 'done' || status === 'error' || status === 'expired';
 }
 
+function isFlattenRecoverableError_(code) {
+  return code === 'already_searchable' || code === 'overlay_unavailable';
+}
+
 function loadJobs_() {
   return JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
 }
@@ -489,7 +493,7 @@ function extractLangSelection_(e) {
   return [];
 }
 
-function buildLangSection_() {
+function buildLangInput_() {
   var available = getAvailableLangs_();
   var selected = getSelectedLangs_(available);
   var input = CardService.newSelectionInput()
@@ -500,8 +504,12 @@ function buildLangSection_() {
   available.forEach(function (code) {
     input.addItem(LANG_NAMES[code] || code, code, selected.indexOf(code) !== -1);
   });
+  return input;
+}
+
+function buildLangSection_() {
   return CardService.newCardSection()
-    .addWidget(input)
+    .addWidget(buildLangInput_())
     .addWidget(CardService.newTextParagraph().setText('Choose one or more languages to recognize.'));
 }
 
@@ -1258,7 +1266,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     });
   }
 
-  var readyCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0;
+  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
   var rows = items.map(function (it) {
     var state = classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable);
@@ -1276,12 +1284,22 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
         note = blockingAction === 'revert' ? 'Revert in progress' : 'OCR in progress';
         startedCount++;
       } else {
+        var latestJob = latestJobs[it.id];
+        var isFlattenRecoverable = state === 'ready'
+          && !(activeEntry && activeEntry.flatten)
+          && !!(latestJob
+            && latestJob.status === 'error'
+            && (!latestJob.action || latestJob.action === 'replace')
+            && isFlattenRecoverableError_(latestJob.error));
         if (state === 'need_access') {
           note = 'Needs permission';
           needAccessCount++;
         } else if (state === 'revertible') {
           note = 'OCR done, can be reverted';
           revertibleCount++;
+        } else if (isFlattenRecoverable) {
+          note = 'Ready';
+          needsFlattenCount++;
         } else {
           note = 'Ready';
           readyCount++;
@@ -1290,7 +1308,6 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
           var baseStatus = state === 'revertible' ? 'OCR done' : note;
           note = baseStatus + ' - Flatten copy in progress';
         } else {
-          var latestJob = latestJobs[it.id];
           if (latestJob && latestJob.status === 'error') {
             var errInfo = formatJobError_(latestJob.error, latestJob.error_details);
             var errAction = { replace: 'OCR', flatten: 'flatten', revert: 'revert' }[latestJob.action] || 'OCR';
@@ -1341,6 +1358,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   var summaryParts = [];
   if (readyCount) summaryParts.push(readyCount + (readyCount === 1 ? ' PDF ready' : ' PDFs ready'));
+  if (needsFlattenCount) summaryParts.push(needsFlattenCount + (needsFlattenCount === 1 ? ' needs flatten' : ' need flatten'));
   if (needAccessCount) summaryParts.push(needAccessCount + (needAccessCount === 1 ? ' needs access' : ' need access'));
   if (revertibleCount) summaryParts.push(revertibleCount + ' revertible');
   if (startedCount) summaryParts.push(startedCount + ' started');
@@ -1356,8 +1374,19 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   card.addSection(summarySection);
 
-  // Section 2: OCR Languages (rendered above Primary Actions when OCR or flatten can run)
-  if (toStart > 0 || toFlatten > 0) {
+  var promoteFlatten = needsFlattenCount > 0 && toFlatten > 0;
+  var freshStartCount = toStart - needsFlattenCount;
+  var startInPrimary = toStart > 0 && (!promoteFlatten || freshStartCount > 0);
+  var startInAdvanced = toStart > 0 && !startInPrimary;
+  var flattenInAdvanced = toFlatten > 0 && !promoteFlatten;
+  var showLangAboveActions = startInPrimary || promoteFlatten;
+  var replaceNoticeText = (toStart + remainingQueue.length) === 1
+    ? 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.'
+    : 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.';
+  var flattenHelperText = 'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.';
+
+  // Section 2: OCR Languages (rendered above Primary Actions only when Start OCR or promoted Flatten is in Primary Actions)
+  if (showLangAboveActions) {
     card.addSection(buildLangSection_());
   }
 
@@ -1366,22 +1395,30 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var maxActiveJobs = getMaxActiveJobs_();
   var hasActions = false;
 
-  if (toStart > 0 || (remainingQueue.length > 0 && pendingAction === 'replace')) {
-    var noticeText = (toStart + remainingQueue.length) === 1
-      ? 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.'
-      : 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.';
-    actionsSection.addWidget(CardService.newTextParagraph().setText(noticeText));
+  if (startInPrimary || (remainingQueue.length > 0 && pendingAction === 'replace')) {
+    actionsSection.addWidget(CardService.newTextParagraph().setText(replaceNoticeText));
   }
-  if (toStart > 0 && (toStart + activeJobCount) > maxActiveJobs) {
+  var primaryJobCount = startInPrimary ? toStart : (promoteFlatten ? toFlatten : 0);
+  if (primaryJobCount > 0 && (primaryJobCount + activeJobCount) > maxActiveJobs) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(
-      escapeHtml_(formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs))
+      escapeHtml_(formatConcurrencyNotice_(primaryJobCount, activeJobCount, maxActiveJobs))
     ));
   }
-  if (toStart > 0) {
+  if (startInPrimary) {
     actionsSection.addWidget(CardService.newTextButton()
       .setText('Start OCR (' + toStart + ')')
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
+    hasActions = true;
+  }
+  if (promoteFlatten) {
+    if (!startInPrimary) {
+      actionsSection.addWidget(CardService.newTextParagraph().setText(flattenHelperText));
+    }
+    actionsSection.addWidget(CardService.newTextButton()
+      .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+      .setTextButtonStyle(startInPrimary ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     hasActions = true;
   }
   if (remainingQueue.length > 0) {
@@ -1412,18 +1449,30 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   card.addSection(actionsSection);
 
   // Section 4: Collapsible Advanced Options
-  if (toFlatten > 0) {
+  if (flattenInAdvanced || startInAdvanced) {
     var advancedSection = CardService.newCardSection()
       .setHeader('Advanced options')
       .setCollapsible(true)
-      .setNumUncollapsibleWidgets(0)
-      .addWidget(CardService.newTextParagraph().setText(
-        'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.'
-      ))
-      .addWidget(CardService.newTextButton()
-        .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
-        .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
-        .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
+      .setNumUncollapsibleWidgets(0);
+    if (flattenInAdvanced) {
+      if (!showLangAboveActions) {
+        advancedSection.addWidget(buildLangInput_());
+      }
+      advancedSection
+        .addWidget(CardService.newTextParagraph().setText(flattenHelperText))
+        .addWidget(CardService.newTextButton()
+          .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+          .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+          .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
+    }
+    if (startInAdvanced) {
+      advancedSection
+        .addWidget(CardService.newTextParagraph().setText(replaceNoticeText))
+        .addWidget(CardService.newTextButton()
+          .setText('Start OCR (' + toStart + ')')
+          .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+          .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
+    }
     card.addSection(advancedSection);
   }
 
@@ -1629,7 +1678,7 @@ function buildRecoveryButton_(job) {
   var title = String(job.title || 'PDF');
   var shortTitle = formatButtonFileName_(job.title);
   var origAction = String(job.action || 'replace');
-  if (code === 'already_searchable' || code === 'overlay_unavailable') {
+  if (isFlattenRecoverableError_(code)) {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText('Flatten and re-OCR ' + shortTitle)
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)

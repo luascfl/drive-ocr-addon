@@ -1525,7 +1525,7 @@ test('Server unreachable during Drive card load shows warning with Refresh statu
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'OCR in progress');
 
-  const actionsSection = card.sections[3];
+  const actionsSection = card.sections[2];
   const revertBtn = actionsSection.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.ok(revertBtn, 'Revert OCR should be unlocked via Drive metadata fallback');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
@@ -2044,7 +2044,7 @@ test('toFlatten count gates Advanced options and excludes active-flatten, active
   assert.equal(queuedAdv.widgets.find((w) => w.type === 'TextButton').text, 'Flatten and re-OCR (new copy) (2)');
 });
 
-test('OCR language section renders above Start OCR when toStart > 0 or toFlatten > 0 and hides when both are zero', () => {
+test('OCR language section renders above Primary Actions only for Start OCR or promoted flatten, moves into Advanced options for revertible-only, and hides when both are zero', () => {
   const h = createHarness({
     initialProps: {
       OCR_LANG: 'ara+heb',
@@ -2084,14 +2084,21 @@ test('OCR language section renders above Start OCR when toStart > 0 or toFlatten
     },
   });
 
-  // 1. Revertible-only PDF (toStart === 0, toFlatten === 1) still renders language section above Primary Actions
+  // 1. Revertible-only PDF (toStart === 0, toFlatten === 1) renders Revert OCR immediately and places OCR languages inside collapsed Advanced options
   const revCard = h.ctx.onDriveItemsSelected({
     drive: { selectedItems: [pdfItem('f_rev', 'Done.pdf', true)] },
   });
   const langIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'SelectionInput'));
   const actionsIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert'));
-  assert.equal(langIdx, 1);
-  assert.equal(actionsIdx, 2);
+  const advIdx = revCard.sections.findIndex((s) => s.header === 'Advanced options');
+  assert.equal(actionsIdx, 1);
+  assert.equal(advIdx, 2);
+  assert.equal(langIdx, advIdx, 'OCR languages should be inside Advanced options for revertible-only selection');
+  assert.equal(revCard.sections[advIdx].collapsible, true);
+  assert.equal(revCard.sections[advIdx].numUncollapsibleWidgets, 0);
+  const advLangWidgetIdx = revCard.sections[advIdx].widgets.findIndex((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  const advFlattenWidgetIdx = revCard.sections[advIdx].widgets.findIndex((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(advLangWidgetIdx >= 0 && advFlattenWidgetIdx > advLangWidgetIdx, 'OCR languages should appear above Flatten button inside Advanced options');
 
   // 2. Revertible PDF with active flatten (toStart === 0, toFlatten === 0) hides language section and Advanced options
   const revFlatCard = h.ctx.onDriveItemsSelected({
@@ -3771,6 +3778,232 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
   const texts = allParagraphTexts(card);
   assert.ok(texts.some((t) => t.includes('Started OCR for 1 PDF.')));
   assert.ok(texts.some((t) => t.includes('OCR started: Locked2.pdf')));
+});
+
+test('Revertible-only PDF places Revert OCR directly under summary and puts OCR languages + Flatten inside collapsed Advanced options', () => {
+  const h = createHarness({
+    initialProps: { OCR_LANG: 'por+eng' },
+    driveFiles: {
+      f_rev: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+    },
+  });
+  const sel = [pdfItem('f_rev', 'Already_OCR.pdf', true)];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  assert.equal(card.sections.length, 3);
+  assert.equal(card.sections[0].header, 'Selected files (1)');
+  assert.equal(card.sections[0].widgets[0].text, '1 revertible.');
+
+  // Section 1: Primary Actions directly below summary (no OCR languages section above Revert OCR)
+  const actions = card.sections[1];
+  assert.equal(actions.widgets.find((w) => w.type === 'SelectionInput'), undefined);
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.ok(revertBtn, 'expected Revert OCR button in Primary Actions');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(revertBtn.style, 'TEXT');
+
+  // Section 2: Collapsed Advanced options containing OCR languages above Flatten and re-OCR
+  const advanced = card.sections[2];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.equal(advanced.collapsible, true);
+  assert.equal(advanced.numUncollapsibleWidgets, 0);
+  const langIdx = advanced.widgets.findIndex((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  const flattenIdx = advanced.widgets.findIndex((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(langIdx >= 0, 'expected ocr_lang checkbox group inside Advanced options');
+  assert.ok(flattenIdx > langIdx, 'expected Flatten button below OCR languages inside Advanced options');
+  assert.equal(advanced.widgets[langIdx].action.functionName, 'onOcrLangChange');
+  assert.equal(advanced.widgets[flattenIdx].text, 'Flatten and re-OCR (new copy) (1)');
+  assert.equal(advanced.widgets[flattenIdx].style, 'TEXT');
+
+  // Changing OCR languages from Advanced options saves PROP_LANG and applies to onOcrFlatten
+  const changeRes = h.ctx.onOcrLangChange({
+    drive: { selectedItems: sel },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['ara', 'eng'] } } } },
+  });
+  assert.equal(h.propsStore.OCR_LANG, 'ara+eng');
+  assert.equal(changeRes.notification.text, 'OCR languages saved: Arabic, English.');
+
+  h.fetchCalls.length = 0;
+  const flatRes = h.ctx.onOcrFlatten({
+    drive: { selectedItems: sel },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['ara', 'eng'] } } } },
+  });
+  assert.equal(flatRes.notification.text, 'Started Flatten for 1 PDF.');
+  const batchCall = h.fetchCalls.find((c) => c.url.endsWith('/jobs/batch'));
+  assert.ok(batchCall, 'expected /jobs/batch request for flatten');
+  const payload = JSON.parse(batchCall.params.payload);
+  assert.equal(payload.items[0].action, 'flatten');
+  assert.equal(payload.items[0].lang, 'ara+eng');
+});
+
+test('Single PDF failing with already_searchable or overlay_unavailable promotes FILLED Flatten and demotes Start OCR to Advanced options', () => {
+  for (const errCode of ['already_searchable', 'overlay_unavailable']) {
+    const h = createHarness({
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          {
+            jobId: 'j_fail_' + errCode,
+            fileId: 'f1',
+            title: 'Searchable.pdf',
+            action: 'replace',
+            status: 'error',
+            error: errCode,
+          },
+        ]),
+      },
+    });
+    const sel = [pdfItem('f1', 'Searchable.pdf', true)];
+    const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+    assert.equal(card.sections.length, 4, `expected 4 sections for ${errCode}`);
+
+    // Section 0: Summary prints needs flatten, never 1 PDF ready.
+    const summary = card.sections[0];
+    assert.equal(summary.widgets[0].text, '1 needs flatten.');
+    assert.doesNotMatch(summary.widgets[0].text, /ready/i);
+
+    // Section 1: OCR languages above Primary Actions
+    const langSection = card.sections[1];
+    assert.ok(langSection.widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+    // Section 2: Primary Actions promotes Flatten and re-OCR as FILLED, omits Start OCR
+    const actions = card.sections[2];
+    const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+    assert.ok(flattenBtn, `expected promoted Flatten button for ${errCode}`);
+    assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (1)');
+    assert.equal(flattenBtn.style, 'FILLED');
+    assert.equal(
+      actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart'),
+      undefined,
+      'Start OCR should be demoted out of Primary Actions when no fresh PDFs exist'
+    );
+
+    // Section 3: Collapsed Advanced options contains demoted TEXT Start OCR (1) and no duplicate language selector
+    const advanced = card.sections[3];
+    assert.equal(advanced.header, 'Advanced options');
+    assert.equal(advanced.collapsible, true);
+    assert.equal(advanced.numUncollapsibleWidgets, 0);
+    assert.equal(advanced.widgets.find((w) => w.type === 'SelectionInput'), undefined, 'must not duplicate ocr_lang widget');
+    const startBtn = advanced.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+    assert.ok(startBtn, `expected demoted Start OCR button in Advanced options for ${errCode}`);
+    assert.equal(startBtn.text, 'Start OCR (1)');
+    assert.equal(startBtn.style, 'TEXT');
+
+    // Demoted Start OCR still executes cleanly via runAction_ (e.g. after external edit)
+    const retryRes = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+    assert.equal(retryRes.notification.text, 'Started OCR for 1 PDF.');
+  }
+});
+
+test('Mixed fresh PDF and already_searchable PDF surfaces both Start OCR and Flatten in Primary Actions with OCR languages above', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_search',
+          fileId: 'f_search',
+          title: 'HasText.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'already_searchable',
+        },
+      ]),
+    },
+  });
+  const sel = [
+    pdfItem('f_fresh', 'Fresh.pdf', true),
+    pdfItem('f_search', 'HasText.pdf', true),
+  ];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  // 3 sections: Summary, OCR Languages, Primary Actions (no Advanced options needed)
+  assert.equal(card.sections.length, 3);
+  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready, 1 needs flatten.');
+  assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+  const actions = card.sections[2];
+  const startBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(startBtn && flattenBtn, 'expected both Start OCR and Flatten in Primary Actions');
+  assert.equal(startBtn.text, 'Start OCR (2)');
+  assert.equal(startBtn.style, 'FILLED');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.style, 'TEXT');
+  assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined);
+});
+
+test('Mixed revertible PDF and overlay_unavailable PDF promotes FILLED Flatten alongside Revert OCR and demotes Start OCR', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_ov',
+          fileId: 'f_ov',
+          title: 'LockedOverlay.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'overlay_unavailable',
+        },
+      ]),
+    },
+    driveFiles: {
+      f_rev: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'Done.pdf', true),
+    pdfItem('f_ov', 'LockedOverlay.pdf', true),
+  ];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  assert.equal(card.sections.length, 4);
+  assert.equal(card.sections[0].widgets[0].text, '1 needs flatten, 1 revertible.');
+  assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+  const actions = card.sections[2];
+  const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.style, 'FILLED');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(revertBtn.style, 'TEXT');
+
+  const advanced = card.sections[3];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.equal(advanced.widgets.find((w) => w.type === 'SelectionInput'), undefined);
+  const startBtn = advanced.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (1)');
+  assert.equal(startBtn.style, 'TEXT');
+});
+
+test('Non-replace failed jobs and isFlattenRecoverableError_ do not misclassify non-recoverable errors', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_flat_err',
+          fileId: 'f1',
+          title: 'FlatFail.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'overlay_unavailable',
+        },
+      ]),
+    },
+  });
+  assert.equal(h.ctx.isFlattenRecoverableError_('already_searchable'), true);
+  assert.equal(h.ctx.isFlattenRecoverableError_('overlay_unavailable'), true);
+  assert.equal(h.ctx.isFlattenRecoverableError_('invalid_pdf'), false);
+
+  const card = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'FlatFail.pdf', true)] },
+  });
+  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready.');
+  const startBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.style, 'FILLED');
+  const advanced = card.sections[3];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.ok(advanced.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten'));
 });
 
 
