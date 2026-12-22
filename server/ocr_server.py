@@ -1844,8 +1844,11 @@ class Handler(BaseHTTPRequestHandler):
             with JOBS_LOCK:
                 job = JOBS.get(m.group(1))
                 if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
-                    return self._json(404, {"error": "unknown or expired job"})
-                state = _public_state_locked(job)
+                    state = None
+                else:
+                    state = _public_state_locked(job)
+            if state is None:
+                return self._json(404, {"error": "unknown or expired job"})
             return self._json(200, state)
         self._json(404, {"error": "not found"})
 
@@ -1943,14 +1946,16 @@ class Handler(BaseHTTPRequestHandler):
             recent, active = _user_quota_state_locked(user, now)
             quota_err = _check_user_quota(active, len(recent))
             if quota_err is not None:
-                error_code, error_details, retry_after = quota_err
                 USER_JOBS[user] = recent
-                return self._json(429, {
-                    "error": error_code,
-                    "error_details": error_details,
-                }, extra={"Retry-After": retry_after})
-            USER_JOBS[user] = recent + [now]
-            JOBS[job["id"]] = job
+            else:
+                USER_JOBS[user] = recent + [now]
+                JOBS[job["id"]] = job
+        if quota_err is not None:
+            error_code, error_details, retry_after = quota_err
+            return self._json(429, {
+                "error": error_code,
+                "error_details": error_details,
+            }, extra={"Retry-After": retry_after})
         target_queue = _job_queue(action)
         try:
             target_queue.put_nowait(job)
