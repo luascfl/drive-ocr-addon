@@ -2,10 +2,12 @@
 
 Run: python3 -m unittest server.test_server -v   (needs tesseract, poppler-utils and ImageMagick `convert`)
 """
+import collections
 import concurrent.futures
 import hashlib
 import hmac
 import http.client
+import itertools
 import json
 import os
 import posixpath
@@ -4534,6 +4536,144 @@ class BatchJobApiTests(unittest.TestCase):
             "error_code": "daily_limit",
             "error_details": {"used": 2, "max_daily": 2},
         })
+
+
+class DetectRotationTests(unittest.TestCase):
+    """Unit tests for detect_rotation early-exit strict majority voting (no external OCR binaries needed)."""
+
+    @staticmethod
+    def _osd_stdout(outcome):
+        if outcome is None:
+            return "Orientation in degrees: 0\nRotate: 0\nOrientation confidence: 0.50\n"
+        return f"Orientation in degrees: {outcome}\nRotate: {outcome}\nOrientation confidence: {S.OSD_MIN_CONF + 1.0:.2f}\n"
+
+    def _run_with_outcomes(self, pages, outcomes, fail_pages=()):
+        """Runs S.detect_rotation with mocked S.run returning the given outcome per sampled page."""
+        sampled = S.sample_pages(pages)
+        outcome_by_page = dict(zip(sampled, outcomes, strict=True))
+        fail_set = set(fail_pages)
+        calls = []
+        orig_run = S.run
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[0] == "pdftoppm":
+                page_num = int(cmd[cmd.index("-f") + 1])
+                if page_num in fail_set:
+                    return subprocess.CompletedProcess(cmd, 1, "", "render error")
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"P5\n1 1\n255\n\x00")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "tesseract":
+                m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                assert m is not None
+                page_num = int(m.group(1))
+                return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(outcome_by_page[page_num]), "")
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+        with tempfile.TemporaryDirectory() as work:
+            S.run = fake_run
+            try:
+                result = S.detect_rotation("/fake/input.pdf", work, pages)
+            finally:
+                S.run = orig_run
+            leftover = [f for f in os.listdir(work) if f.endswith(".pgm")]
+        return result, calls, leftover
+
+    def test_early_exit_after_three_matching_votes(self):
+        for pages in (5, 20):
+            expected_pages = S.sample_pages(pages)[:3]
+            for angle in (0, 90, 180, 270):
+                with self.subTest(pages=pages, angle=angle):
+                    result, calls, leftover = self._run_with_outcomes(pages, [angle, angle, angle, (angle + 90) % 360, (angle + 180) % 360])
+                    self.assertEqual(result, angle)
+                    pdftoppm_calls = [c for c in calls if c[0] == "pdftoppm"]
+                    tesseract_calls = [c for c in calls if c[0] == "tesseract"]
+                    self.assertEqual(len(pdftoppm_calls), 3)
+                    self.assertEqual(len(tesseract_calls), 3)
+                    self.assertEqual([int(c[c.index("-f") + 1]) for c in pdftoppm_calls], expected_pages)
+                    self.assertEqual(leftover, [])
+
+    def test_early_exit_after_two_abstentions_and_two_matching_votes(self):
+        for angle in (0, 90, 180, 270):
+            with self.subTest(angle=angle):
+                result, calls, leftover = self._run_with_outcomes(5, [None, None, angle, angle, (angle + 90) % 360])
+                self.assertEqual(result, angle)
+                self.assertEqual(sum(1 for c in calls if c[0] == "pdftoppm"), 4)
+                self.assertEqual(sum(1 for c in calls if c[0] == "tesseract"), 4)
+                self.assertEqual(leftover, [])
+
+    def test_split_votes_evaluate_all_five_pages(self):
+        result, calls, leftover = self._run_with_outcomes(5, [90, 0, 90, 0, 90])
+        self.assertEqual(result, 90)
+        self.assertEqual(sum(1 for c in calls if c[0] == "pdftoppm"), 5)
+        self.assertEqual(sum(1 for c in calls if c[0] == "tesseract"), 5)
+        self.assertEqual(leftover, [])
+
+        tie_result, tie_calls, tie_leftover = self._run_with_outcomes(5, [90, 0, 90, 0, None])
+        self.assertEqual(tie_result, 0)
+        self.assertEqual(sum(1 for c in tie_calls if c[0] == "pdftoppm"), 5)
+        self.assertEqual(sum(1 for c in tie_calls if c[0] == "tesseract"), 5)
+        self.assertEqual(tie_leftover, [])
+
+    def test_exhaustive_equivalence_across_all_vote_and_abstention_sequences(self):
+        def reference_full_vote(outcomes):
+            votes = [v for v in outcomes if v is not None]
+            if not votes:
+                return 0
+            rot, count = collections.Counter(votes).most_common(1)[0]
+            return rot if rot and count * 2 > len(votes) else 0
+
+        alphabet = (None, 0, 90, 180, 270)
+        orig_run = S.run
+        with tempfile.TemporaryDirectory() as work:
+            for num_pages in range(1, 6):
+                sampled = S.sample_pages(num_pages)
+                for seq in itertools.product(alphabet, repeat=num_pages):
+                    outcome_by_page = dict(zip(sampled, seq, strict=True))
+
+                    def fake_run(cmd, _outcomes=outcome_by_page, **kw):
+                        if cmd[0] == "pdftoppm":
+                            with open(cmd[-1] + ".pgm", "wb") as fh:
+                                fh.write(b"")
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                        m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                        assert m is not None
+                        return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(_outcomes[int(m.group(1))]), "")
+
+                    S.run = fake_run
+                    try:
+                        actual = S.detect_rotation("/fake/input.pdf", work, num_pages)
+                    finally:
+                        S.run = orig_run
+                    expected = reference_full_vote(seq)
+                    self.assertEqual(actual, expected, f"mismatch for pages={num_pages} seq={seq}")
+
+    def test_pdftoppm_error_skips_page_and_timeout_propagates(self):
+        # Page 1 fails pdftoppm, pages 2 and 3 abstain, pages 4 and 5 agree on 270 -> returns 270
+        result, calls, leftover = self._run_with_outcomes(5, [90, None, None, 270, 270], fail_pages=(1,))
+        self.assertEqual(result, 270)
+        self.assertEqual(sum(1 for c in calls if c[0] == "pdftoppm"), 5)
+        self.assertEqual(sum(1 for c in calls if c[0] == "tesseract"), 4)
+        self.assertEqual(leftover, [])
+
+        # TimeoutExpired from tesseract propagates out of detect_rotation
+        orig_run = S.run
+
+        def timeout_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise subprocess.TimeoutExpired(cmd, timeout=1)
+
+        with tempfile.TemporaryDirectory() as work:
+            S.run = timeout_run
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    S.detect_rotation("/fake/input.pdf", work, 5)
+            finally:
+                S.run = orig_run
 
 
 if __name__ == "__main__":
