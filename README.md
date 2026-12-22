@@ -33,33 +33,35 @@ Document content is never stored by the server: the PDF and rendered pages live 
 
 ## Limits
 
-Per user: 2 active jobs and 30 jobs per 24 hours. Per file: 50 MB and 60 pages. A single job runs at a time and up to 5 wait in the queue. Measured on the smallest Oracle Always Free VM (1/8 OCPU, 1 GB): about 15 s per page, 51 pages in 12.6 minutes, around 550 MB of RAM in use.
+Per user: 2 active jobs and 30 jobs per 24 hours. Per file: 50 MB and **60 pages** on the default deployed configuration (`deploy/setup.sh` sets `OCR_MAX_PAGES=60` in the systemd unit to keep memory and runtime predictable on small VMs; running `server/ocr_server.py` directly defaults `OCR_MAX_PAGES` to **100** pages). A single job runs at a time and up to 5 wait in the queue. Measured on the smallest Oracle Always Free VM (1/8 OCPU, 1 GB): about 15 s per page, 51 pages in 12.6 minutes, around 550 MB of RAM in use.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `addon/` | Apps Script add-on (`Code.gs`, `appsscript.json`). `__OCR_URL__` is a placeholder for the server URL, replaced locally when pasting into the editor |
+| `addon/` | Apps Script add-on (`Code.gs`, `appsscript.json`) and offline Node tests (`test_addon.js`). `__OCR_URL__` is substituted automatically by `deploy/push-addon.sh` (or manually if pasting into the Apps Script editor) |
+| `deploy/` | Interactive setup wizard (`init-self-host.sh`), server provisioning (`setup.sh`), server updates (`update.sh`), Apps Script push (`push-addon.sh`), and offline contract tests |
 | `server/` | The OCR service (`ocr_server.py`, standard library only) and its tests |
-| `scripts/` | Local pipeline, synthetic sample generators and accuracy tooling (CER and WER) |
+| `scripts/` | Local pipeline, synthetic sample generators, version checks, and accuracy tooling (CER and WER) |
 | `web/` | An in-browser OCR experiment (PDF.js, Tesseract.js, pdf-lib) kept as a measured alternative |
 | `samples/` | Synthetic sample PDFs |
-| `docs/` | Public pages (home and privacy policy) |
+| `docs/` | Self-hosting setup runbook ([`docs/SETUP.md`](docs/SETUP.md)) and public pages (home and privacy policy) |
 | `LICENSE` | MIT license |
 
 ## Running the tests
 
-All test suites run offline and need no network and no Google account. GitHub Actions (`.github/workflows/ci.yml`) runs four parallel checks on every pull request and push to `main`:
+All test suites run offline and need no network and no Google account. GitHub Actions (`.github/workflows/ci.yml`) runs six parallel checks on every pull request and push to `main`: server tests, web tests, deploy contract tests, syntax checks, add-on tests, and script tests.
 
 ### Server tests
 
-The server tests run against a fake Google (token info, Drive and upload endpoints):
+Install all system packages (matching `deploy/setup.sh`, including all four Tesseract language packs) and run the server test suite against the built-in fake Google endpoints:
 
 ```bash
-sudo apt-get install tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-osd poppler-utils qpdf python3-pypdf imagemagick
+sudo apt-get update -qq
+sudo apt-get install -y \
+  tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-ara tesseract-ocr-heb \
+  tesseract-ocr-osd poppler-utils qpdf python3-pypdf imagemagick
 python3 -m unittest server.test_server -v
-bun test web/
-./deploy/test_update.sh
 ```
 
 If `/etc/ImageMagick-6/policy.xml` restricts PDF writes on your machine, allow `PDF` read/write so `synthetic_pdf` can generate test fixtures. Tests that depend on `qpdf` or `pypdf` are skipped locally when they are missing (CI treats any skipped server test as a failure). Without `qpdf` the server cannot add a text layer to the original, so Start OCR is refused (`overlay_unavailable`) and only Flatten works; without `pypdf` double-page spreads are not split.
@@ -70,10 +72,26 @@ If `/etc/ImageMagick-6/policy.xml` restricts PDF writes on your machine, allow `
 bun test web/searchable-pdf.test.mjs
 ```
 
+### Add-on tests
+
+```bash
+node addon/test_addon.js
+```
+
 ### Deploy contract tests
 
 ```bash
 bash deploy/test_update.sh
+bash deploy/test_push_addon.sh
+bash deploy/test_setup_wizard.sh
+```
+
+### Script and version tests
+
+```bash
+python3 -m unittest scripts.test_accuracy -v
+python3 scripts/bump_version.py --check
+python3 -m unittest scripts.test_bump_version -v
 ```
 
 ### Syntax checks
@@ -82,7 +100,7 @@ bash deploy/test_update.sh
 python3 -m py_compile server/*.py scripts/*.py
 bash -n deploy/*.sh scripts/*.sh
 python3 -m json.tool addon/appsscript.json > /dev/null
-for file in web/*.mjs; do node --check "$file"; done
+for file in web/*.mjs addon/test_addon.js; do node --check "$file"; done
 ```
 
 ### Pre-commit hook and static checks
@@ -98,17 +116,43 @@ The hook (and CI) runs the following strict static checks:
 ```bash
 ruff check .
 python3 -m py_compile server/*.py scripts/*.py
+python3 scripts/bump_version.py --check
 for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
-for f in web/*.mjs; do node --check "$f"; done
+python3 -m json.tool addon/appsscript.json > /dev/null
+for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
 ```
 
 You can also run all static checks at once with `./.githooks/pre-commit`. `addon/Code.gs` is excluded from `node --check` because Node rejects the `.gs` file extension.
 
-## Setting up a server
+## Self-hosted setup (guided wizard & runbook)
 
-On a fresh Ubuntu 24.04 VM, `sudo OCR_ALLOWED_AUD=<client id> ./deploy/setup.sh` installs the packages, a 2 GB swap, the systemd unit, 14-day journal retention and Caddy with an automatic HTTPS certificate (`OCR_HOST` overrides the default `<ip-with-dashes>.nip.io`). It is safe to run again: it keeps an existing token. It was tested in an Ubuntu 24.04 container without systemd and Caddy (packages, files, swap and `/health`, run twice); the systemd, Caddy and firewall parts were taken from the working VM but not re-run on a second VM. The cloud firewall must allow TCP 80 and 443.
+For a complete, step-by-step walkthrough covering Google Cloud project creation, Drive API enablement, OAuth consent screen configuration, `clasp` login, `OCR_ALLOWED_AUD` discovery, and troubleshooting, read **[`docs/SETUP.md`](docs/SETUP.md)**.
 
-## Updating the deployed server
+### Quick start with the interactive wizard
+
+Run the idempotent setup wizard from the repository root:
+
+```bash
+./deploy/init-self-host.sh
+```
+
+The wizard checks prerequisites, detects existing configuration in `/etc/ocr/env`, `~/.cache/ocr_host`, `~/.cache/ocr_micro_ip`, and `.clasp.json`, helps extract `OCR_ALLOWED_AUD` from server `auth_rejected` logs, writes local deploy config, invokes `deploy/setup.sh`, and pushes the Apps Script add-on via `deploy/push-addon.sh`. Re-running it later preserves your existing `OCR_TOKEN` and updates only the settings you change.
+
+### Setting up the server directly
+
+On a fresh Ubuntu 24.04 VM (with TCP 80 and 443 allowed in your cloud firewall):
+
+```bash
+# Interactive (prompts for OCR_ALLOWED_AUD if unset)
+sudo ./deploy/setup.sh
+
+# Non-interactive (automation / CI / container testing)
+sudo OCR_ALLOWED_AUD=<oauth-client-id> ./deploy/setup.sh
+```
+
+`deploy/setup.sh` installs all four Tesseract language packs (`por`, `eng`, `ara`, `heb`) plus `osd`, Poppler, `qpdf`, `python3-pypdf`, a 2 GB swap file, the systemd unit (`OCR_MAX_PAGES=60` by default), 14-day journal retention, and Caddy with automatic HTTPS (`OCR_HOST` overrides the default `<ip-with-dashes>.nip.io`). It is safe to run again: it preserves an existing `OCR_TOKEN`. For container or offline tests, `SETUP_SKIP_SYSTEMD=1` and `SETUP_SKIP_CADDY=1` are supported.
+
+## Updating the deployed server and add-on
 
 Copy `.env.example` to `.env` (`chmod 600 .env`) and fill in `OCR_PUBLIC_IP`, `OCR_HOST`, and `OCR_SSH_KEY` (or export them in the environment). Run from a checked-out release:
 
@@ -116,9 +160,12 @@ Copy `.env.example` to `.env` (`chmod 600 .env`) and fill in `OCR_PUBLIC_IP`, `O
 ./deploy/update.sh --check          # health and version only
 ./deploy/update.sh                  # deploy only if the service is idle
 ./deploy/update.sh --wait 600       # wait up to 10 minutes for jobs to finish
+./deploy/push-addon.sh              # stage Code.gs (with __OCR_URL__ substituted) + appsscript.json and push via clasp
 ```
 
 `deploy/update.sh` resolves configuration from environment variables first, then `.env`, then explicit `OCR_IP_FILE` / `OCR_HOST_FILE` overrides. In an interactive terminal it prompts for any missing required values and offers to save them idempotently to `.env` (mode `600`); in non-interactive shells it exits immediately with an actionable error. It refuses to restart while an OCR is running or queued, compiles the new Python file before installation, restores the previous file if systemd cannot start, and pins the public health check to the server IP. `--dry-run` checks the three version constants without using the network. Run `./deploy/test_update.sh` to exercise the script with simulated network and SSH commands.
+
+Server and add-on deployments are separate steps: after updating the server, run `./deploy/push-addon.sh` (using `clasp` with your `.clasp.json` or `CLASP_SCRIPT_ID` and `OCR_HOST`, or `--dry-run` to preview without pushing). If you prefer not to use `clasp`, you can manually copy `addon/Code.gs` (replacing `__OCR_URL__` with `https://<your-host>`) and `addon/appsscript.json` into the Apps Script editor as a fallback.
 
 ## Running the server by hand
 
@@ -131,7 +178,7 @@ OCR_ALLOWED_AUD=<OAuth client id of your add-on's Cloud project> \
 python3 server/ocr_server.py
 ```
 
-Put an HTTPS reverse proxy in front of it. Rejected tokens are logged as `auth_rejected` with the `aud` and scope names (never the token), which is how you read the client id to configure.
+Put an HTTPS reverse proxy in front of it. When run directly, `OCR_MAX_PAGES` defaults to `100` (whereas `deploy/setup.sh` configures `60` in systemd). Rejected tokens are logged as `auth_rejected` with the public `aud` and scope names (never the token); extract candidates with `sudo journalctl -u ocr | ./deploy/init-self-host.sh --extract-aud -`.
 
 ### Server environment variables
 
@@ -177,10 +224,13 @@ All 35 `OCR_*` variables read by `server/ocr_server.py` are also listed with def
 
 ## Setting up the add-on
 
-1. Create an Apps Script project and configure your script ID by copying `.clasp.json.example` to `.clasp.json` (or setting `CLASP_SCRIPT_ID` in `.env` / environment), and set `OCR_HOST` in `.env` / environment.
-2. Push the add-on with `./deploy/push-addon.sh` (which stages `addon/Code.gs` with `__OCR_URL__` replaced by `https://$OCR_HOST` and `addon/appsscript.json` without modifying your working tree), or manually paste `addon/Code.gs` and `addon/appsscript.json` into the Apps Script editor with `__OCR_URL__` replaced by your server URL.
-3. Link the script to your own Google Cloud project (Project Settings), then run `authorize()` once from the editor to grant every scope.
-4. Deploy it as a test add-on and open Drive.
+See [`docs/SETUP.md`](docs/SETUP.md) for the detailed walkthrough. In summary:
+
+1. Create a Google Cloud project, enable the **Google Drive API**, and configure the **OAuth consent screen** (External / Testing, adding your account as a test user and the three scopes from `addon/appsscript.json`).
+2. Create an Apps Script project, configure its **Script ID** by copying `.clasp.json.example` to `.clasp.json` (or setting `CLASP_SCRIPT_ID` in `.env` / environment), set `OCR_HOST` in `.env` / environment, and link it to your Google Cloud **Project Number** in Project Settings.
+3. Push `addon/Code.gs` and `addon/appsscript.json` using `./deploy/push-addon.sh` (which stages `addon/Code.gs` with `__OCR_URL__` replaced by `https://$OCR_HOST` without modifying your working tree; requires `npm install -g @google/clasp && clasp login`), or manually paste them into the editor with `__OCR_URL__` replaced by `https://<your-host>`.
+4. Run `authorize()` once from the Apps Script editor to grant every scope, then deploy as a test add-on (**Deploy -> Test deployments -> Install**) and open Drive.
+5. If `OCR_ALLOWED_AUD` is not set yet, trigger **Start OCR** once, extract the `aud` from `auth_rejected` server logs with `./deploy/init-self-host.sh --extract-aud -`, and re-run `./deploy/init-self-host.sh` (or `sudo OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh`).
 
 The installed add-on version appears below the title on the home, selected-file and job-status cards. Reopen the panel or refresh Drive after updating the script if an old card is still displayed. This label identifies the installed add-on code; the server reports its own version at `/health`. When preparing a release, keep `OCR_VERSION` in `addon/Code.gs`, `VERSION`, and the server's `VERSION` aligned.
 
