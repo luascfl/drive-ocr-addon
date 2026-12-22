@@ -198,18 +198,54 @@ function hasPendingJobForItems_(items, jobs, startedIds) {
   return false;
 }
 
-function syncActiveJobs_(jobs) {
+function buildFreshStatusOpts_(newJobs) {
+  if (!newJobs || !newJobs.length) return null;
+  var skipJobIds = [];
+  var initialStates = {};
+  newJobs.forEach(function (j) {
+    if (!j || !j.jobId) return;
+    skipJobIds.push(j.jobId);
+    initialStates[j.jobId] = { status: 'queued', action: j.action };
+  });
+  if (!skipJobIds.length) return null;
+  return { skipJobIds: skipJobIds, initialStates: initialStates };
+}
+
+function syncActiveJobs_(jobs, opts) {
   jobs = jobs || loadJobs_();
   var now = Date.now();
+  var skipSet = {};
+  var initialStates = (opts && opts.initialStates && typeof opts.initialStates === 'object') ? opts.initialStates : null;
+  if (opts && Array.isArray(opts.skipJobIds)) {
+    opts.skipJobIds.forEach(function (id) {
+      if (id) skipSet[id] = true;
+    });
+  } else if (opts && opts.skipJobIds && typeof opts.skipJobIds === 'object') {
+    Object.keys(opts.skipJobIds).forEach(function (id) {
+      if (opts.skipJobIds[id]) skipSet[id] = true;
+    });
+  }
+  if (initialStates) {
+    Object.keys(initialStates).forEach(function (id) {
+      if (initialStates[id]) skipSet[id] = true;
+    });
+  }
   var activeIds = [];
   var seen = {};
   var dirty = false;
+  var liveStates = {};
   jobs.forEach(function (j) {
     if (!j || isTerminalStatus_(j.status)) return;
     if (j.startedAt && (now - j.startedAt > JOB_TTL_MS)) {
       j.status = 'expired';
       j.finishedAt = now;
       dirty = true;
+      return;
+    }
+    if (j.jobId && skipSet[j.jobId]) {
+      if (!liveStates[j.jobId]) {
+        liveStates[j.jobId] = (initialStates && initialStates[j.jobId]) || { status: 'queued', action: j.action };
+      }
       return;
     }
     if (j.jobId && !seen[j.jobId]) {
@@ -221,7 +257,6 @@ function syncActiveJobs_(jobs) {
     activeIds = activeIds.slice(-MAX_JOBS);
   }
 
-  var liveStates = {};
   var banner = null;
   var unreachable = false;
 
@@ -489,8 +524,8 @@ function extractLangSelection_(e) {
   return [];
 }
 
-function buildLangSection_() {
-  var available = getAvailableLangs_();
+function buildLangSection_(availableLangs) {
+  var available = (Array.isArray(availableLangs) && availableLangs.length) ? availableLangs : getAvailableLangs_();
   var selected = getSelectedLangs_(available);
   var input = CardService.newSelectionInput()
     .setType(CardService.SelectionInputType.CHECK_BOX)
@@ -1063,7 +1098,7 @@ function classifySubmissionHttpError_(code, body) {
 }
 
 /** Sends one job to the server. Returns a short message for the user. */
-function startJob_(item, action, lang) {
+function startJob_(item, action, lang, createdOut) {
   var activeLang = lang || getUserLang_();
   var res;
   try {
@@ -1081,13 +1116,17 @@ function startJob_(item, action, lang) {
     var classified = classifySubmissionHttpError_(code, body);
     throw makeSubmissionError_(classified.message, classified);
   }
-  appendJobs_([{
+  var jobRecord = {
     jobId: body.jobId,
     fileId: item.id,
     title: String(item.title || '').slice(0, MAX_TITLE_LEN),
     action: action,
     startedAt: Date.now()
-  }]);
+  };
+  appendJobs_([jobRecord]);
+  if (createdOut && jobRecord.jobId) {
+    createdOut.job = jobRecord;
+  }
   return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
 }
 
@@ -1356,14 +1395,16 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   card.addSection(summarySection);
 
+  var serverHealth = getServerHealth_();
+
   // Section 2: OCR Languages (rendered above Primary Actions when OCR or flatten can run)
   if (toStart > 0 || toFlatten > 0) {
-    card.addSection(buildLangSection_());
+    card.addSection(buildLangSection_(serverHealth.languages));
   }
 
   // Section 3: Primary Actions
   var actionsSection = CardService.newCardSection();
-  var maxActiveJobs = getMaxActiveJobs_();
+  var maxActiveJobs = serverHealth.maxActiveJobs;
   var hasActions = false;
 
   if (toStart > 0 || (remainingQueue.length > 0 && pendingAction === 'replace')) {
@@ -1517,6 +1558,7 @@ function runAction_(e, action) {
   });
   var authFailed = false;
   var capacityLimited = false;
+  var createdJobs = [];
   if (eligible.length) {
     var batch = startJobsBatch_(eligible, action, lang);
     counts.started += batch.started;
@@ -1526,7 +1568,8 @@ function runAction_(e, action) {
     if (batch.activeLimit) counts.activeLimit = true;
     authFailed = batch.authFailed;
     capacityLimited = !!(batch.rateLimited || batch.queueFull);
-    appendJobs_(batch.newJobs);
+    createdJobs = batch.newJobs || [];
+    appendJobs_(createdJobs);
   }
   if (authFailed) {
     return CardService.newActionResponseBuilder()
@@ -1549,9 +1592,10 @@ function runAction_(e, action) {
   var summary = formatBatchSummary_(action, counts);
   if (counts.started > 0) {
     var statusNotice = counts.failed > 0 ? formatBatchFailureNotice_(counts) : null;
+    var freshOpts = buildFreshStatusOpts_(createdJobs);
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
-      .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice)))
+      .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice, freshOpts)))
       .build();
   }
   if (counts.failed > 0) {
@@ -1565,7 +1609,7 @@ function runAction_(e, action) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().updateCard(
-        buildDriveCard_(allItems, [], {}, [], action, null, failureNotice)
+        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice)
       ))
       .build();
   }
@@ -1731,8 +1775,8 @@ function formatRecentJobHtml_(job) {
   return lines.join('<br>');
 }
 
-function buildStatusCard_(notice) {
-  var sync = syncActiveJobs_(loadJobs_());
+function buildStatusCard_(notice, opts) {
+  var sync = syncActiveJobs_(loadJobs_(), opts);
   var jobs = sync.jobs;
   var liveStates = sync.liveStates;
   var banner = sync.banner;
@@ -1839,10 +1883,12 @@ function onOcrRecover(e) {
     return notify_('Select the PDF in Drive to run this action.');
   }
   try {
-    var msg = startJob_({ id: fileId, title: title }, action);
+    var created = {};
+    var msg = startJob_({ id: fileId, title: title }, action, null, created);
+    var freshOpts = created.job ? buildFreshStatusOpts_([created.job]) : null;
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(msg))
-      .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_()))
+      .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_(null, freshOpts)))
       .build();
   } catch (err) {
     if (err && err.isAuthError) {
