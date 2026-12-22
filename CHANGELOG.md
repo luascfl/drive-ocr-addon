@@ -2,6 +2,11 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.26] - 2026-12-22
+
+### Changed
+- Add interactive self-host setup wizard and rewrite English setup guide
+
 ## [0.1.25] - 2026-12-22
 
 ### Changed
