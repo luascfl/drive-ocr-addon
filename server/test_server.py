@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from server import ocr_server as S
@@ -3016,6 +3017,262 @@ class BatchStatusAndProgressTests(unittest.TestCase):
                 old_run, old_has_text, old_overlay_safe, old_page_count, old_batch,
             )
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_mocked_upgrade_ocr_pdf(
+        self,
+        *,
+        total_pages,
+        existing_texts,
+        replaceable,
+        suspects,
+        better_pages,
+        batch_size=1,
+    ):
+        tmp = tempfile.mkdtemp()
+        events = []
+        prep_info = {}
+        try:
+            src = os.path.join(tmp, "in.pdf")
+            with open(src, "wb") as f:
+                f.write(b"%PDF-1.4\n")
+
+            class Res:
+                def __init__(self, stdout=""):
+                    self.returncode = 0
+                    self.stdout = stdout
+
+            box_stdout = "".join(
+                f"Page {n} size: 612 x 792 pts\nPage {n} rot: 0\n"
+                f"Page {n} MediaBox: 0 0 612 792\nPage {n} CropBox: 0 0 612 792\n"
+                for n in range(1, total_pages + 1)
+            )
+            size_stdout = "".join(
+                f"Page {n} size: 612 x 792 pts\n"
+                for n in range(1, total_pages + 1)
+            )
+
+            def fake_run(cmd, **kw):
+                exe = cmd[0]
+                if exe == "pdfinfo":
+                    if "-box" in cmd:
+                        return Res(box_stdout)
+                    if "-f" in cmd:
+                        return Res(size_stdout)
+                    return Res(f"Pages:          {total_pages}\nEncrypted:      no\n")
+                if exe == "pdftoppm":
+                    if "-singlefile" in cmd:
+                        open(cmd[-1] + ".pgm", "wb").close()
+                    else:
+                        f_idx = int(cmd[cmd.index("-f") + 1])
+                        l_idx = int(cmd[cmd.index("-l") + 1])
+                        for n in range(f_idx, l_idx + 1):
+                            open(f"{cmd[-1]}-{n}.pgm", "wb").close()
+                    return Res()
+                if exe == "tesseract":
+                    open(cmd[2] + ".pdf", "wb").close()
+                    return Res()
+                if exe in ("pdfunite", "qpdf"):
+                    open(cmd[-1], "wb").close()
+                    return Res()
+                return Res()
+
+            def fake_extract_page_texts(pdf_path, count):
+                if pdf_path == src:
+                    return dict(existing_texts)
+                return {i: f"candidate text page {i} with rich ocr content" for i in range(1, count + 1)}
+
+            def fake_is_suspicious(text, **kw):
+                return text in {existing_texts[n] for n in suspects}
+
+            def fake_is_better(old_text, new_text):
+                return old_text in {existing_texts[n] for n in better_pages}
+
+            def fake_strip(in_pdf, out_pdf, pages_to_strip):
+                open(out_pdf, "wb").close()
+                return True
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "extract_page_texts", side_effect=fake_extract_page_texts),
+                mock.patch.object(S, "overlay_safe", return_value=True),
+                mock.patch.object(S, "page_count", return_value=total_pages),
+                mock.patch.object(S, "prepare_pdf", return_value=(src, {})),
+                mock.patch.object(
+                    S._ReplaceableOcrInspector,
+                    "is_replaceable",
+                    side_effect=lambda n: n in set(replaceable),
+                ),
+                mock.patch.object(S, "is_suspicious_ocr_text", side_effect=fake_is_suspicious),
+                mock.patch.object(S, "is_ocr_significantly_better", side_effect=fake_is_better),
+                mock.patch.object(S, "strip_invisible_text_from_pages", side_effect=fake_strip),
+                mock.patch.object(S.shutil, "which", return_value="/usr/bin/qpdf"),
+                mock.patch.object(S, "OCR_BATCH_SIZE", batch_size),
+            ):
+                S.ocr_pdf(
+                    src, tmp, "por+eng", 300, action="replace", prep_info=prep_info,
+                    on_progress=lambda **kw: events.append(kw),
+                )
+            return events, prep_info
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ocr_pdf_upgrade_suspects_only_progress(self):
+        existing = {
+            1: "suspect weak ocr text on page one",
+            2: "suspect weak ocr text on page two",
+            3: "clean existing searchable text on page three",
+        }
+        events, prep_info = self._run_mocked_upgrade_ocr_pdf(
+            total_pages=3,
+            existing_texts=existing,
+            replaceable={1, 2, 3},
+            suspects={1, 2},
+            better_pages={1, 2},
+        )
+        ocr_events = [e for e in events if e.get("stage") == "ocr"]
+        self.assertEqual(
+            ocr_events,
+            [
+                {"stage": "ocr", "pages_done": 0, "pages_total": 2},
+                {"stage": "ocr", "pages_done": 1, "pages_total": 2},
+                {"stage": "ocr", "pages_done": 2, "pages_total": 2},
+            ],
+        )
+        self.assertEqual(prep_info["upgraded"], 2)
+
+    def test_ocr_pdf_upgrade_suspects_and_missing_pages_progress_is_monotonic(self):
+        existing = {
+            1: "suspect weak ocr text on page one",
+            2: "",
+            3: "suspect weak ocr text on page three",
+            4: "",
+        }
+        events, prep_info = self._run_mocked_upgrade_ocr_pdf(
+            total_pages=4,
+            existing_texts=existing,
+            replaceable={1, 3},
+            suspects={1, 3},
+            better_pages={1, 3},
+        )
+        ocr_events = [e for e in events if e.get("stage") == "ocr"]
+        self.assertEqual(
+            ocr_events,
+            [
+                {"stage": "ocr", "pages_done": 0, "pages_total": 4},
+                {"stage": "ocr", "pages_done": 1, "pages_total": 4},
+                {"stage": "ocr", "pages_done": 2, "pages_total": 4},
+                {"stage": "ocr", "pages_done": 3, "pages_total": 4},
+                {"stage": "ocr", "pages_done": 4, "pages_total": 4},
+            ],
+        )
+        self.assertEqual(prep_info["upgraded"], 2)
+
+    def test_ocr_pdf_upgrade_probe_and_remaining_progress(self):
+        existing = {
+            n: f"existing replaceable ocr text on page {n} with enough characters"
+            for n in range(1, 6)
+        }
+        events, prep_info = self._run_mocked_upgrade_ocr_pdf(
+            total_pages=5,
+            existing_texts=existing,
+            replaceable={1, 2, 3, 4, 5},
+            suspects=set(),
+            better_pages={1, 2, 3, 4, 5},
+        )
+        ocr_events = [e for e in events if e.get("stage") == "ocr"]
+        self.assertEqual(
+            ocr_events,
+            [
+                {"stage": "ocr", "pages_done": 0, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 1, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 2, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 3, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 3, "pages_total": 5},
+                {"stage": "ocr", "pages_done": 4, "pages_total": 5},
+                {"stage": "ocr", "pages_done": 5, "pages_total": 5},
+            ],
+        )
+        for ev in ocr_events:
+            self.assertGreater(ev["pages_total"], 0)
+            self.assertLessEqual(ev["pages_done"], ev["pages_total"])
+        self.assertEqual(prep_info["upgraded"], 5)
+
+    def test_ocr_pdf_upgrade_probe_no_winners_emits_probe_progress(self):
+        existing = {
+            n: f"existing good ocr text on page {n} with enough characters"
+            for n in range(1, 6)
+        }
+        events = []
+        with self.assertRaises(S.PdfRejected) as ctx:
+            tmp = tempfile.mkdtemp()
+            try:
+                src = os.path.join(tmp, "in.pdf")
+                with open(src, "wb") as f:
+                    f.write(b"%PDF-1.4\n")
+
+                class Res:
+                    def __init__(self, stdout=""):
+                        self.returncode = 0
+                        self.stdout = stdout
+
+                box_stdout = "".join(
+                    f"Page {n} size: 612 x 792 pts\nPage {n} rot: 0\n"
+                    f"Page {n} MediaBox: 0 0 612 792\nPage {n} CropBox: 0 0 612 792\n"
+                    for n in range(1, 6)
+                )
+
+                def fake_run(cmd, **kw):
+                    exe = cmd[0]
+                    if exe == "pdfinfo":
+                        if "-box" in cmd:
+                            return Res(box_stdout)
+                        return Res("Pages:          5\nEncrypted:      no\n")
+                    if exe == "pdftoppm":
+                        f_idx = int(cmd[cmd.index("-f") + 1])
+                        l_idx = int(cmd[cmd.index("-l") + 1])
+                        for n in range(f_idx, l_idx + 1):
+                            open(f"{cmd[-1]}-{n}.pgm", "wb").close()
+                        return Res()
+                    if exe == "tesseract":
+                        open(cmd[2] + ".pdf", "wb").close()
+                        return Res()
+                    return Res()
+
+                with (
+                    mock.patch.object(S, "run", side_effect=fake_run),
+                    mock.patch.object(
+                        S, "extract_page_texts",
+                        side_effect=lambda p, c: dict(existing) if p == src else dict.fromkeys(range(1, c + 1), "same text"),
+                    ),
+                    mock.patch.object(S, "overlay_safe", return_value=True),
+                    mock.patch.object(S, "prepare_pdf", return_value=(src, {})),
+                    mock.patch.object(
+                        S._ReplaceableOcrInspector,
+                        "is_replaceable",
+                        side_effect=lambda n: n in {1, 2, 3, 4, 5},
+                    ),
+                    mock.patch.object(S, "is_suspicious_ocr_text", return_value=False),
+                    mock.patch.object(S, "is_ocr_significantly_better", return_value=False),
+                    mock.patch.object(S.shutil, "which", return_value="/usr/bin/qpdf"),
+                    mock.patch.object(S, "OCR_BATCH_SIZE", 1),
+                ):
+                    S.ocr_pdf(
+                        src, tmp, "por+eng", 300, action="replace", prep_info={},
+                        on_progress=lambda **kw: events.append(kw),
+                    )
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        ocr_events = [e for e in events if e.get("stage") == "ocr"]
+        self.assertEqual(
+            ocr_events,
+            [
+                {"stage": "ocr", "pages_done": 0, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 1, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 2, "pages_total": 3},
+                {"stage": "ocr", "pages_done": 3, "pages_total": 3},
+            ],
+        )
 
     def test_overlay_unavailable_rejects_before_prepare_pdf_and_preparing_stage(self):
         tmp = tempfile.mkdtemp()

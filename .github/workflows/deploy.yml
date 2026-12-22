@@ -182,6 +182,10 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Run Apps Script add-on unit tests
+        if: steps.gate.outputs.ready == 'true'
+        run: node addon/test_addon.js
+
       - name: Install clasp and write credentials
         if: steps.gate.outputs.ready == 'true'
         env:

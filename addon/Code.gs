@@ -142,6 +142,10 @@ function isTerminalStatus_(status) {
   return status === 'done' || status === 'error' || status === 'expired';
 }
 
+function isFlattenRecoverableError_(code) {
+  return code === 'already_searchable' || code === 'overlay_unavailable';
+}
+
 function loadJobs_() {
   return JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
 }
@@ -172,6 +176,20 @@ function blockingActionFor_(entry) {
   if (entry.replace) return 'replace';
   if (entry.revert) return 'revert';
   return null;
+}
+
+function conflictingActiveAction_(activeEntry, targetAction) {
+  if (!activeEntry) return null;
+  var blocking = blockingActionFor_(activeEntry);
+  if (blocking) return blocking;
+  if (targetAction === 'flatten' && activeEntry.flatten) return 'flatten';
+  return null;
+}
+
+function formatActiveConflictNotice_(conflictAction, title) {
+  var label = OCR_ACTION_LABELS[conflictAction] || 'OCR';
+  var name = String(title || 'this PDF').replace(/[\s\u0000-\u001f]+/g, ' ').trim() || 'this PDF';
+  return label + ' is already running for ' + name + '. Wait for it to finish before retrying.';
 }
 
 function latestJobByFile_(jobs) {
@@ -489,7 +507,7 @@ function extractLangSelection_(e) {
   return [];
 }
 
-function buildLangSection_() {
+function buildLangInput_() {
   var available = getAvailableLangs_();
   var selected = getSelectedLangs_(available);
   var input = CardService.newSelectionInput()
@@ -500,8 +518,12 @@ function buildLangSection_() {
   available.forEach(function (code) {
     input.addItem(LANG_NAMES[code] || code, code, selected.indexOf(code) !== -1);
   });
+  return input;
+}
+
+function buildLangSection_() {
   return CardService.newCardSection()
-    .addWidget(input)
+    .addWidget(buildLangInput_())
     .addWidget(CardService.newTextParagraph().setText('Choose one or more languages to recognize.'));
 }
 
@@ -886,6 +908,15 @@ function reconcilePendingQueue_(allItems, options) {
 function appendJobs_(newJobs) {
   if (!newJobs || !newJobs.length) return;
   var jobs = loadJobs_();
+  var newFileIds = {};
+  newJobs.forEach(function (j) {
+    if (j && j.fileId) newFileIds[j.fileId] = true;
+  });
+  jobs.forEach(function (j) {
+    if (j && j.fileId && newFileIds[j.fileId] && (j.status === 'error' || j.status === 'expired')) {
+      j.superseded = true;
+    }
+  });
   saveJobs_(jobs.concat(newJobs));
 }
 
@@ -1258,7 +1289,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     });
   }
 
-  var readyCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0;
+  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
   var rows = items.map(function (it) {
     var state = classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable);
@@ -1276,12 +1307,22 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
         note = blockingAction === 'revert' ? 'Revert in progress' : 'OCR in progress';
         startedCount++;
       } else {
+        var latestJob = latestJobs[it.id];
+        var isFlattenRecoverable = state === 'ready'
+          && !(activeEntry && activeEntry.flatten)
+          && !!(latestJob
+            && latestJob.status === 'error'
+            && (!latestJob.action || latestJob.action === 'replace')
+            && isFlattenRecoverableError_(latestJob.error));
         if (state === 'need_access') {
           note = 'Needs permission';
           needAccessCount++;
         } else if (state === 'revertible') {
           note = 'OCR done, can be reverted';
           revertibleCount++;
+        } else if (isFlattenRecoverable) {
+          note = 'Ready';
+          needsFlattenCount++;
         } else {
           note = 'Ready';
           readyCount++;
@@ -1290,7 +1331,6 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
           var baseStatus = state === 'revertible' ? 'OCR done' : note;
           note = baseStatus + ' - Flatten copy in progress';
         } else {
-          var latestJob = latestJobs[it.id];
           if (latestJob && latestJob.status === 'error') {
             var errInfo = formatJobError_(latestJob.error, latestJob.error_details);
             var errAction = { replace: 'OCR', flatten: 'flatten', revert: 'revert' }[latestJob.action] || 'OCR';
@@ -1341,6 +1381,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   var summaryParts = [];
   if (readyCount) summaryParts.push(readyCount + (readyCount === 1 ? ' PDF ready' : ' PDFs ready'));
+  if (needsFlattenCount) summaryParts.push(needsFlattenCount + (needsFlattenCount === 1 ? ' needs flatten' : ' need flatten'));
   if (needAccessCount) summaryParts.push(needAccessCount + (needAccessCount === 1 ? ' needs access' : ' need access'));
   if (revertibleCount) summaryParts.push(revertibleCount + ' revertible');
   if (startedCount) summaryParts.push(startedCount + ' started');
@@ -1356,8 +1397,19 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   card.addSection(summarySection);
 
-  // Section 2: OCR Languages (rendered above Primary Actions when OCR or flatten can run)
-  if (toStart > 0 || toFlatten > 0) {
+  var promoteFlatten = needsFlattenCount > 0 && toFlatten > 0;
+  var freshStartCount = toStart - needsFlattenCount;
+  var startInPrimary = toStart > 0 && (!promoteFlatten || freshStartCount > 0);
+  var startInAdvanced = toStart > 0 && !startInPrimary;
+  var flattenInAdvanced = toFlatten > 0 && !promoteFlatten;
+  var showLangAboveActions = startInPrimary || promoteFlatten;
+  var replaceNoticeText = (toStart + remainingQueue.length) === 1
+    ? 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.'
+    : 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.';
+  var flattenHelperText = 'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.';
+
+  // Section 2: OCR Languages (rendered above Primary Actions only when Start OCR or promoted Flatten is in Primary Actions)
+  if (showLangAboveActions) {
     card.addSection(buildLangSection_());
   }
 
@@ -1366,22 +1418,30 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var maxActiveJobs = getMaxActiveJobs_();
   var hasActions = false;
 
-  if (toStart > 0 || (remainingQueue.length > 0 && pendingAction === 'replace')) {
-    var noticeText = (toStart + remainingQueue.length) === 1
-      ? 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.'
-      : 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.';
-    actionsSection.addWidget(CardService.newTextParagraph().setText(noticeText));
+  if (startInPrimary || (remainingQueue.length > 0 && pendingAction === 'replace')) {
+    actionsSection.addWidget(CardService.newTextParagraph().setText(replaceNoticeText));
   }
-  if (toStart > 0 && (toStart + activeJobCount) > maxActiveJobs) {
+  var primaryJobCount = startInPrimary ? toStart : (promoteFlatten ? toFlatten : 0);
+  if (primaryJobCount > 0 && (primaryJobCount + activeJobCount) > maxActiveJobs) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(
-      escapeHtml_(formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs))
+      escapeHtml_(formatConcurrencyNotice_(primaryJobCount, activeJobCount, maxActiveJobs))
     ));
   }
-  if (toStart > 0) {
+  if (startInPrimary) {
     actionsSection.addWidget(CardService.newTextButton()
       .setText('Start OCR (' + toStart + ')')
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
+    hasActions = true;
+  }
+  if (promoteFlatten) {
+    if (!startInPrimary) {
+      actionsSection.addWidget(CardService.newTextParagraph().setText(flattenHelperText));
+    }
+    actionsSection.addWidget(CardService.newTextButton()
+      .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+      .setTextButtonStyle(startInPrimary ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     hasActions = true;
   }
   if (remainingQueue.length > 0) {
@@ -1412,18 +1472,30 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   card.addSection(actionsSection);
 
   // Section 4: Collapsible Advanced Options
-  if (toFlatten > 0) {
+  if (flattenInAdvanced || startInAdvanced) {
     var advancedSection = CardService.newCardSection()
       .setHeader('Advanced options')
       .setCollapsible(true)
-      .setNumUncollapsibleWidgets(0)
-      .addWidget(CardService.newTextParagraph().setText(
-        'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.'
-      ))
-      .addWidget(CardService.newTextButton()
-        .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
-        .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
-        .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
+      .setNumUncollapsibleWidgets(0);
+    if (flattenInAdvanced) {
+      if (!showLangAboveActions) {
+        advancedSection.addWidget(buildLangInput_());
+      }
+      advancedSection
+        .addWidget(CardService.newTextParagraph().setText(flattenHelperText))
+        .addWidget(CardService.newTextButton()
+          .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+          .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+          .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
+    }
+    if (startInAdvanced) {
+      advancedSection
+        .addWidget(CardService.newTextParagraph().setText(replaceNoticeText))
+        .addWidget(CardService.newTextButton()
+          .setText('Start OCR (' + toStart + ')')
+          .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+          .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
+    }
     card.addSection(advancedSection);
   }
 
@@ -1587,7 +1659,7 @@ function onOcrDriveRefresh(e) {
 /** Requests file access for the next queued PDF, starting any queued PDFs that already gained access. */
 function onOcrContinue(e) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var rec = reconcilePendingQueue_(allItems);
+  var rec = reconcilePendingQueue_(allItems, { recoveryOnly: !allItems.length });
   if (!rec.hadPending) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText('No pending permission requests.'))
@@ -1600,6 +1672,10 @@ function onOcrContinue(e) {
       .build();
   }
   if (rec.remainingQueue.length) {
+    if (!allItems.length && rec.remainingEntries.length && rec.remainingEntries[0].source !== 'recovery') {
+      rec.remainingEntries[0].source = 'recovery';
+      savePending_(rec.remainingEntries, rec.pendingAction, rec.pendingLang, rec.batchNotice);
+    }
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(rec.remainingQueue[0]).build();
   }
   var messages = [];
@@ -1624,17 +1700,47 @@ function onOcrCancelQueue(e) {
     .build();
 }
 
+function recoveryActionForError_(job) {
+  var code = job && job.error;
+  if (code === 'already_searchable' || code === 'overlay_unavailable') return 'flatten';
+  if (code === 'no_parents') return 'replace';
+  if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
+    return String(job.action || 'replace');
+  }
+  if (code === 'drive_not_found') return 'grant';
+  if (code === 'drive_auth') return 'reauthorize';
+  return null;
+}
+
+function canRecoverRecentJob_(job, latestJobs, activeFiles, targetAction) {
+  if (!job || job.superseded || !targetAction) return false;
+  if (!job.fileId) return targetAction === 'reauthorize';
+  if (latestJobs && latestJobs[job.fileId] !== job) return false;
+  var checkAction = (targetAction === 'grant' || targetAction === 'reauthorize')
+    ? String(job.action || 'replace')
+    : targetAction;
+  if (conflictingActiveAction_(activeFiles && activeFiles[job.fileId], checkAction)) return false;
+  return true;
+}
+
 function buildRecoveryButton_(job) {
   var code = job.error;
   var title = String(job.title || 'PDF');
   var shortTitle = formatButtonFileName_(job.title);
   var origAction = String(job.action || 'replace');
-  if (code === 'already_searchable' || code === 'overlay_unavailable') {
+  if (isFlattenRecoverableError_(code)) {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText('Flatten and re-OCR ' + shortTitle)
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
+  }
+  if (code === 'no_parents') {
+    if (!job.fileId) return null;
+    return CardService.newTextButton().setText('Start OCR ' + shortTitle)
+      .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
+        .setParameters({ fileId: String(job.fileId), title: title, action: 'replace', origAction: origAction }));
   }
   if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
     if (!job.fileId) return null;
@@ -1731,11 +1837,13 @@ function formatRecentJobHtml_(job) {
   return lines.join('<br>');
 }
 
-function buildStatusCard_(notice) {
-  var sync = syncActiveJobs_(loadJobs_());
+function buildStatusCard_(notice, preSynced) {
+  var sync = preSynced || syncActiveJobs_(loadJobs_());
   var jobs = sync.jobs;
   var liveStates = sync.liveStates;
   var banner = sync.banner;
+  var latestJobs = latestJobByFile_(jobs);
+  var activeFiles = activeFileActions_(jobs);
 
   var activeJobs = [];
   var recentJobs = [];
@@ -1782,8 +1890,11 @@ function buildStatusCard_(notice) {
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
-          var recoverBtn = buildRecoveryButton_(j);
-          if (recoverBtn) recentSection.addWidget(recoverBtn);
+          var targetAction = recoveryActionForError_(j);
+          if (canRecoverRecentJob_(j, latestJobs, activeFiles, targetAction)) {
+            var recoverBtn = buildRecoveryButton_(j);
+            if (recoverBtn) recentSection.addWidget(recoverBtn);
+          }
         } else if (j.result_id && j.status === 'done') {
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
@@ -1793,9 +1904,11 @@ function buildStatusCard_(notice) {
           var expOrigAction = String(j.action || 'replace');
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + expShortTitle)
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.fileId) + '/view')));
-          recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
-            .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-              .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
+          if (canRecoverRecentJob_(j, latestJobs, activeFiles, expOrigAction)) {
+            recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
+              .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
+                .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
+          }
         }
       });
       card.addSection(recentSection);
@@ -1837,6 +1950,22 @@ function onOcrRecover(e) {
   }
   if (!fileId) {
     return notify_('Select the PDF in Drive to run this action.');
+  }
+  var jobs = loadJobs_();
+  var activeFiles = activeFileActions_(jobs);
+  var conflict = conflictingActiveAction_(activeFiles[fileId], action);
+  if (conflict) {
+    var sync = syncActiveJobs_(jobs);
+    jobs = sync.jobs;
+    activeFiles = activeFileActions_(jobs);
+    conflict = conflictingActiveAction_(activeFiles[fileId], action);
+    if (conflict) {
+      var conflictNotice = formatActiveConflictNotice_(conflict, title);
+      return CardService.newActionResponseBuilder()
+        .setNotification(CardService.newNotification().setText(conflictNotice.slice(0, 140)))
+        .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_(conflictNotice, sync)))
+        .build();
+    }
   }
   try {
     var msg = startJob_({ id: fileId, title: title }, action);
