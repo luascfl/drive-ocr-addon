@@ -1600,12 +1600,12 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
 
         # Just before expiry: both hit
         self.assertEqual(S._ident_cache_get("pos_tok", now + 9.9), "user_1")
-        self.assertTrue(S._neg_cache_hit("neg_tok", now + 29.9))
+        self.assertTrue(S._ttl_cache_get(S.IDENT_NEG_CACHE, "neg_tok", now + 29.9))
 
         # Exact expiry boundary (exp <= now): both miss and evict the expired entry
         self.assertIsNone(S._ident_cache_get("pos_tok", now + 10.0))
         self.assertNotIn("pos_tok", S.IDENT_CACHE)
-        self.assertFalse(S._neg_cache_hit("neg_tok", now + 30.0))
+        self.assertIsNone(S._ttl_cache_get(S.IDENT_NEG_CACHE, "neg_tok", now + 30.0))
         self.assertNotIn("neg_tok", S.IDENT_NEG_CACHE)
 
     def test_token_caches_lru_eviction_and_expired_sweep(self):
@@ -1634,7 +1634,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         # Negative cache: move_to_end on hit keeps 'na' over 'nb'
         S._neg_cache_put("na", now)
         S._neg_cache_put("nb", now)
-        self.assertTrue(S._neg_cache_hit("na", now + 1))
+        self.assertTrue(S._ttl_cache_get(S.IDENT_NEG_CACHE, "na", now + 1))
         S._neg_cache_put("nc", now + 1)
         self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
 
@@ -1643,7 +1643,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["nc", "na"])
 
         # Touch 'nc' so live 'na' (expires at now + 35) is LRU while 'nc' (expires at now + 31) is MRU
-        self.assertTrue(S._neg_cache_hit("nc", now + 6))
+        self.assertTrue(S._ttl_cache_get(S.IDENT_NEG_CACHE, "nc", now + 6))
         self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nc"])
         S._neg_cache_put("nd", now + 31)
         self.assertEqual(list(S.IDENT_NEG_CACHE.keys()), ["na", "nd"])

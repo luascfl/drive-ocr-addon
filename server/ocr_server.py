@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.21"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.22"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -1340,10 +1340,6 @@ def _ident_cache_get(h, now):
 
 def _ident_cache_put(h, key, exp, now):
     _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
-
-
-def _neg_cache_hit(h, now):
-    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
 
 
 def _neg_cache_put(h, now):
