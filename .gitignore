@@ -8,6 +8,7 @@ samples/*
 !samples/README.md
 __pycache__/
 node_modules/
-# Local clasp project binding and its extension-normalized pull artifact.
+# Local environment overrides and clasp project binding.
+.env
 .clasp.json
 addon/Code.js

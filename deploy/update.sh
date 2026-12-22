@@ -1,28 +1,25 @@
 #!/usr/bin/env bash
-# Deploys the checked-out OCR server to the existing Oracle VM without interrupting an OCR job.
+# Deploys the checked-out OCR server to the remote OCR host without interrupting an OCR job.
 # It does not push Apps Script: use ./deploy/push-addon.sh for that separate step.
 #
 # usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
 #
-# Overrides for a recreated VM or a nonstandard workstation:
-#   OCR_IP_FILE, OCR_HOST_FILE, OCR_SSH_KEY, OCR_REMOTE_USER,
-#   OCR_SSH_HOST, OCR_SSH_HOST_FILE, OCR_SSH_JUMP, OCR_SSH_JUMP_FILE,
-#   OCR_SSH_STRICT_HOST_KEY
+# Configuration resolution order:
+#   1. Environment variables (OCR_PUBLIC_IP, OCR_HOST, OCR_SSH_KEY, OCR_REMOTE_USER,
+#      OCR_SSH_HOST, OCR_SSH_JUMP, OCR_SSH_STRICT_HOST_KEY)
+#   2. Local .env file (or OCR_ENV_FILE; see .env.example)
+#   3. Explicit legacy file overrides (OCR_IP_FILE, OCR_HOST_FILE, OCR_SSH_HOST_FILE, OCR_SSH_JUMP_FILE)
+#   4. Interactive prompt when running in a terminal (with optional idempotent save to .env, mode 600)
 #
-# The cached host and IP are operator-local, intentionally outside git. The HTTPS health check is pinned to the cached
-# IP with curl --resolve: a stale nip.io DNS answer cannot make the script inspect or deploy to another server.
+# The HTTPS health check is pinned to the server IP with curl --resolve so a stale DNS answer
+# cannot make the script inspect or deploy to another server.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_SRC="$ROOT/server/ocr_server.py"
 VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
-IP_FILE="${OCR_IP_FILE:-$HOME/.cache/ocr_micro_ip}"
-HOST_FILE="${OCR_HOST_FILE:-$HOME/.cache/ocr_host}"
-SSH_HOST_FILE="${OCR_SSH_HOST_FILE:-$(dirname "$IP_FILE")/ocr_ssh_host}"
-SSH_JUMP_FILE="${OCR_SSH_JUMP_FILE:-$(dirname "$IP_FILE")/ocr_ssh_jump}"
-SSH_KEY="${OCR_SSH_KEY:-$HOME/.ssh/oci_console_rsa}"
-REMOTE_USER="${OCR_REMOTE_USER:-ubuntu}"
+ENV_FILE="${OCR_ENV_FILE:-$ROOT/.env}"
 CHECK_ONLY=0
 DRY_RUN=0
 WAIT_SECONDS=0
@@ -37,6 +34,106 @@ usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
   --wait SECONDS   wait up to SECONDS for busy=false and queued=0 before deploying (default: fail immediately)
   --allow-dirty    allow deploying from a dirty git working tree (prints a warning)
 EOF
+}
+
+expand_tilde() {
+  case "$1" in
+    '~') printf '%s\n' "$HOME" ;;
+    '~/'*) printf '%s\n' "$HOME/${1#~/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+load_dotenv() {
+  local env_file="$1"
+  [ -f "$env_file" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in export\ *) line="${line#export }" ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    if [ -z "${!key:-}" ]; then
+      printf -v "$key" '%s' "$val"
+    fi
+  done < "$env_file"
+}
+
+save_dotenv_values() {
+  local env_file="$1"
+  shift
+  python3 - "$env_file" "$@" <<'PY'
+import os
+import pathlib
+import re
+import sys
+import tempfile
+
+env_path = pathlib.Path(sys.argv[1])
+args = sys.argv[2:]
+if len(args) % 2 != 0:
+    raise SystemExit("internal error: save_dotenv_values expects KEY VALUE pairs")
+
+updates = {}
+order = []
+for idx in range(0, len(args), 2):
+    key, value = args[idx], args[idx + 1]
+    if key not in updates:
+        order.append(key)
+    updates[key] = value
+
+
+def format_val(value: str) -> str:
+    if value == "" or any(ch.isspace() or ch in '#"\'$' for ch in value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+seen = set()
+key_re = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
+new_lines = []
+for line in lines:
+    match = key_re.match(line)
+    if match and match.group(2) in updates:
+        prefix, key = match.group(1), match.group(2)
+        if key not in seen:
+            new_lines.append(f"{prefix}{key}={format_val(updates[key])}")
+            seen.add(key)
+        continue
+    new_lines.append(line)
+
+for key in order:
+    if key not in seen:
+        new_lines.append(f"{key}={format_val(updates[key])}")
+
+env_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if new_lines:
+            fh.write("\n".join(new_lines) + "\n")
+    os.replace(tmp_name, env_path)
+    os.chmod(env_path, 0o600)
+except Exception:
+    if os.path.exists(tmp_name):
+        os.unlink(tmp_name)
+    raise
+PY
 }
 
 while [ "$#" -gt 0 ]; do
@@ -59,8 +156,91 @@ for command in curl python3 scp ssh; do need "$command"; done
 [ -f "$SERVER_SRC" ] || { echo "missing $SERVER_SRC" >&2; exit 2; }
 [ -f "$VERSION_FILE" ] || { echo "missing $VERSION_FILE" >&2; exit 2; }
 [ -f "$ADDON_SRC" ] || { echo "missing $ADDON_SRC" >&2; exit 2; }
-[ -f "$IP_FILE" ] || { echo "missing cached VM IP: $IP_FILE" >&2; exit 2; }
-[ -f "$HOST_FILE" ] || { echo "missing cached VM host: $HOST_FILE" >&2; exit 2; }
+
+load_dotenv "$ENV_FILE"
+
+IP=""
+IP_FILE=""
+if [ -n "${OCR_PUBLIC_IP:-}" ]; then
+  IP="$OCR_PUBLIC_IP"
+elif [ -n "${OCR_IP_FILE:-}" ]; then
+  IP_FILE="$(expand_tilde "$OCR_IP_FILE")"
+  [ -f "$IP_FILE" ] || { echo "missing IP file: $IP_FILE" >&2; exit 2; }
+  IP="$(tr -d '[:space:]' < "$IP_FILE")"
+fi
+
+HOST=""
+HOST_FILE=""
+if [ -n "${OCR_HOST:-}" ]; then
+  HOST="$OCR_HOST"
+elif [ -n "${OCR_HOST_FILE:-}" ]; then
+  HOST_FILE="$(expand_tilde "$OCR_HOST_FILE")"
+  [ -f "$HOST_FILE" ] || { echo "missing host file: $HOST_FILE" >&2; exit 2; }
+  HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
+fi
+
+SSH_KEY=""
+if [ -n "${OCR_SSH_KEY:-}" ]; then
+  SSH_KEY="$(expand_tilde "$OCR_SSH_KEY")"
+fi
+
+REMOTE_USER="${OCR_REMOTE_USER:-ubuntu}"
+
+PROMPTED_PAIRS=()
+if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
+  if [ -t 0 ] && [ -t 1 ]; then
+    if [ -z "$IP" ]; then
+      read -r -p "Public server IP (OCR_PUBLIC_IP): " IP
+      IP="${IP#"${IP%%[![:space:]]*}"}"
+      IP="${IP%"${IP##*[![:space:]]}"}"
+      [ -n "$IP" ] && PROMPTED_PAIRS+=(OCR_PUBLIC_IP "$IP")
+    fi
+    if [ -z "$HOST" ]; then
+      DEFAULT_HOST=""
+      if [ -n "$IP" ]; then
+        DEFAULT_HOST="${IP//./-}.nip.io"
+        read -r -p "Public HTTPS hostname (OCR_HOST) [$DEFAULT_HOST]: " HOST
+        HOST="${HOST:-$DEFAULT_HOST}"
+      else
+        read -r -p "Public HTTPS hostname (OCR_HOST): " HOST
+      fi
+      HOST="${HOST#"${HOST%%[![:space:]]*}"}"
+      HOST="${HOST%"${HOST##*[![:space:]]}"}"
+      [ -n "$HOST" ] && PROMPTED_PAIRS+=(OCR_HOST "$HOST")
+    fi
+    if [ -z "$SSH_KEY" ]; then
+      DEFAULT_KEY="$HOME/.ssh/id_ed25519"
+      if [ ! -r "$DEFAULT_KEY" ] && [ -r "$HOME/.ssh/id_rsa" ]; then
+        DEFAULT_KEY="$HOME/.ssh/id_rsa"
+      fi
+      read -r -p "SSH private key path (OCR_SSH_KEY) [$DEFAULT_KEY]: " RAW_SSH_KEY
+      RAW_SSH_KEY="${RAW_SSH_KEY:-$DEFAULT_KEY}"
+      RAW_SSH_KEY="${RAW_SSH_KEY#"${RAW_SSH_KEY%%[![:space:]]*}"}"
+      RAW_SSH_KEY="${RAW_SSH_KEY%"${RAW_SSH_KEY##*[![:space:]]}"}"
+      SSH_KEY="$(expand_tilde "$RAW_SSH_KEY")"
+      [ -n "$SSH_KEY" ] && PROMPTED_PAIRS+=(OCR_SSH_KEY "$SSH_KEY")
+    fi
+    if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then
+      read -r -p "Save these values to $ENV_FILE (mode 600)? [Y/n]: " SAVE_REPLY
+      case "${SAVE_REPLY:-y}" in
+        y|Y|yes|YES)
+          save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
+          echo "Saved deploy configuration to $ENV_FILE (mode 600)."
+          ;;
+      esac
+    fi
+  else
+    MISSING_VARS=()
+    [ -n "$IP" ] || MISSING_VARS+=("OCR_PUBLIC_IP (or OCR_IP_FILE)")
+    [ -n "$HOST" ] || MISSING_VARS+=("OCR_HOST (or OCR_HOST_FILE)")
+    [ -n "$SSH_KEY" ] || MISSING_VARS+=("OCR_SSH_KEY")
+    echo "missing required deploy configuration in non-interactive shell: ${MISSING_VARS[*]}. Set them in the environment or $ENV_FILE (see .env.example)." >&2
+    exit 2
+  fi
+fi
+
+[ -n "$IP" ] || { echo "missing OCR_PUBLIC_IP (set OCR_PUBLIC_IP in environment or $ENV_FILE, or set OCR_IP_FILE)" >&2; exit 2; }
+[ -n "$HOST" ] || { echo "missing OCR_HOST (set OCR_HOST in environment or $ENV_FILE, or set OCR_HOST_FILE)" >&2; exit 2; }
 [ -r "$SSH_KEY" ] || { echo "missing SSH key: $SSH_KEY" >&2; exit 2; }
 
 VERSION="$(tr -d '\r\n' < "$VERSION_FILE")"
@@ -96,14 +276,19 @@ fi
 
 LOCAL_SHA256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$SERVER_SRC")"
 
-IP="$(tr -d '[:space:]' < "$IP_FILE")"
-HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
-case "$IP" in *[!0-9.]*|*.*.*.*.*|.*|*.) echo "invalid cached IP: $IP" >&2; exit 2 ;; esac
-case "$HOST" in ''|*'/'*|*' '* ) echo "invalid cached host: $HOST" >&2; exit 2 ;; esac
+case "$IP" in *[!0-9.]*|*.*.*.*.*|.*|*.) echo "invalid server IP: $IP" >&2; exit 2 ;; esac
+case "$HOST" in ''|*'/'*|*' '* ) echo "invalid server host: $HOST" >&2; exit 2 ;; esac
+
+SSH_HOST_FILE=""
+if [ -n "${OCR_SSH_HOST_FILE:-}" ]; then
+  SSH_HOST_FILE="$(expand_tilde "$OCR_SSH_HOST_FILE")"
+elif [ -n "$IP_FILE" ]; then
+  SSH_HOST_FILE="$(dirname "$IP_FILE")/ocr_ssh_host"
+fi
 
 if [ -n "${OCR_SSH_HOST:-}" ]; then
   SSH_HOST="$OCR_SSH_HOST"
-elif [ -f "$SSH_HOST_FILE" ]; then
+elif [ -n "$SSH_HOST_FILE" ] && [ -f "$SSH_HOST_FILE" ]; then
   SSH_HOST="$(tr -d '[:space:]' < "$SSH_HOST_FILE")"
 else
   SSH_HOST="$IP"
@@ -113,9 +298,16 @@ if ! [[ "$SSH_HOST" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 2
 fi
 
+SSH_JUMP_FILE=""
+if [ -n "${OCR_SSH_JUMP_FILE:-}" ]; then
+  SSH_JUMP_FILE="$(expand_tilde "$OCR_SSH_JUMP_FILE")"
+elif [ -n "$IP_FILE" ]; then
+  SSH_JUMP_FILE="$(dirname "$IP_FILE")/ocr_ssh_jump"
+fi
+
 if [ -n "${OCR_SSH_JUMP:-}" ]; then
   SSH_JUMP="$OCR_SSH_JUMP"
-elif [ -f "$SSH_JUMP_FILE" ]; then
+elif [ -n "$SSH_JUMP_FILE" ] && [ -f "$SSH_JUMP_FILE" ]; then
   SSH_JUMP="$(tr -d '[:space:]' < "$SSH_JUMP_FILE")"
 else
   SSH_JUMP=""
