@@ -97,6 +97,8 @@ SINGLE_LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?$")
 INSTALLED_LANGS = None
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+MAX_SHORTCUT_HOPS = 3
 REV_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 OCR_LOCK = threading.Semaphore(1)  # one OCR CPU: ocr_pdf() runs at most one at a time
 ACTIVE_WORK = 0  # in-flight OCR jobs, revert jobs, and /process requests (under JOBS_LOCK)
@@ -1316,9 +1318,32 @@ def valid_revision_id(revision):
 
 
 def drive_meta(file_id, token):
-    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties&supportsAllDrives=true"
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties,shortcutDetails&supportsAllDrives=true"
     with _drive(url, token) as r:
         return json.loads(r.read())
+
+
+def resolve_drive_pdf_target(file_id, token):
+    """Follows Drive shortcut items to the underlying PDF file (up to MAX_SHORTCUT_HOPS)."""
+    cur_id = file_id
+    seen = {cur_id}
+    meta = drive_meta(cur_id, token)
+    hops = 0
+    while meta.get("mimeType") == SHORTCUT_MIME:
+        hops += 1
+        if hops > MAX_SHORTCUT_HOPS:
+            raise JobError("not_pdf")
+        details = meta.get("shortcutDetails") or {}
+        target_id = details.get("targetId")
+        target_mime = details.get("targetMimeType")
+        if not isinstance(target_id, str) or not ID_RE.match(target_id) or target_id in seen:
+            raise JobError("not_pdf")
+        if target_mime and target_mime not in ("application/pdf", SHORTCUT_MIME):
+            raise JobError("not_pdf")
+        cur_id = target_id
+        seen.add(cur_id)
+        meta = drive_meta(cur_id, token)
+    return cur_id, meta
 
 
 def drive_download(file_id, token, dest, revision=None):
@@ -1574,7 +1599,8 @@ def process_job(job):
     work = tempfile.mkdtemp(prefix="job_")
     try:
         _set_progress(job, stage="reverting" if action == "revert" else "downloading")
-        meta = drive_meta(job["_file_id"], token)
+        target_id, meta = resolve_drive_pdf_target(job["_file_id"], token)
+        job["_file_id"] = target_id
         if meta.get("mimeType") != "application/pdf":
             raise JobError("not_pdf")
         meta_size = int(meta.get("size", 0) or 0)

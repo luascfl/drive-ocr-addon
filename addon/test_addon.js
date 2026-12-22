@@ -5171,6 +5171,160 @@ test('startJobsBatch_ preserves error-flag parity across per-item, 404 fallback,
 });
 
 
+test('Shortcut without permission requests file scope on shortcutId, then resolves and auto-starts target PDF', () => {
+  let batchSubmitted = [];
+  const h = createHarness({
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.indexOf('/drive/v3/files/shortcut_1?') !== -1) {
+        return [200, {
+          id: 'shortcut_1',
+          name: 'Scan.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'real_pdf_1', targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/real_pdf_1?') !== -1) {
+        return [200, {
+          id: 'real_pdf_1',
+          name: 'Real Scan.pdf',
+          mimeType: 'application/pdf',
+          md5Checksum: 'abc',
+          appProperties: {},
+        }];
+      }
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        batchSubmitted = items.slice();
+        return [200, {
+          results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Step 1: ungranted shortcut is eligible for Start OCR and requests scope on shortcut_1.
+  const ungranted = [{
+    id: 'shortcut_1',
+    title: 'Scan.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: false,
+  }];
+  const startRes = h.ctx.onOcrStart({ drive: { selectedItems: ungranted } });
+  assert.deepEqual(startRes.requestedFileScopes, ['shortcut_1']);
+
+  // Step 2: once granted, onDriveItemsSelected resolves shortcut_1 -> real_pdf_1 and starts OCR on real_pdf_1.
+  const granted = [{
+    id: 'shortcut_1',
+    title: 'Scan.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  }];
+  h.ctx.onDriveItemsSelected({ drive: { selectedItems: granted } });
+  assert.equal(batchSubmitted.length, 1);
+  assert.equal(batchSubmitted[0].fileId, 'real_pdf_1');
+  assert.equal(batchSubmitted[0].action, 'replace');
+});
+
+test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccessible target, non-PDF, and dedupe', () => {
+  let submitted = [];
+  const h = createHarness({
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.indexOf('/drive/v3/files/sc_ok?') !== -1) {
+        return [200, {
+          id: 'sc_ok',
+          name: 'OkShortcut.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'pdf_ok', targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/pdf_ok?') !== -1) {
+        return [200, {
+          id: 'pdf_ok',
+          name: 'OkReal.pdf',
+          mimeType: 'application/pdf',
+          md5Checksum: 'm1',
+          appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'm1' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/sc_denied?') !== -1) {
+        return [200, {
+          id: 'sc_denied',
+          name: 'Denied.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'pdf_denied', targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/pdf_denied?') !== -1) {
+        return [404, {}];
+      }
+      if (url.indexOf('/drive/v3/files/sc_doc?') !== -1) {
+        return [200, {
+          id: 'sc_doc',
+          name: 'DocShortcut',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'doc_1', targetMimeType: 'application/vnd.google-apps.document' },
+        }];
+      }
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        submitted = items.slice();
+        return [200, {
+          results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Accessible revertible shortcut resolves targetId and supports revert and flatten.
+  const scOk = [{ id: 'sc_ok', title: 'OkShortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
+  h.ctx.onOcrRevert({ drive: { selectedItems: scOk } });
+  assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'revert']]);
+
+  delete h.propsStore.OCR_JOBS;
+  submitted = [];
+  h.ctx.onOcrFlatten({ drive: { selectedItems: scOk } });
+  assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'flatten']]);
+
+  delete h.propsStore.OCR_JOBS;
+  // Shortcut whose target returns 404 queues targetId as recovery and requests scope for pdf_denied.
+  const scDenied = [{ id: 'sc_denied', title: 'Denied.pdf', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
+  const deniedRes = h.ctx.onOcrStart({ drive: { selectedItems: scDenied } });
+  assert.deepEqual(deniedRes.requestedFileScopes, ['pdf_denied']);
+  const pending = JSON.parse(h.propsStore.OCR_PENDING);
+  assert.deepEqual(pending.ids, ['pdf_denied']);
+  assert.equal(pending.entries[0].source, 'recovery');
+
+  // Non-PDF shortcut is classified as not_pdf and skipped.
+  delete h.propsStore.OCR_JOBS;
+  submitted = [];
+  const scDoc = [{ id: 'sc_doc', title: 'DocShortcut', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
+  const docRes = h.ctx.onOcrStart({ drive: { selectedItems: scDoc } });
+  assert.equal(submitted.length, 0);
+  assert.match(docRes.notification.text, /skip/i);
+
+  // Selecting both the real PDF and a shortcut to the same PDF deduplicates to 1 job for pdf_ok.
+  delete h.propsStore.OCR_JOBS;
+  submitted = [];
+  const both = [
+    { id: 'pdf_ok', title: 'OkReal.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'sc_ok', title: 'OkShortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true },
+  ];
+  h.ctx.onOcrFlatten({ drive: { selectedItems: both } });
+  assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

@@ -478,6 +478,71 @@ class JobFlow(_ServerHarnessTestCase):
         self.add("ARQUIVO_0015")
         self.assertEqual(self.submit(tok("ana"), "ARQUIVO_0015", action="delete")[0], 400)
 
+    def test_shortcut_replace_flatten_and_revert_operate_on_target_pdf(self):
+        target_id = "TARGET_PDF_0001"
+        shortcut_id = "SHORTCUT_PDF_0001"
+        self.add(target_id, name="Original.pdf", parents=["REAL_FOLDER_1"], data=self.pdf_bytes)
+        self.add(
+            shortcut_id,
+            name="Shortcut.pdf",
+            parents=["OCR_FOLDER_1"],
+            mimeType=S.SHORTCUT_MIME,
+            data=b"",
+            shortcutDetails={"targetId": target_id, "targetMimeType": "application/pdf"},
+        )
+        t = tok("ana")
+        st = self.wait(self.submit(t, shortcut_id)[1]["jobId"], t)
+        self.assertEqual((st["status"], st["result_id"]), ("done", target_id), st)
+        target = FakeGoogle.files[target_id]
+        shortcut = FakeGoogle.files[shortcut_id]
+        self.assertNotEqual(target["data"], self.pdf_bytes)
+        self.assertEqual(target["props"]["ocrPrevRev"], "rev1")
+        self.assertEqual(shortcut["data"], b"")
+        self.assertEqual(shortcut["props"], {})
+
+        # Flatten on shortcut creates the copy inside the real target's parents, not OCR_FOLDER_1.
+        st_flat = self.wait(self.submit(t, shortcut_id, action="flatten")[1]["jobId"], t)
+        self.assertEqual(st_flat["status"], "done", st_flat)
+        upload_meta = FakeGoogle.uploads[-1][1]
+        self.assertEqual(upload_meta["parents"], ["REAL_FOLDER_1"])
+        self.assertTrue(upload_meta["name"].startswith("Original"), upload_meta)
+
+        # Revert on shortcut restores the target PDF.
+        st_rev = self.wait(self.submit(t, shortcut_id, action="revert")[1]["jobId"], t)
+        self.assertEqual((st_rev["status"], st_rev["action"], st_rev["result_id"]), ("done", "revert", target_id), st_rev)
+        self.assertEqual(target["data"], self.pdf_bytes)
+        self.assertEqual(target["props"], {})
+
+    def test_shortcut_rejects_non_pdf_cycle_and_missing_target_details(self):
+        t = tok("ana")
+        self.add(
+            "SHORTCUT_DOC_001",
+            mimeType=S.SHORTCUT_MIME,
+            data=b"",
+            shortcutDetails={"targetId": "TARGET_DOC_0001", "targetMimeType": "application/vnd.google-apps.document"},
+        )
+        st_doc = self.wait(self.submit(t, "SHORTCUT_DOC_001")[1]["jobId"], t)
+        self.assertEqual((st_doc["status"], st_doc["error"]), ("error", "not_pdf"), st_doc)
+
+        self.add(
+            "SHORTCUT_LOOP_01",
+            mimeType=S.SHORTCUT_MIME,
+            data=b"",
+            shortcutDetails={"targetId": "SHORTCUT_LOOP_02", "targetMimeType": S.SHORTCUT_MIME},
+        )
+        self.add(
+            "SHORTCUT_LOOP_02",
+            mimeType=S.SHORTCUT_MIME,
+            data=b"",
+            shortcutDetails={"targetId": "SHORTCUT_LOOP_01", "targetMimeType": S.SHORTCUT_MIME},
+        )
+        st_loop = self.wait(self.submit(t, "SHORTCUT_LOOP_01")[1]["jobId"], t)
+        self.assertEqual((st_loop["status"], st_loop["error"]), ("error", "not_pdf"), st_loop)
+
+        self.add("SHORTCUT_BAD_001", mimeType=S.SHORTCUT_MIME, data=b"", shortcutDetails={})
+        st_bad = self.wait(self.submit(t, "SHORTCUT_BAD_001")[1]["jobId"], t)
+        self.assertEqual((st_bad["status"], st_bad["error"]), ("error", "not_pdf"), st_bad)
+
     def test_non_pdf_and_inaccessible_file(self):
         self.add("ARQUIVO_0003", mimeType="application/vnd.google-apps.folder")
         t = tok("ana")

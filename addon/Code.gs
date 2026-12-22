@@ -45,6 +45,7 @@ var JOB_TTL_MS = 60 * 60 * 1000;
 var MAX_TITLE_LEN = 120;
 var MAX_BUTTON_TITLE_LEN = 32;
 var PDF = 'application/pdf';
+var SHORTCUT = 'application/vnd.google-apps.shortcut';
 
 var I18N = {
   en: {
@@ -1298,13 +1299,198 @@ function savePending_(entriesOrIds, action, lang, batchNotice) {
 
 function clearPending_() { PropertiesService.getUserProperties().deleteProperty(PROP_PENDING); }
 
+/** Resolves granted Google Drive PDF shortcuts to their underlying target PDFs in at most two batched waves. */
+function resolveSelectedItems_(rawItems) {
+  var input = (rawItems || []).slice(0, MAX_SELECTION);
+  var out = {
+    items: [],
+    prefetchedOurResults: {},
+    aliasMap: {},
+    authFailed: false
+  };
+  var shortcutIndexes = [];
+  for (var i = 0; i < input.length; i++) {
+    var raw = input[i];
+    if (raw && raw.mimeType === SHORTCUT && raw.addonHasFileScopePermission === true && raw.id) {
+      shortcutIndexes.push(i);
+    }
+  }
+  var resolvedByIndex = {};
+  if (shortcutIndexes.length) {
+    var token = ScriptApp.getOAuthToken();
+    var wave1Reqs = shortcutIndexes.map(function (idx) {
+      var it = input[idx];
+      return {
+        url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(it.id) +
+          '?fields=id,name,mimeType,shortcutDetails&supportsAllDrives=true',
+        method: 'get',
+        headers: { Authorization: 'Bearer ' + token },
+        muteHttpExceptions: true
+      };
+    });
+    var wave1Res = [];
+    try {
+      wave1Res = UrlFetchApp.fetchAll(wave1Reqs);
+    } catch (err) {
+      wave1Res = [];
+    }
+    var targetLookups = [];
+    for (var w = 0; w < shortcutIndexes.length; w++) {
+      var idx = shortcutIndexes[w];
+      var srcItem = input[idx];
+      var res1 = wave1Res[w];
+      if (!res1) {
+        resolvedByIndex[idx] = {
+          id: srcItem.id,
+          title: srcItem.title,
+          mimeType: SHORTCUT,
+          addonHasFileScopePermission: true,
+          _shortcutNonPdf: true
+        };
+        continue;
+      }
+      var code1 = res1.getResponseCode();
+      if (code1 === 401) {
+        out.authFailed = true;
+        return out;
+      }
+      if (code1 !== 200) {
+        resolvedByIndex[idx] = {
+          id: srcItem.id,
+          title: srcItem.title,
+          mimeType: SHORTCUT,
+          addonHasFileScopePermission: true,
+          _shortcutNonPdf: true
+        };
+        continue;
+      }
+      var meta1 = parseJsonSafe_(res1.getContentText());
+      var details = meta1.shortcutDetails || {};
+      var targetId = typeof details.targetId === 'string' ? details.targetId : '';
+      var targetMime = typeof details.targetMimeType === 'string' ? details.targetMimeType : '';
+      if (meta1.mimeType === SHORTCUT && targetId && targetMime === PDF) {
+        targetLookups.push({ idx: idx, srcItem: srcItem, targetId: targetId });
+      } else {
+        resolvedByIndex[idx] = {
+          id: srcItem.id,
+          title: srcItem.title,
+          mimeType: targetMime || SHORTCUT,
+          addonHasFileScopePermission: true,
+          _shortcutNonPdf: true
+        };
+      }
+    }
+    if (targetLookups.length) {
+      var wave2Reqs = targetLookups.map(function (entry) {
+        return {
+          url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(entry.targetId) +
+            '?fields=id,name,mimeType,md5Checksum,appProperties&supportsAllDrives=true',
+          method: 'get',
+          headers: { Authorization: 'Bearer ' + token },
+          muteHttpExceptions: true
+        };
+      });
+      var wave2Res = [];
+      try {
+        wave2Res = UrlFetchApp.fetchAll(wave2Reqs);
+      } catch (err) {
+        wave2Res = [];
+      }
+      for (var t = 0; t < targetLookups.length; t++) {
+        var lookup = targetLookups[t];
+        var res2 = wave2Res[t];
+        var titleFallback = String(lookup.srcItem.title || 'PDF').slice(0, MAX_TITLE_LEN);
+        if (!res2) {
+          resolvedByIndex[lookup.idx] = {
+            id: lookup.targetId,
+            title: titleFallback,
+            mimeType: PDF,
+            addonHasFileScopePermission: false,
+            _shortcutId: lookup.srcItem.id,
+            _pendingSource: 'recovery'
+          };
+          continue;
+        }
+        var code2 = res2.getResponseCode();
+        if (code2 === 401) {
+          out.authFailed = true;
+          return out;
+        }
+        if (code2 === 200) {
+          var meta2 = parseJsonSafe_(res2.getContentText());
+          if (meta2.mimeType === PDF) {
+            var p = meta2.appProperties || {};
+            resolvedByIndex[lookup.idx] = {
+              id: lookup.targetId,
+              title: String(meta2.name || titleFallback).slice(0, MAX_TITLE_LEN),
+              mimeType: PDF,
+              addonHasFileScopePermission: true,
+              _shortcutId: lookup.srcItem.id
+            };
+            out.prefetchedOurResults[lookup.targetId] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta2.md5Checksum);
+          } else {
+            resolvedByIndex[lookup.idx] = {
+              id: lookup.srcItem.id,
+              title: lookup.srcItem.title,
+              mimeType: meta2.mimeType || SHORTCUT,
+              addonHasFileScopePermission: true,
+              _shortcutNonPdf: true
+            };
+          }
+        } else if (code2 === 403 || code2 === 404) {
+          resolvedByIndex[lookup.idx] = {
+            id: lookup.targetId,
+            title: titleFallback,
+            mimeType: PDF,
+            addonHasFileScopePermission: false,
+            _shortcutId: lookup.srcItem.id,
+            _pendingSource: 'recovery'
+          };
+        } else {
+          resolvedByIndex[lookup.idx] = {
+            id: lookup.srcItem.id,
+            title: lookup.srcItem.title,
+            mimeType: SHORTCUT,
+            addonHasFileScopePermission: true,
+            _shortcutNonPdf: true
+          };
+        }
+      }
+    }
+  }
+
+  var dedupedById = {};
+  for (var k = 0; k < input.length; k++) {
+    var candidate = Object.prototype.hasOwnProperty.call(resolvedByIndex, k) ? resolvedByIndex[k] : input[k];
+    if (!candidate) continue;
+    var cid = candidate.id;
+    if (cid && Object.prototype.hasOwnProperty.call(dedupedById, cid)) {
+      var existingIdx = dedupedById[cid];
+      var existingItem = out.items[existingIdx];
+      if (candidate.addonHasFileScopePermission === true && existingItem.addonHasFileScopePermission !== true) {
+        out.items[existingIdx] = candidate;
+      }
+      if (candidate._shortcutId) {
+        out.aliasMap[candidate._shortcutId] = out.items[existingIdx];
+      }
+      continue;
+    }
+    var pos = out.items.length;
+    out.items.push(candidate);
+    if (cid) dedupedById[cid] = pos;
+    if (candidate._shortcutId) out.aliasMap[candidate._shortcutId] = candidate;
+  }
+  return out;
+}
+
 /** Fetches Drive v3 metadata for a single unselected recovery file using the drive.file OAuth token. */
-function fetchRecoveryItem_(entry, token) {
+function fetchRecoveryItem_(entry, token, _hop) {
   if (!entry || !entry.id) return { status: 'denied', code: 404 };
+  var hop = _hop || 0;
   try {
     var res = UrlFetchApp.fetch(
       'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(entry.id) +
-        '?fields=id,name,mimeType,md5Checksum,appProperties&supportsAllDrives=true',
+        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
       {
         method: 'get',
         headers: { Authorization: 'Bearer ' + (token || ScriptApp.getOAuthToken()) },
@@ -1314,6 +1500,14 @@ function fetchRecoveryItem_(entry, token) {
     var code = res.getResponseCode();
     if (code === 200) {
       var f = parseJsonSafe_(res.getContentText());
+      if (hop === 0 && f.mimeType === SHORTCUT && f.shortcutDetails &&
+          f.shortcutDetails.targetId && f.shortcutDetails.targetMimeType === PDF) {
+        return fetchRecoveryItem_(
+          { id: f.shortcutDetails.targetId, title: entry.title },
+          token,
+          1
+        );
+      }
       var title = String(f.name || entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
       var p = f.appProperties || {};
       return {
@@ -1363,21 +1557,42 @@ function reconcilePendingQueue_(allItems, options) {
     return result;
   }
 
-  var items = (allItems || []).slice(0, MAX_SELECTION);
+  var resolved = resolveSelectedItems_(allItems);
+  if (resolved.authFailed) {
+    clearPending_();
+    result.authFailed = true;
+    return result;
+  }
+  var items = resolved.items;
   var itemsById = {};
   items.forEach(function (it) {
     if (it && it.id) itemsById[it.id] = it;
+    if (it && it._shortcutId) itemsById[it._shortcutId] = it;
+  });
+  Object.keys(resolved.aliasMap).forEach(function (aliasId) {
+    if (!itemsById[aliasId]) itemsById[aliasId] = resolved.aliasMap[aliasId];
   });
 
   var activeFiles = activeFileActions_(loadJobs_());
+  var ourResults = {};
+  Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
+    ourResults[id] = resolved.prefetchedOurResults[id];
+  });
   var permittedIds = [];
   pending.entries.forEach(function (entry) {
     var it = itemsById[entry.id];
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) && it.addonHasFileScopePermission === true) {
+    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
+        it.addonHasFileScopePermission === true &&
+        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
       permittedIds.push(it.id);
     }
   });
-  var ourResults = (pending.action === 'replace' || pending.action === 'revert') ? fetchOurResults_(permittedIds) : {};
+  if (permittedIds.length) {
+    var fetchedOur = (pending.action === 'replace' || pending.action === 'revert') ? fetchOurResults_(permittedIds) : {};
+    Object.keys(fetchedOur).forEach(function (id) {
+      ourResults[id] = fetchedOur[id];
+    });
+  }
   result.prefetchedOurResults = ourResults;
 
   var eligible = [];
@@ -1428,8 +1643,15 @@ function reconcilePendingQueue_(allItems, options) {
     if (decision === 'run') {
       eligible.push(it);
     } else if (decision === 'need_access') {
-      result.remainingEntries.push(entry);
-      result.remainingQueue.push(entry.id);
+      var queuedEntry = (it && it.id && it.id !== entry.id)
+        ? {
+          id: it.id,
+          title: String(it.title || entry.title || 'PDF').slice(0, MAX_TITLE_LEN),
+          source: it._pendingSource || entry.source
+        }
+        : entry;
+      result.remainingEntries.push(queuedEntry);
+      result.remainingQueue.push(queuedEntry.id);
     } else {
       result.counts.skipped++;
     }
@@ -1487,6 +1709,7 @@ function actionStartedLabel_(action) {
 
 /** Classifies a selected Drive item into a single canonical state shared by card rendering and action handlers. */
 function classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable) {
+  if (it && it.mimeType === SHORTCUT && it.addonHasFileScopePermission !== true) return 'need_access';
   if (!it || it.mimeType !== PDF) return 'not_pdf';
   if (startedIds && startedIds[it.id]) return 'started';
   var entry = activeFiles && activeFiles[it.id];
@@ -1807,7 +2030,8 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   pendingAction = pendingAction || 'replace';
 
   var truncated = allItems.length > MAX_SELECTION;
-  var items = allItems.slice(0, MAX_SELECTION);
+  var resolved = resolveSelectedItems_(allItems);
+  var items = resolved.items;
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
   var jobs = loadJobs_();
@@ -1824,6 +2048,11 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var activeJobCount = countActiveJobs_(jobs);
 
   var ourResults = {};
+  if (resolved.prefetchedOurResults) {
+    Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
+      ourResults[id] = resolved.prefetchedOurResults[id];
+    });
+  }
   if (prefetchedOurResults) {
     Object.keys(prefetchedOurResults).forEach(function (id) {
       ourResults[id] = prefetchedOurResults[id];
@@ -2104,7 +2333,13 @@ function notify_(text) {
  */
 function runAction_(e, action) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var items = allItems.slice(0, MAX_SELECTION);
+  var resolved = resolveSelectedItems_(allItems);
+  if (resolved.authFailed) {
+    return CardService.newActionResponseBuilder()
+      .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
+      .build();
+  }
+  var items = resolved.items;
   var formLangs = extractLangSelection_(e);
   var lang = (formLangs && formLangs.length) ? formLangs.join('+') : getUserLang_();
   var jobs = loadJobs_();
@@ -2123,13 +2358,24 @@ function runAction_(e, action) {
   }
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
   var needAccessEntries = [];
+  var ourResults = {};
+  Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
+    ourResults[id] = resolved.prefetchedOurResults[id];
+  });
   var permittedIds = [];
   items.forEach(function (it) {
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) && it.addonHasFileScopePermission === true) {
+    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
+        it.addonHasFileScopePermission === true &&
+        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
       permittedIds.push(it.id);
     }
   });
-  var ourResults = (action === 'replace' || action === 'revert') ? fetchOurResults_(permittedIds) : {};
+  if (permittedIds.length) {
+    var fetchedOur = (action === 'replace' || action === 'revert') ? fetchOurResults_(permittedIds) : {};
+    Object.keys(fetchedOur).forEach(function (id) {
+      ourResults[id] = fetchedOur[id];
+    });
+  }
   var eligible = [];
   items.forEach(function (it) {
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), action, it ? activeFiles[it.id] : null);
@@ -2137,7 +2383,7 @@ function runAction_(e, action) {
       needAccessEntries.push({
         id: it.id,
         title: String(it.title || '').slice(0, MAX_TITLE_LEN),
-        source: 'selection'
+        source: it._pendingSource || 'selection'
       });
       return;
     }
