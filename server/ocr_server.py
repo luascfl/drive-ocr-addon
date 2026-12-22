@@ -448,7 +448,7 @@ def _analyze_content_stream(stream_obj, resources, pdf, visited):
             if tr == 3:
                 has_invis_text = True
             else:
-                has_vis_text = True
+                return has_img, True, has_invis_text
         elif op == b"BI":
             has_img = True
         elif op == b"Do" and operands and isinstance(xobjs, dict):
@@ -469,7 +469,49 @@ def _analyze_content_stream(stream_obj, resources, pdf, visited):
                         has_img |= si
                         has_vis_text |= sv
                         has_invis_text |= sn
+                        if has_vis_text:
+                            return has_img, True, has_invis_text
     return has_img, has_vis_text, has_invis_text
+
+
+def _is_page_replaceable_ocr(reader, page_num):
+    if not (1 <= page_num <= len(reader.pages)):
+        return False
+    page = reader.pages[page_num - 1]
+    contents = page.get_contents()
+    if contents is None:
+        return False
+    res = page.get("/Resources")
+    has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set())
+    return has_img and has_invis and not has_vis
+
+
+class _ReplaceableOcrInspector:
+    """Lazily opens one PdfReader and caches per-page replaceability results."""
+
+    def __init__(self, src):
+        self._src = src
+        self._reader = None
+        self._failed = False
+        self._cache = {}
+
+    def is_replaceable(self, page_num):
+        if page_num in self._cache:
+            return self._cache[page_num]
+        if self._failed:
+            return False
+        try:
+            if self._reader is None:
+                from pypdf import PdfReader
+
+                self._reader = PdfReader(self._src)
+            result = _is_page_replaceable_ocr(self._reader, page_num)
+        except Exception as e:  # noqa: BLE001
+            log(ev="prep_error", step="inspect_ocr", type=type(e).__name__)
+            self._failed = True
+            return False
+        self._cache[page_num] = result
+        return result
 
 
 def inspect_replaceable_ocr_pages(src, candidate_pages):
@@ -484,20 +526,7 @@ def inspect_replaceable_ocr_pages(src, candidate_pages):
         from pypdf import PdfReader
 
         reader = PdfReader(src)
-        replaceable = set()
-        total = len(reader.pages)
-        for n in candidate_pages:
-            if not (1 <= n <= total):
-                continue
-            page = reader.pages[n - 1]
-            contents = page.get_contents()
-            if contents is None:
-                continue
-            res = page.get("/Resources")
-            has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set())
-            if has_img and has_invis and not has_vis:
-                replaceable.add(n)
-        return replaceable
+        return {n for n in candidate_pages if _is_page_replaceable_ocr(reader, n)}
     except Exception as e:  # noqa: BLE001
         log(ev="prep_error", step="inspect_ocr", type=type(e).__name__)
         return set()
@@ -1021,36 +1050,54 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
         and shutil.which("qpdf") is not None
     )
     if allow_upgrade:
-        replaceable = inspect_replaceable_ocr_pages(src, has_text)
-        if replaceable:
-            sizes = src_sizes if src == orig_src else page_sizes(src, pages)
-            char_counts = sorted(
-                len(re.sub(r"\s", "", existing_texts.get(n, "")))
-                for n in range(1, pages + 1)
-                if len(re.sub(r"\s", "", existing_texts.get(n, ""))) >= TEXT_MIN_CHARS
+        sizes = src_sizes if src == orig_src else page_sizes(src, pages)
+        char_counts = sorted(
+            len(re.sub(r"\s", "", existing_texts.get(n, "")))
+            for n in range(1, pages + 1)
+            if len(re.sub(r"\s", "", existing_texts.get(n, ""))) >= TEXT_MIN_CHARS
+        )
+        doc_median_chars = char_counts[len(char_counts) // 2] if char_counts else 0
+        sorted_text_pages = sorted(has_text)
+        suspect_candidates = [
+            n for n in sorted_text_pages
+            if is_suspicious_ocr_text(
+                existing_texts.get(n, ""),
+                page_height_pt=sizes[n - 1][1] if n - 1 < len(sizes) else 0.0,
+                doc_median_chars=doc_median_chars,
             )
-            doc_median_chars = char_counts[len(char_counts) // 2] if char_counts else 0
-            suspects = [
-                n for n in sorted(replaceable)
-                if is_suspicious_ocr_text(
-                    existing_texts.get(n, ""),
-                    page_height_pt=sizes[n - 1][1] if n - 1 < len(sizes) else 0.0,
-                    doc_median_chars=doc_median_chars,
-                )
-            ]
-            if suspects:
-                _, smap, sper, _ = _ocr_pages_to_text_pdfs(
-                    src, work, suspects, langs, dpi, psm, True, env, "u",
-                )
-                per_page.extend(sper)
-                cand_pdfs.update(smap)
-                cand_texts.update(_extract_batch_page_texts(smap))
-                for n in suspects:
-                    if is_ocr_significantly_better(existing_texts.get(n, ""), cand_texts.get(n, "")):
-                        upgraded_pages.append(n)
-            elif not missing_pages:
-                sorted_rep = sorted(replaceable)
-                probe = [sorted_rep[i - 1] for i in sample_pages(len(sorted_rep), k=3)]
+        ]
+        inspector = _ReplaceableOcrInspector(src)
+        suspects = [n for n in suspect_candidates if inspector.is_replaceable(n)]
+        if suspects:
+            _, smap, sper, _ = _ocr_pages_to_text_pdfs(
+                src, work, suspects, langs, dpi, psm, True, env, "u",
+            )
+            per_page.extend(sper)
+            cand_pdfs.update(smap)
+            cand_texts.update(_extract_batch_page_texts(smap))
+            for n in suspects:
+                if is_ocr_significantly_better(existing_texts.get(n, ""), cand_texts.get(n, "")):
+                    upgraded_pages.append(n)
+        elif not missing_pages:
+            suspect_set = set(suspect_candidates)
+            probe_pool = [n for n in sorted_text_pages if n not in suspect_set]
+            probe = []
+            if probe_pool:
+                initial_probe = [probe_pool[i - 1] for i in sample_pages(len(probe_pool), k=3)]
+                initial_set = set(initial_probe)
+                for n in initial_probe:
+                    if inspector.is_replaceable(n):
+                        probe.append(n)
+                if len(probe) < 3:
+                    for n in probe_pool:
+                        if n in initial_set:
+                            continue
+                        if inspector.is_replaceable(n):
+                            probe.append(n)
+                            if len(probe) == 3:
+                                break
+                probe.sort()
+            if probe:
                 _, pmap, pper, _ = _ocr_pages_to_text_pdfs(
                     src, work, probe, langs, dpi, psm, True, env, "q",
                 )
@@ -1063,7 +1110,11 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 ]
                 if probe_winners:
                     upgraded_pages.extend(probe_winners)
-                    remaining = [n for n in sorted_rep if n not in set(probe)]
+                    probe_set = set(probe)
+                    remaining = [
+                        n for n in probe_pool
+                        if n not in probe_set and inspector.is_replaceable(n)
+                    ]
                     if remaining:
                         _, rmap, rper, _ = _ocr_pages_to_text_pdfs(
                             src, work, remaining, langs, dpi, psm, True, env, "r",

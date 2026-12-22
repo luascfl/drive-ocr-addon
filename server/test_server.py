@@ -4287,5 +4287,365 @@ class BatchJobApiTests(unittest.TestCase):
         })
 
 
+class LazyPageInspectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ocr_lazy_inspect_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _add_font(writer):
+        from pypdf.generic import DictionaryObject, NameObject
+
+        return writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }))
+
+    @staticmethod
+    def _add_image(writer):
+        from pypdf.generic import DecodedStreamObject, NameObject, NumberObject
+
+        img = DecodedStreamObject()
+        img[NameObject("/Type")] = NameObject("/XObject")
+        img[NameObject("/Subtype")] = NameObject("/Image")
+        img[NameObject("/Width")] = NumberObject(1)
+        img[NameObject("/Height")] = NumberObject(1)
+        img[NameObject("/ColorSpace")] = NameObject("/DeviceGray")
+        img[NameObject("/BitsPerComponent")] = NumberObject(8)
+        img.set_data(b"\xff")
+        return writer._add_object(img)
+
+    def _build_mixed_pdf(self, path, page_kinds):
+        """Creates a PDF where each entry in page_kinds is 'scanned' or 'digital'."""
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        img_ref = self._add_image(writer)
+        for idx, kind in enumerate(page_kinds, 1):
+            page = writer.add_blank_page(width=612, height=792)
+            stream = DecodedStreamObject()
+            if kind == "scanned":
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                    NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img_ref}),
+                })
+                stream.set_data(
+                    f"q 612 0 0 792 0 0 cm /Im1 Do Q\nq BT 3 Tr /F1 12 Tf 72 700 Td (Scanned page {idx}) Tj ET Q\n"
+                    .encode("latin-1")
+                )
+            else:
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                })
+                stream.set_data(
+                    f"q BT 0 Tr /F1 12 Tf 72 700 Td (Born digital page {idx}) Tj ET Q\n".encode("latin-1")
+                )
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        with open(path, "wb") as f:
+            writer.write(f)
+
+    def test_analyze_content_stream_short_circuits_on_visible_text_and_nested_forms(self):
+        from unittest import mock
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+        )
+
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+
+        # Page 1: 4 Form XObjects where /Fm1 has visible text; /Fm2../Fm4 must not be traversed.
+        p1 = writer.add_blank_page(width=612, height=792)
+        xobjs = DictionaryObject()
+        draw_ops = []
+        for idx in range(1, 5):
+            form = DecodedStreamObject()
+            form[NameObject("/Type")] = NameObject("/XObject")
+            form[NameObject("/Subtype")] = NameObject("/Form")
+            form[NameObject("/BBox")] = ArrayObject([
+                NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792),
+            ])
+            form[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            })
+            form.set_data(f"q BT 0 Tr /F1 12 Tf 72 700 Td (Form {idx} visible text) Tj ET Q\n".encode("latin-1"))
+            name = NameObject(f"/Fm{idx}")
+            xobjs[name] = writer._add_object(form)
+            draw_ops.append(f"q /Fm{idx} Do Q")
+        p1[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): xobjs,
+        })
+        s1 = DecodedStreamObject()
+        s1.set_data(("\n".join(draw_ops) + "\n").encode("latin-1"))
+        p1[NameObject("/Contents")] = writer._add_object(s1)
+
+        # Page 2: direct visible text before Form XObjects; zero Form XObjects should be entered.
+        p2 = writer.add_blank_page(width=612, height=792)
+        p2[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): xobjs,
+        })
+        s2 = DecodedStreamObject()
+        s2.set_data(b"q BT 0 Tr /F1 12 Tf 72 700 Td (Direct visible) Tj ET Q\nq /Fm1 Do /Fm2 Do Q\n")
+        p2[NameObject("/Contents")] = writer._add_object(s2)
+
+        pdf_path = os.path.join(self.tmp, "nested_forms.pdf")
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        orig_analyze = S._analyze_content_stream
+        calls_p1 = 0
+
+        def count_p1(*args, **kwargs):
+            nonlocal calls_p1
+            calls_p1 += 1
+            return orig_analyze(*args, **kwargs)
+
+        with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p1):
+            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {1}), set())
+        self.assertEqual(calls_p1, 2)
+
+        calls_p2 = 0
+
+        def count_p2(*args, **kwargs):
+            nonlocal calls_p2
+            calls_p2 += 1
+            return orig_analyze(*args, **kwargs)
+
+        with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p2):
+            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {2}), set())
+        self.assertEqual(calls_p2, 1)
+
+    def test_partial_ocr_only_inspects_suspect_pages_and_opens_reader_once(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 20
+        pdf_path = os.path.join(self.tmp, "partial_20.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        garbled_text = "l!1~ @# x9! _^% k0# |l1! ~@# z8* q$% w&* v4#"
+        texts = dict.fromkeys(range(1, n + 1), clean_text)
+        texts[5] = garbled_text
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_pages_called = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_pages_called.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(S, "_extract_batch_page_texts", return_value={5: garbled_text}),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        self.assertEqual(analyze_calls, 1)
+        self.assertEqual(ocr_pages_called, [[5]])
+
+    def test_missing_pages_without_suspects_never_opens_pdf_reader(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 10
+        pdf_path = os.path.join(self.tmp, "missing_10.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        texts = {i: (clean_text if i <= 8 else "") for i in range(1, n + 1)}
+
+        reader_opens = 0
+        analyze_calls = 0
+
+        def fail_reader(*_args, **_kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            raise AssertionError("PdfReader should not be opened when no suspects exist and missing_pages is non-empty")
+
+        def fail_analyze(*_args, **_kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            raise AssertionError("_analyze_content_stream should not be called")
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+
+        class _StopAfterUpgradeCheck(Exception):
+            pass
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=fail_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=fail_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=_StopAfterUpgradeCheck),
+        ):
+            with self.assertRaises(_StopAfterUpgradeCheck):
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(reader_opens, 0)
+        self.assertEqual(analyze_calls, 0)
+
+    def test_clean_searchable_pdf_probes_at_most_three_pages_when_no_improvement(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 20
+        pdf_path = os.path.join(self.tmp, "clean_20.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        texts = dict.fromkeys(range(1, n + 1), clean_text)
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_pages_called = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_pages_called.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(
+                S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, clean_text),
+            ),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        self.assertEqual(analyze_calls, 3)
+        self.assertEqual(len(ocr_pages_called), 1)
+        self.assertEqual(len(ocr_pages_called[0]), 3)
+
+    def test_mixed_document_probe_fallback_and_cached_remaining_inspection(self):
+        from unittest import mock
+
+        import pypdf
+
+        # Pages 1-2 are born-digital cover pages; pages 3-10 are replaceable scanned pages.
+        kinds = ["digital", "digital"] + ["scanned"] * 8
+        n = len(kinds)
+        pdf_path = os.path.join(self.tmp, "mixed_10.pdf")
+        self._build_mixed_pdf(pdf_path, kinds)
+
+        base_text = " ".join(["texto antigo razoavel com algumas palavras simples"] * 6)
+        better_text = " ".join(["primeira pagina laranja com texto muito limpo completo e legivel"] * 20)
+        texts = dict.fromkeys(range(1, n + 1), base_text)
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_batches = []
+        stripped_pages = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_batches.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        def fake_strip(_src, _dst, pages_to_strip):
+            stripped_pages.extend(pages_to_strip)
+            return False  # cleanly abort upgrade after recording upgraded pages
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(
+                S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, better_text),
+            ),
+            mock.patch.object(S, "strip_invisible_text_from_pages", side_effect=fake_strip),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        # Each of the 10 pages was inspected at most once (cache prevented re-parsing).
+        self.assertEqual(analyze_calls, 10)
+        # Initial probe [1, 5, 10] hits born-digital page 1, skips born-digital page 2, picks page 3.
+        self.assertEqual(ocr_batches[0], [3, 5, 10])
+        # After probe wins, only remaining replaceable pages [4, 6, 7, 8, 9] are OCR'd.
+        self.assertEqual(ocr_batches[1], [4, 6, 7, 8, 9])
+        # Born-digital pages 1 and 2 are never stripped.
+        self.assertEqual(sorted(stripped_pages), [3, 4, 5, 6, 7, 8, 9, 10])
+
+
 if __name__ == "__main__":
     unittest.main()
