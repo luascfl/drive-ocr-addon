@@ -786,12 +786,27 @@ def detect_rotation(src, work, pages):
     return rot if rot and count * 2 > len(votes) else 0
 
 
+def _parse_pdfinfo_displayed_sizes(output):
+    """Parses displayed (width, height) in points from pdfinfo output, applying Page N rot."""
+    rots = {
+        int(pno): int(deg)
+        for pno, deg in re.findall(r"^Page\s+(\d+)\s+rot:\s+(-?\d+)", output, re.MULTILINE)
+    }
+    sizes = []
+    for pno, a, b in re.findall(r"^Page\s+(\d+)\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", output, re.MULTILINE):
+        w, h = float(a), float(b)
+        if rots.get(int(pno), 0) % 180 == 90:
+            w, h = h, w
+        sizes.append((w, h))
+    return sizes
+
+
 def page_sizes(path, pages):
     """Displayed (width, height) in points per page, after /Rotate."""
     r = run(["pdfinfo", "-f", "1", "-l", str(pages), path])
     if r.returncode != 0:
         return []
-    return [(float(a), float(b)) for a, b in re.findall(r"^Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", r.stdout, re.MULTILINE)]
+    return _parse_pdfinfo_displayed_sizes(r.stdout)
 
 
 def _check_dims(w, h, dpi, page_idx):
@@ -819,10 +834,7 @@ def validate_page_sizes(src, pages, dpi):
     r = run(["pdfinfo", "-box", "-f", "1", "-l", str(pages), src])
     if r.returncode != 0:
         raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
-    sizes = [
-        (float(a), float(b))
-        for a, b in re.findall(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", r.stdout, re.MULTILINE)
-    ]
+    sizes = _parse_pdfinfo_displayed_sizes(r.stdout)
     if len(sizes) != pages:
         raise PdfRejected("invalid_pdf", "could not read PDF page dimensions")
     for idx, (w, h) in enumerate(sizes, 1):

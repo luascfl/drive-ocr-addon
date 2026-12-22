@@ -767,6 +767,99 @@ class JobFlow(_ServerHarnessTestCase):
         dev = max(abs(x[i] - y[i]) for x, y in zip(a, b) for i in range(1, 5))
         self.assertLess(dev, 1.0, f"deviation {dev} pt")
 
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_replace_splits_rotated_double_page_spread_and_keeps_text_aligned(self):
+        if not __import__("importlib").util.find_spec("pypdf"):
+            self.skipTest("pypdf missing")
+        upright_png = os.path.join(self.tmp, "rot90_spread_upright.png")
+        rotated_png = os.path.join(self.tmp, "rot90_spread_raw.png")
+        subprocess.run([
+            "convert", "-size", "2000x1200", "xc:white",
+            "-font", "DejaVu-Sans", "-pointsize", "44", "-fill", "black",
+            "-annotate", "+80+300", self.LEFT_TEXT,
+            "-annotate", "+1250+300", self.RIGHT_TEXT,
+            "-draw", "rectangle 975,0 1025,1199",
+            "-units", "PixelsPerInch", "-density", "150", upright_png,
+        ], check=True)
+        subprocess.run([
+            "convert", upright_png, "-rotate", "-90",
+            "-units", "PixelsPerInch", "-density", "150", rotated_png,
+        ], check=True)
+        raw_pdf = os.path.join(self.tmp, "rot90_spread_raw.pdf")
+        with open(raw_pdf, "wb") as f:
+            f.write(self._to_pdf(rotated_png, "rot90_spread_raw.pdf"))
+        rot90_pdf = os.path.join(self.tmp, "rot90_spread.pdf")
+        subprocess.run(["qpdf", "--rotate=+90", raw_pdf, "--", rot90_pdf], check=True)
+        pre_info = subprocess.run(["pdfinfo", "-f", "1", "-l", "1", rot90_pdf], capture_output=True, text=True, check=True).stdout
+        m = re.search(r"^Page\s+1\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", pre_info, re.MULTILINE)
+        self.assertIsNotNone(m)
+        self.assertLess(float(m.group(1)), float(m.group(2)))  # unrotated MediaBox is portrait
+        self.assertRegex(pre_info, r"(?m)^Page\s+1\s+rot:\s+90$")
+        with open(rot90_pdf, "rb") as f:
+            spread_rot90 = f.read()
+
+        st, out = self._run_pdf(spread_rot90, "ARQUIVO_SPLIT_ROT90_01")
+        self.assertEqual((st["split"], st["pages"], st["rotated"], st["mode"]), (1, 2, 0, "overlay"), st)
+        info = subprocess.run(["pdfinfo", "-f", "1", "-l", "2", "-box", out], capture_output=True, text=True, check=True).stdout
+        sizes = re.findall(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", info, re.MULTILINE)
+        rots = re.findall(r"^Page\s+\d+\s+rot:\s+(-?\d+)", info, re.MULTILINE)
+        self.assertEqual(len(sizes), 2)
+        self.assertEqual(rots, ["0", "0"])
+        for w, h in sizes:
+            self.assertLess(float(w), float(h))
+            self.assertAlmostEqual(float(h), 1200 * 72 / 150, delta=1)
+        self.assertAlmostEqual(sum(float(w) for w, _ in sizes), 2000 * 72 / 150, delta=2)
+        self.assertRegex(info, r"Page\s+1\s+MediaBox:\s+0\.00\s+0\.00")
+        self.assertRegex(info, r"Page\s+2\s+MediaBox:\s+0\.00\s+0\.00")
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("alpha", page(1))
+        self.assertNotIn("juliet", page(1))
+        self.assertIn("juliet", page(2))
+        self.assertNotIn("alpha", page(2))
+
+        result_work = tempfile.mkdtemp(dir=self.tmp)
+        prep_info = {}
+        overlay, pages, *_ = S.ocr_pdf(rot90_pdf, result_work, "por+eng", 300, action="replace", prep_info=prep_info)
+        self.assertEqual((prep_info["split"], pages, S.page_count(overlay)), (1, 2, 2))
+        reference_work = tempfile.mkdtemp(dir=self.tmp)
+        prepared, cuts = S.prepare_pdf(rot90_pdf, reference_work, 1, {})
+        self.assertEqual((S.page_count(prepared), len(cuts)), (1, 1))
+        full, *_ = S.ocr_pdf(prepared, tempfile.mkdtemp(dir=self.tmp), "por+eng", 300, overlay=False)
+        reference = os.path.join(reference_work, "reference_rot90.pdf")
+        S.rewrite_pages(full, reference, cuts)
+        a, b = self._words(reference), self._words(overlay)
+        self.assertGreaterEqual(len(a), 12)
+        self.assertEqual([w[0] for w in a], [w[0] for w in b])
+        dev = max(abs(x[i] - y[i]) for x, y in zip(a, b) for i in range(1, 5))
+        self.assertLess(dev, 1.0, f"deviation {dev} pt")
+
+        # Also verify an already-searchable /Rotate 90 spread is split cleanly without re-OCR.
+        txt_base = os.path.join(self.tmp, "rot90_spread_txt")
+        subprocess.run(["pdftoppm", "-r", "150", "-gray", "-f", "1", "-l", "1", "-singlefile", rot90_pdf, txt_base + "_img"], check=True)
+        subprocess.run(
+            ["tesseract", txt_base + "_img.pgm", txt_base, "-l", "eng", "--dpi", "150", "--psm", "3", "-c", "textonly_pdf=1", "pdf"],
+            check=True, capture_output=True,
+        )
+        pre_searchable_path = os.path.join(self.tmp, "pre_searchable_rot90_spread.pdf")
+        subprocess.run(["qpdf", rot90_pdf, "--overlay", txt_base + ".pdf", "--", pre_searchable_path], check=True)
+        with open(pre_searchable_path, "rb") as f:
+            pre_searchable_bytes = f.read()
+        self.assertEqual(len(S.pages_with_text(pre_searchable_path, 1)), 1)
+        self.add("ARQUIVO_SEARCHABLE_ROT90_SPREAD", data=pre_searchable_bytes)
+        t = tok("ana")
+        st2 = self.wait(self.submit(t, "ARQUIVO_SEARCHABLE_ROT90_SPREAD")[1]["jobId"], t)
+        self.assertEqual((st2["status"], st2["split"], st2["pages"], st2["rotated"]), ("done", 1, 2, 0), st2)
+        self.assertEqual(st2["skipped"], 1)
+        out2 = os.path.join(self.tmp, "split_searchable_rot90_out.pdf")
+        with open(out2, "wb") as f:
+            f.write(FakeGoogle.files["ARQUIVO_SEARCHABLE_ROT90_SPREAD"]["data"])
+        left2 = subprocess.run(["pdftotext", "-f", "1", "-l", "1", out2, "-"], capture_output=True, text=True, check=True).stdout.lower()
+        right2 = subprocess.run(["pdftotext", "-f", "2", "-l", "2", out2, "-"], capture_output=True, text=True, check=True).stdout.lower()
+        self.assertIn("alpha", left2)
+        self.assertNotIn("juliet", left2)
+        self.assertIn("juliet", right2)
+        self.assertNotIn("alpha", right2)
+
     def _sideways_pdf(self):
         png = os.path.join(self.tmp, "side.png")
         para = ("The committee reviewed the annual report and approved the budget for the next fiscal year. "
@@ -3460,6 +3553,45 @@ class BatchStatusAndProgressTests(_ServerHarnessTestCase):
             with self.assertRaises(S.PdfRejected) as ctx:
                 S.validate_page_sizes("dummy.pdf", 1, S.DPI)
             self.assertEqual(ctx.exception.code, "invalid_pdf")
+        finally:
+            S.run = old_run
+
+    def test_page_sizes_and_validate_page_sizes_apply_pdf_rotation(self):
+        sample = "\n".join([
+            "Page    1 size:  595.28 x 841.89 pts (A4)",
+            "Page    1 rot:   90",
+            "Page    1 MediaBox:     0.00     0.00   595.28   841.89",
+            "Page    1 CropBox:      0.00     0.00   595.28   841.89",
+            "Page    2 size:  500.00 x 800.00 pts",
+            "Page    2 rot:   270",
+            "Page    2 MediaBox:     0.00     0.00   500.00   800.00",
+            "Page    2 CropBox:      0.00     0.00   500.00   800.00",
+            "Page    3 size:  600.00 x 800.00 pts",
+            "Page    3 rot:   180",
+            "Page    3 MediaBox:     0.00     0.00   600.00   800.00",
+            "Page    3 CropBox:      0.00     0.00   600.00   800.00",
+            "Page    4 size:  612.00 x 792.00 pts",
+            "Page    4 rot:   0",
+            "Page    4 MediaBox:     0.00     0.00   612.00   792.00",
+            "Page    4 CropBox:      0.00     0.00   612.00   792.00",
+            "Page    5 size:  400.00 x 600.00 pts",
+            "Page    5 MediaBox:     0.00     0.00   400.00   600.00",
+            "Page    5 CropBox:      0.00     0.00   400.00   600.00",
+        ])
+        expected = [
+            (841.89, 595.28),
+            (800.00, 500.00),
+            (600.00, 800.00),
+            (612.00, 792.00),
+            (400.00, 600.00),
+        ]
+        old_run = S.run
+        try:
+            S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=sample, stderr="")
+            self.assertEqual(S.page_sizes("dummy.pdf", 5), expected)
+            sizes, box_out = S.validate_page_sizes("dummy.pdf", 5, S.DPI)
+            self.assertEqual(sizes, expected)
+            self.assertEqual(box_out, sample)
         finally:
             S.run = old_run
 
