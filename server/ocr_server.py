@@ -521,24 +521,6 @@ class _ReplaceableOcrInspector:
         return result
 
 
-def inspect_replaceable_ocr_pages(src, candidate_pages):
-    """Returns candidate pages whose text is strictly invisible OCR (Tr 3) over raster images.
-
-    Born-digital pages containing visible text (Tr != 3) or lacking raster images are excluded so
-    their content is never stripped or altered.
-    """
-    if not candidate_pages:
-        return set()
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(src)
-        return {n for n in candidate_pages if _is_page_replaceable_ocr(reader, n)}
-    except Exception as e:  # noqa: BLE001
-        log(ev="prep_error", step="inspect_ocr", type=type(e).__name__)
-        return set()
-
-
 def _strip_invisible_ops(cs):
     """Removes BT..ET blocks whose text-drawing operators all use rendering mode 3."""
     new_ops = []
