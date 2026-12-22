@@ -1013,6 +1013,8 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     cand_texts = {}
     per_page = []
     upgraded_pages = []
+    ocr_done_offset = 0
+    ocr_total_pages = 0
     allow_upgrade = (
         action != "flatten"
         and use_overlay
@@ -1039,8 +1041,12 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 )
             ]
             if suspects:
-                _, smap, sper, _ = _ocr_pages_to_text_pdfs(
+                ocr_total_pages = len(suspects) + len(missing_pages)
+                if on_progress:
+                    on_progress(stage="ocr", pages_done=0, pages_total=ocr_total_pages)
+                _, smap, sper, ocr_done_offset = _ocr_pages_to_text_pdfs(
                     src, work, suspects, langs, dpi, psm, True, env, "u",
+                    on_progress=on_progress, done_offset=0, total_pages=ocr_total_pages,
                 )
                 per_page.extend(sper)
                 cand_pdfs.update(smap)
@@ -1051,8 +1057,11 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             elif not missing_pages:
                 sorted_rep = sorted(replaceable)
                 probe = [sorted_rep[i - 1] for i in sample_pages(len(sorted_rep), k=3)]
+                if on_progress:
+                    on_progress(stage="ocr", pages_done=0, pages_total=len(probe))
                 _, pmap, pper, _ = _ocr_pages_to_text_pdfs(
                     src, work, probe, langs, dpi, psm, True, env, "q",
+                    on_progress=on_progress, done_offset=0, total_pages=len(probe),
                 )
                 per_page.extend(pper)
                 cand_pdfs.update(pmap)
@@ -1065,8 +1074,11 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                     upgraded_pages.extend(probe_winners)
                     remaining = [n for n in sorted_rep if n not in set(probe)]
                     if remaining:
+                        if on_progress:
+                            on_progress(stage="ocr", pages_done=len(probe), pages_total=len(sorted_rep))
                         _, rmap, rper, _ = _ocr_pages_to_text_pdfs(
                             src, work, remaining, langs, dpi, psm, True, env, "r",
+                            on_progress=on_progress, done_offset=len(probe), total_pages=len(sorted_rep),
                         )
                         per_page.extend(rper)
                         cand_pdfs.update(rmap)
@@ -1108,13 +1120,17 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
 
     skipped = pages - len(overlay_pages)
-    if on_progress:
-        on_progress(stage="ocr", pages_done=0, pages_total=len(missing_pages))
-    parts, miss_map, miss_per, _ = _ocr_pages_to_text_pdfs(
-        src, work, missing_pages, langs, dpi, psm, use_overlay, env, "c",
-        on_progress=on_progress, done_offset=0, total_pages=len(missing_pages),
-    )
-    per_page.extend(miss_per)
+    parts, miss_map = [], {}
+    if missing_pages:
+        if ocr_done_offset == 0:
+            ocr_total_pages = len(missing_pages)
+            if on_progress:
+                on_progress(stage="ocr", pages_done=0, pages_total=ocr_total_pages)
+        parts, miss_map, miss_per, _ = _ocr_pages_to_text_pdfs(
+            src, work, missing_pages, langs, dpi, psm, use_overlay, env, "c",
+            on_progress=on_progress, done_offset=ocr_done_offset, total_pages=ocr_total_pages,
+        )
+        per_page.extend(miss_per)
 
     merged = os.path.join(work, "text.pdf" if use_overlay else "out.pdf")
     if not upgraded_pages:
