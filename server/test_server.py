@@ -2033,7 +2033,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
                     self.assertTrue(h_body.get("ok"))
                     self.assertLess(health_elapsed, 0.25)
                     self.assertEqual(status, 404)
-                    self.assertEqual(body, {"error": "unknown or expired job"})
+                    self.assertEqual(body, {"error": "unknown or expired job", "error_code": "job_not_found"})
         finally:
             S.Handler._send = orig_send
             with S.JOBS_LOCK:
@@ -2097,7 +2097,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             self.assertLess(health_elapsed, 0.25)
             self.assertEqual(status, 429)
             self.assertEqual(resp_headers.get("Retry-After"), "60")
-            self.assertEqual(body, {"error": "active_limit", "error_details": {"active": 1, "max_active": 1}})
+            self.assertEqual(body, {"error": "active_limit", "error_code": "active_limit", "error_details": {"active": 1, "max_active": 1}})
             with S.JOBS_LOCK:
                 self.assertEqual(S.USER_JOBS.get(ana_key), [now])
                 self.assertEqual(list(S.JOBS.keys()), ["active_job_429"])
@@ -4376,24 +4376,24 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         for bad_item in ("not_a_dict", {}):
             c_single, b_single = call(self.base, "POST", "/jobs", bad_item, token=ana)
             c_batch, b_batch = call(self.base, "POST", "/jobs/batch", {"items": [bad_item]}, token=ana)
-            self.assertEqual((c_single, b_single), (400, {"error": "invalid JSON: fileId is required"}))
-            self.assertEqual((c_batch, b_batch), (400, {"error": "invalid item: fileId is required"}))
+            self.assertEqual((c_single, b_single), (400, {"error": "invalid JSON: fileId is required", "error_code": "missing_file_id"}))
+            self.assertEqual((c_batch, b_batch), (400, {"error": "invalid item: fileId is required", "error_code": "missing_file_id"}))
 
-        # Shared validation rules return identical 400 error strings
+        # Shared validation rules return identical 400 error strings and error_code values
         cases = [
-            ({"fileId": 12345}, "invalid fileId"),
-            ({"fileId": "../bad"}, "invalid fileId"),
-            ({"fileId": "ARQUIVO_0001", "lang": "../x"}, "invalid lang or psm"),
-            ({"fileId": "ARQUIVO_0001", "psm": 99}, "invalid lang or psm"),
-            ({"fileId": "ARQUIVO_0001", "lang": "fra"}, "unsupported language"),
-            ({"fileId": "ARQUIVO_0001", "action": "delete"}, "invalid action: use replace, flatten or revert"),
+            ({"fileId": 12345}, "invalid fileId", "invalid_file_id"),
+            ({"fileId": "../bad"}, "invalid fileId", "invalid_file_id"),
+            ({"fileId": "ARQUIVO_0001", "lang": "../x"}, "invalid lang or psm", "invalid_lang_or_psm"),
+            ({"fileId": "ARQUIVO_0001", "psm": 99}, "invalid lang or psm", "invalid_lang_or_psm"),
+            ({"fileId": "ARQUIVO_0001", "lang": "fra"}, "unsupported language", "unsupported_language"),
+            ({"fileId": "ARQUIVO_0001", "action": "delete"}, "invalid action: use replace, flatten or revert", "invalid_action"),
         ]
-        for payload, expected_err in cases:
+        for payload, expected_err, expected_code in cases:
             with self.subTest(payload=payload):
                 c_single, b_single = call(self.base, "POST", "/jobs", payload, token=ana)
                 c_batch, b_batch = call(self.base, "POST", "/jobs/batch", {"items": [payload]}, token=ana)
-                self.assertEqual((c_single, b_single), (400, {"error": expected_err}))
-                self.assertEqual((c_batch, b_batch), (400, {"error": expected_err}))
+                self.assertEqual((c_single, b_single), (400, {"error": expected_err, "error_code": expected_code}))
+                self.assertEqual((c_batch, b_batch), (400, {"error": expected_err, "error_code": expected_code}))
 
         # Normalization parity: defaults, lang whitespace -> '+', psm int -> str
         S.USER_ACTIVE_MAX = 10
@@ -4430,7 +4430,7 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         c_b, b_b, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_ACT_99"}]}, token=ana)
         self.assertEqual(c_s, 429)
         self.assertEqual(h_s.get("Retry-After"), "60")
-        self.assertEqual(b_s, {"error": "active_limit", "error_details": {"active": 2, "max_active": 2}})
+        self.assertEqual(b_s, {"error": "active_limit", "error_code": "active_limit", "error_details": {"active": 2, "max_active": 2}})
         self.assertEqual(c_b, 200)
         self.assertEqual(b_b["results"][0], {
             "fileId": "ARQUIVO_ACT_99",
@@ -4451,7 +4451,7 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         c_b2, b_b2, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_DAY_99"}]}, token=ana)
         self.assertEqual(c_s2, 429)
         self.assertEqual(h_s2.get("Retry-After"), "300")
-        self.assertEqual(b_s2, {"error": "daily_limit", "error_details": {"used": 2, "max_daily": 2}})
+        self.assertEqual(b_s2, {"error": "daily_limit", "error_code": "daily_limit", "error_details": {"used": 2, "max_daily": 2}})
         self.assertEqual(c_b2, 200)
         self.assertEqual(b_b2["results"][0], {
             "fileId": "ARQUIVO_DAY_99",
@@ -4461,6 +4461,207 @@ class BatchJobApiTests(_ServerHarnessTestCase):
             "error_code": "daily_limit",
             "error_details": {"used": 2, "max_daily": 2},
         })
+
+
+@unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
+class LocalizationAndErrorCodeTests(unittest.TestCase):
+    """Verifies structured error_code responses across HTTP errors and localized flatten filename suffixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        S.ALLOWED_AUD = {AUD}
+        S.TOKEN = SERVICE_TOKEN
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
+        g = f"http://127.0.0.1:{cls.google.server_port}"
+        S.TOKENINFO = g + "/tokeninfo"
+        S.DRIVE_API = g + "/drive/v3"
+        S.DRIVE_UPLOAD = g + "/upload/drive/v3"
+        _ensure_worker()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        cls.tmp = tempfile.mkdtemp()
+        cls.pdf = os.path.join(cls.tmp, "scan.pdf")
+        synthetic_pdf(cls.pdf)
+        with open(cls.pdf, "rb") as f:
+            cls.scan_pdf = f.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.google.shutdown()
+        cls.google.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self._orig_queue_max = S.QUEUE_MAX
+        self._orig_active_max = S.USER_ACTIVE_MAX
+        self._orig_daily_max = S.USER_DAILY_MAX
+        self._orig_limiter = S.IP_LIMITER
+        self._orig_installed = S.INSTALLED_LANGS
+        S.INSTALLED_LANGS = ("por", "eng")
+        S.USER_ACTIVE_MAX = 10
+        S.USER_DAILY_MAX = 50
+        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.pins = []
+        FakeGoogle.requests = []
+        FakeGoogle.tokeninfo_requests = []
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.USER_JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+        S.IP_LIMITER.clear()
+        while not S.QUEUE.empty():
+            try:
+                S.QUEUE.get_nowait()
+                S.QUEUE.task_done()
+            except S.queue.Empty:
+                break
+
+    def tearDown(self):
+        S.QUEUE_MAX = self._orig_queue_max
+        S.USER_ACTIVE_MAX = self._orig_active_max
+        S.USER_DAILY_MAX = self._orig_daily_max
+        S.IP_LIMITER = self._orig_limiter
+        S.INSTALLED_LANGS = self._orig_installed
+
+    def _wait_job(self, jid, token):
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            c, b = call(self.base, "GET", f"/jobs/{jid}", token=token)
+            if c == 200 and b["status"] in ("done", "error"):
+                return b
+            time.sleep(0.05)
+        self.fail(f"job {jid} did not finish")
+
+    def _post_process(self, path, data, token):
+        req = urllib.request.Request(
+            self.base + path,
+            method="POST",
+            data=data,
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/pdf"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_http_error_responses_include_error_code_and_legacy_error(self):
+        ana = tok("ana")
+        # 401 unauthorized (missing/invalid Bearer token)
+        c401, b401 = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_0001"}, token="short")
+        self.assertEqual(c401, 401)
+        self.assertEqual(b401["error_code"], "unauthorized")
+        self.assertEqual(b401["error"], "unauthorized")
+
+        # 401 unauthorized on /process
+        c_proc_401, b_proc_401 = self._post_process("/process", b"%PDF-1.4", token="wrong-token")
+        self.assertEqual(c_proc_401, 401)
+        self.assertEqual(b_proc_401["error_code"], "unauthorized")
+        self.assertEqual(b_proc_401["error"], "unauthorized")
+
+        # 400 unsupported_language on /jobs and /process
+        c_lang, b_lang = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_0001", "lang": "fra"}, token=ana)
+        self.assertEqual(c_lang, 400)
+        self.assertEqual(b_lang["error_code"], "unsupported_language")
+        self.assertEqual(b_lang["error"], "unsupported language")
+
+        c_plang, b_plang = self._post_process("/process?lang=fra", b"%PDF-1.4", token=S.TOKEN)
+        self.assertEqual(c_plang, 400)
+        self.assertEqual(b_plang["error_code"], "unsupported_language")
+        self.assertEqual(b_plang["error"], "unsupported language")
+
+        # 429 rate_limited from IP limiter
+        S.IP_LIMITER = S.IPRateLimiter(burst=1, rate=0.01)
+        c_ok, _ = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_0001"}, token="short")
+        self.assertEqual(c_ok, 401)
+        c_rl, b_rl = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_0001"}, token="short")
+        self.assertEqual(c_rl, 429)
+        self.assertEqual(b_rl["error_code"], "rate_limited")
+        self.assertEqual(b_rl["error"], "too many requests, try again shortly")
+        S.IP_LIMITER = self._orig_limiter
+
+        # 503 queue_full on /jobs and /jobs/batch
+        orig_queue = S.QUEUE
+        full_q = S.queue.Queue(maxsize=1)
+        full_q.put_nowait({"id": "placeholder"})
+        S.QUEUE = full_q
+        try:
+            c_q, b_q = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_QFULL_1"}, token=ana)
+            self.assertEqual(c_q, 503)
+            self.assertEqual(b_q["error_code"], "queue_full")
+            self.assertEqual(b_q["error"], "queue is full, try again shortly")
+
+            c_qb, b_qb = call(self.base, "POST", "/jobs/batch", {"items": [{"fileId": "ARQUIVO_QFULL_2"}]}, token=ana)
+            self.assertEqual(c_qb, 200)
+            self.assertEqual(b_qb["results"][0]["http"], 503)
+            self.assertEqual(b_qb["results"][0]["error_code"], "queue_full")
+            self.assertEqual(b_qb["results"][0]["error"], "queue is full, try again shortly")
+        finally:
+            S.QUEUE = orig_queue
+
+    def test_flatten_suffix_defaults_to_english_and_localizes_for_pt_br(self):
+        ana = tok("ana")
+        for fid in ("FILE_FLAT_EN_1", "FILE_FLAT_PT_1", "FILE_FLAT_FB_1"):
+            FakeGoogle.files[fid] = {
+                "meta": {
+                    "id": fid,
+                    "name": "Relatorio.pdf",
+                    "mimeType": "application/pdf",
+                    "size": str(len(self.scan_pdf)),
+                    "parents": ["FOLDER_1"],
+                },
+                "data": self.scan_pdf,
+                "revisions": {"rev1": self.scan_pdf},
+                "head": "rev1",
+                "pinned": set(),
+                "props": {},
+            }
+
+        # Default (omitted uiLang) -> " (flatten).pdf"
+        c1, b1 = call(self.base, "POST", "/jobs", {"fileId": "FILE_FLAT_EN_1", "action": "flatten", "lang": "por+eng"}, token=ana)
+        self.assertEqual(c1, 202)
+        st1 = self._wait_job(b1["jobId"], ana)
+        self.assertEqual(st1["status"], "done", st1)
+        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (flatten).pdf")
+
+        # Explicit pt-BR -> " (achatado).pdf"
+        c2, b2 = call(
+            self.base,
+            "POST",
+            "/jobs",
+            {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
+            token=ana,
+        )
+        self.assertEqual(c2, 202)
+        st2 = self._wait_job(b2["jobId"], ana)
+        self.assertEqual(st2["status"], "done", st2)
+        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
+
+        # Batch submission with explicit pt-BR and unknown locale fallback
+        c3, b3 = call(
+            self.base,
+            "POST",
+            "/jobs/batch",
+            {
+                "items": [
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
+                    {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
+                ]
+            },
+            token=ana,
+        )
+        self.assertEqual(c3, 200)
+        st3_a = self._wait_job(b3["results"][0]["jobId"], ana)
+        st3_b = self._wait_job(b3["results"][1]["jobId"], ana)
+        self.assertEqual(st3_a["status"], "done", st3_a)
+        self.assertEqual(st3_b["status"], "done", st3_b)
+        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-2:]]
+        self.assertCountEqual(recent_names, ["Relatorio (achatado).pdf", "Relatorio (flatten).pdf"])
 
 
 class LazyPageInspectionTests(unittest.TestCase):

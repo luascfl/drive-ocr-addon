@@ -13,6 +13,9 @@
     --code-bg: #f1f3f4;
     --code-fg: #202124;
     --link-fg: #1a56db;
+    --border: #dadce0;
+    --btn-active-bg: #1a56db;
+    --btn-active-fg: #ffffff;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -22,6 +25,9 @@
       --code-bg: #28292c;
       --code-fg: #e8eaed;
       --link-fg: #8ab4f8;
+      --border: #3c4043;
+      --btn-active-bg: #8ab4f8;
+      --btn-active-fg: #121212;
     }
   }
   html { background-color: var(--bg); color: var(--fg); }
@@ -30,9 +36,33 @@
   a, a:visited { background-color: var(--bg); color: var(--link-fg); }
   code { background-color: var(--code-bg); color: var(--code-fg); padding: 0 .25rem; border-radius: 3px; }
   footer { margin-top: 3rem; font-size: .9rem; background-color: var(--bg); color: var(--muted-fg); }
+  .lang-switch { display: flex; justify-content: flex-end; gap: .5rem; margin-bottom: 1.5rem; }
+  .lang-switch button {
+    font: inherit;
+    font-size: .9rem;
+    padding: .3rem .75rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--bg);
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .lang-switch button[aria-pressed="true"] {
+    background-color: var(--btn-active-bg);
+    color: var(--btn-active-fg);
+    border-color: var(--btn-active-bg);
+    font-weight: 600;
+  }
+  .lang-switch button:focus-visible { outline: 2px solid var(--link-fg); outline-offset: 2px; }
 </style>
 </head>
 <body>
+<nav class="lang-switch" aria-label="Language">
+  <button type="button" data-lang-btn="en" aria-pressed="true">English</button>
+  <button type="button" data-lang-btn="pt-BR" aria-pressed="false">Português (Brasil)</button>
+</nav>
+
+<main data-lang-block="en">
 <h1>OCR for Drive</h1>
 <p>A Google Drive add-on that makes scanned PDFs <strong>searchable</strong>. Select a PDF in Drive and click "Start OCR". Within minutes the file is replaced with a version that has selectable, searchable text. Sideways pages are straightened, OCR runs on each intact spread, and double-page scans are then split down the middle with their text layer. The original is kept as an earlier version, and a "Revert OCR" button restores it exactly.</p>
 
@@ -59,5 +89,72 @@
 <p>Questions and problems: open an issue in the project's GitHub repository. The server code and its tests are public in that repository.</p>
 
 <footer>Last updated: 2026-10-16.</footer>
+</main>
+
+<main data-lang-block="pt-BR" hidden>
+<h1>OCR para Drive</h1>
+<p>Um complemento do Google Drive que torna PDFs digitalizados <strong>pesquisáveis</strong>. Selecione um PDF no Drive e clique em "Iniciar OCR". Em poucos minutos o arquivo é substituído por uma versão com texto selecionável e pesquisável. Páginas deitadas são endireitadas, o OCR é executado em cada página dupla intacta e digitalizações de página dupla são divididas ao meio junto com a camada de texto. O original é mantido como versão anterior, e o botão "Reverter OCR" o restaura exatamente como era.</p>
+
+<h2>O que ele faz</h2>
+<ul>
+  <li>Reconhece texto com o Tesseract. Você pode escolher um ou mais idiomas de OCR diretamente no painel lateral do Drive (Português e Inglês vêm selecionados por padrão, e Árabe e Hebraico também estão disponíveis), e sua escolha fica salva para os próximos arquivos.</li>
+  <li>Mantém as imagens originais do PDF e adiciona apenas uma camada de texto invisível, fazendo o novo arquivo ficar cerca de 1% maior que o original.</li>
+  <li>Funciona apenas nos arquivos que você autorizar, um de cada vez. Se você ainda não autorizou um arquivo, o botão Iniciar OCR pede permissão e inicia automaticamente em seguida.</li>
+  <li>"Achatar e refazer OCR" salva uma cópia separada chamada <code>&lt;nome&gt; (achatado).pdf</code> (ou <code>&lt;name&gt; (flatten).pdf</code> em inglês), para você comparar um OCR que já existia com o nosso.</li>
+  <li>PDFs que já possuem texto em todas as páginas são recusados, e nada é alterado.</li>
+</ul>
+
+<h2>Limites atuais</h2>
+<ul>
+  <li>Este projeto está em <strong>fase de testes</strong>: ele ainda não foi verificado pelo Google, portanto o Google exibe um aviso de "app não verificado".</li>
+  <li>Cada usuário pode executar no máximo 2 tarefas ao mesmo tempo e 30 por dia. O servidor é pequeno: um PDF de 51 páginas leva cerca de 13 minutos.</li>
+  <li>PDFs de até 50 MB e 60 páginas na implantação padrão (<code>OCR_MAX_PAGES=60</code> em <code>deploy/setup.sh</code>; executar <code>server/ocr_server.py</code> diretamente usa 100 páginas por padrão).</li>
+</ul>
+
+<h2>Privacidade</h2>
+<p>O conteúdo dos seus documentos não é armazenado. Leia a <a href="privacy.html">política de privacidade</a>.</p>
+
+<h2>Suporte e código-fonte</h2>
+<p>Dúvidas e problemas: abra uma issue no repositório do projeto no GitHub. O código do servidor e seus testes são públicos nesse repositório.</p>
+
+<footer>Última atualização: 16/10/2026.</footer>
+</main>
+
+<script>
+(function () {
+  var STORAGE_KEY = 'ocr_drive_ui_lang';
+  var TITLES = { en: 'OCR for Drive', 'pt-BR': 'OCR para Drive' };
+  var NAV_LABELS = { en: 'Language', 'pt-BR': 'Idioma' };
+  var nav = document.querySelector('.lang-switch');
+  var buttons = document.querySelectorAll('[data-lang-btn]');
+  var blocks = document.querySelectorAll('[data-lang-block]');
+
+  function applyLang(lang, persist) {
+    var active = lang === 'pt-BR' ? 'pt-BR' : 'en';
+    document.documentElement.lang = active;
+    document.title = TITLES[active];
+    if (nav) nav.setAttribute('aria-label', NAV_LABELS[active]);
+    blocks.forEach(function (el) {
+      el.hidden = el.getAttribute('data-lang-block') !== active;
+    });
+    buttons.forEach(function (btn) {
+      btn.setAttribute('aria-pressed', String(btn.getAttribute('data-lang-btn') === active));
+    });
+    if (persist) {
+      try { window.localStorage.setItem(STORAGE_KEY, active); } catch (e) {}
+    }
+  }
+
+  buttons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      applyLang(btn.getAttribute('data-lang-btn'), true);
+    });
+  });
+
+  var saved = null;
+  try { saved = window.localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  applyLang(saved === 'pt-BR' ? 'pt-BR' : 'en', false);
+})();
+</script>
 </body>
 </html>

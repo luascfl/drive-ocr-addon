@@ -87,6 +87,11 @@ CHUNK_SIZE = 65536
 JOB_TTL = 3600
 BATCH_MAX = 10
 BATCH_STATUS_MAX = BATCH_MAX
+DEFAULT_UI_LANG = "en"
+FLATTEN_SUFFIXES = {
+    "en": " (flatten).pdf",
+    "pt-BR": " (achatado).pdf",
+}
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 SINGLE_LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?$")
 INSTALLED_LANGS = None
@@ -1628,7 +1633,8 @@ def process_job(job):
             result_id = replaced["id"]
         else:
             base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
-            created, size_out = drive_upload(base + " (flatten).pdf", parents, out, token)
+            suffix = FLATTEN_SUFFIXES.get(job.get("ui_lang"), FLATTEN_SUFFIXES[DEFAULT_UI_LANG])
+            created, size_out = drive_upload(base + suffix, parents, out, token)
             if created.get("parents") != parents:
                 raise JobError("created_elsewhere")
             result_id = created["id"]
@@ -1768,23 +1774,28 @@ def _public_state_locked(job, queued_positions=None):
     return out
 
 
+def _normalize_ui_lang(raw):
+    return raw if isinstance(raw, str) and raw in FLATTEN_SUFFIXES else DEFAULT_UI_LANG
+
+
 def _validate_job_params(payload, *, missing_error):
-    """Validates and normalizes job submission parameters; returns ((file_id, langs, psm, action), err)."""
+    """Validates and normalizes job submission parameters; returns ((file_id, langs, psm, action, ui_lang), err_msg, err_code)."""
     if not isinstance(payload, dict) or "fileId" not in payload:
-        return None, missing_error
+        return None, missing_error, "missing_file_id"
     file_id = payload["fileId"]
     langs = str(payload.get("lang", "por+eng")).replace(" ", "+")
     psm = payload.get("psm")
     action = payload.get("action", "replace")
+    ui_lang = _normalize_ui_lang(payload.get("uiLang"))
     if not isinstance(file_id, str) or not ID_RE.match(file_id):
-        return None, "invalid fileId"
+        return None, "invalid fileId", "invalid_file_id"
     if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
-        return None, "invalid lang or psm"
+        return None, "invalid lang or psm", "invalid_lang_or_psm"
     if not langs_installed(langs):
-        return None, "unsupported language"
+        return None, "unsupported language", "unsupported_language"
     if action not in ("replace", "flatten", "revert"):
-        return None, "invalid action: use replace, flatten or revert"
-    return (file_id, langs, str(psm) if psm is not None else None, action), None
+        return None, "invalid action: use replace, flatten or revert", "invalid_action"
+    return (file_id, langs, str(psm) if psm is not None else None, action, ui_lang), None, None
 
 
 def _user_quota_state_locked(user, now):
@@ -1803,7 +1814,7 @@ def _check_user_quota(active, recent_count):
     return None
 
 
-def _build_queued_job(now, file_id, langs, psm, action, utoken, user):
+def _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=DEFAULT_UI_LANG):
     """Builds a new queued job dictionary."""
     return {
         "id": secrets.token_urlsafe(9),
@@ -1812,6 +1823,7 @@ def _build_queued_job(now, file_id, langs, psm, action, utoken, user):
         "lang": langs,
         "action": action,
         "psm": psm,
+        "ui_lang": _normalize_ui_lang(ui_lang),
         "_file_id": file_id,
         "_token": utoken,
         "_user": user,
@@ -1865,16 +1877,27 @@ class Handler(BaseHTTPRequestHandler):
         ip = self._client_ip()
         allowed, retry_after = IP_LIMITER.allow(ip)
         if not allowed:
-            self._json(429, {"error": "too many requests, try again shortly"}, extra={"Retry-After": str(retry_after)})
+            self._json(
+                429,
+                {"error": "too many requests, try again shortly", "error_code": "rate_limited"},
+                extra={"Retry-After": str(retry_after)},
+            )
             return None
         if not valid_syntax:
-            self._json(401, {"error": "unauthorized"})
+            self._json(401, {"error": "unauthorized", "error_code": "unauthorized"})
             return None
         try:
             user = identify(token)
         except AuthError as e:
             extra = {"Retry-After": str(e.retry_after)} if e.retry_after else None
-            self._json(e.http, {"error": "unauthorized" if e.http == 401 else "token verification unavailable"}, extra=extra)
+            if e.http == 401:
+                self._json(e.http, {"error": "unauthorized", "error_code": "unauthorized"}, extra=extra)
+            else:
+                self._json(
+                    e.http,
+                    {"error": "token verification unavailable", "error_code": "token_verification_unavailable"},
+                    extra=extra,
+                )
             return None
         IP_LIMITER.refund(ip)
         return user, token
@@ -1906,9 +1929,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     state = _public_state_locked(job)
             if state is None:
-                return self._json(404, {"error": "unknown or expired job"})
+                return self._json(404, {"error": "unknown or expired job", "error_code": "job_not_found"})
             return self._json(200, state)
-        self._json(404, {"error": "not found"})
+        self._json(404, {"error": "not found", "error_code": "not_found"})
 
     def _read_body(self, limit):
         try:
@@ -1916,9 +1939,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             size = 0
         if size <= 0:
-            return None, (411, {"error": "Content-Length required"})
+            return None, (411, {"error": "Content-Length required", "error_code": "length_required"})
         if size > limit:
-            return None, (413, {"error": f"body larger than {limit // 1024} KB"})
+            return None, (413, {"error": f"body larger than {limit // 1024} KB", "error_code": "payload_too_large"})
         return size, None
 
     def do_POST(self):
@@ -1930,21 +1953,21 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/jobs/status":
             return self._post_jobs_status()
         if u.path != "/process":
-            return self._json(404, {"error": "not found"})
+            return self._json(404, {"error": "not found", "error_code": "not_found"})
         if not self._authorized():
-            return self._json(401, {"error": "unauthorized"})
+            return self._json(401, {"error": "unauthorized", "error_code": "unauthorized"})
         size, err = self._read_body(MAX_BYTES)
         if err:
             return self._json(*err)
         q = parse_qs(u.query)
         langs = (q.get("lang", ["por+eng"])[0]).replace(" ", "+")
         if not LANG_RE.match(langs):
-            return self._json(400, {"error": "invalid lang parameter"})
+            return self._json(400, {"error": "invalid lang parameter", "error_code": "invalid_lang"})
         if not langs_installed(langs):
-            return self._json(400, {"error": "unsupported language"})
+            return self._json(400, {"error": "unsupported language", "error_code": "unsupported_language"})
         psm = q.get("psm", [None])[0]
         if psm is not None and psm not in {"3", "4", "6"}:
-            return self._json(400, {"error": "invalid psm"})
+            return self._json(400, {"error": "invalid psm", "error_code": "invalid_psm"})
         work = tempfile.mkdtemp(prefix="ocr_")
         t0 = time.time()
         try:
@@ -1959,9 +1982,13 @@ class Handler(BaseHTTPRequestHandler):
                         f.write(chunk)
                         remaining -= len(chunk)
                 if remaining:
-                    return self._json(400, {"error": "incomplete body"})
+                    return self._json(400, {"error": "incomplete body", "error_code": "incomplete_body"})
                 if not OCR_LOCK.acquire(blocking=False):
-                    return self._json(503, {"error": "busy, try again shortly"}, extra={"Retry-After": "30"})
+                    return self._json(
+                        503,
+                        {"error": "busy, try again shortly", "error_code": "server_busy"},
+                        extra={"Retry-After": "30"},
+                    )
                 try:
                     out, pages, per_page, mode, skipped = ocr_pdf(src, work, langs, DPI, psm)
                 finally:
@@ -1974,10 +2001,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_file(200, f, out_size, "application/pdf", {"X-OCR-Pages": str(pages), "X-OCR-Seconds": str(total)})
         except ValueError as e:
             log(ev="rejected", reason=str(e)[:80])
-            self._json(422, {"error": str(e)})
+            self._json(422, {"error": str(e), "error_code": e.code if isinstance(e, PdfRejected) else "unprocessable_pdf"})
         except Exception as e:  # noqa: BLE001
             log(ev="error", type=type(e).__name__)
-            self._json(500, {"error": "processing failed"})
+            self._json(500, {"error": "processing failed", "error_code": "processing_failed"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1992,13 +2019,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             req = json.loads(self.rfile.read(size))
         except ValueError:
-            return self._json(400, {"error": "invalid JSON: fileId is required"})
-        params, param_err = _validate_job_params(req, missing_error="invalid JSON: fileId is required")
+            return self._json(400, {"error": "invalid JSON: fileId is required", "error_code": "invalid_json"})
+        params, param_err, param_code = _validate_job_params(req, missing_error="invalid JSON: fileId is required")
         if param_err:
-            return self._json(400, {"error": param_err})
-        file_id, langs, psm, action = params
+            return self._json(400, {"error": param_err, "error_code": param_code})
+        file_id, langs, psm, action, ui_lang = params
         now = time.time()
-        job = _build_queued_job(now, file_id, langs, psm, action, utoken, user)
+        job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
         prune_jobs()
         with JOBS_LOCK:
             recent, active = _user_quota_state_locked(user, now)
@@ -2012,6 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
             error_code, error_details, retry_after = quota_err
             return self._json(429, {
                 "error": error_code,
+                "error_code": error_code,
                 "error_details": error_details,
             }, extra={"Retry-After": retry_after})
         target_queue = _job_queue(action)
@@ -2021,7 +2049,11 @@ class Handler(BaseHTTPRequestHandler):
             with JOBS_LOCK:
                 JOBS.pop(job["id"], None)
                 USER_JOBS[user].remove(now)
-            return self._json(503, {"error": "queue is full, try again shortly"}, extra={"Retry-After": "60"})
+            return self._json(
+                503,
+                {"error": "queue is full, try again shortly", "error_code": "queue_full"},
+                extra={"Retry-After": "60"},
+            )
         self._json(202, {"jobId": job["id"], "status": "queued", "queued": target_queue.qsize()})
 
     def _post_jobs_status(self):
@@ -2038,11 +2070,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("jobIds must be a list")
             job_ids = req["jobIds"]
         except (ValueError, TypeError):
-            return self._json(400, {"error": "invalid JSON: jobIds list is required"})
+            return self._json(400, {"error": "invalid JSON: jobIds list is required", "error_code": "invalid_json"})
         if len(job_ids) > BATCH_STATUS_MAX:
-            return self._json(400, {"error": f"at most {BATCH_STATUS_MAX} jobIds allowed"})
+            return self._json(400, {"error": f"at most {BATCH_STATUS_MAX} jobIds allowed", "error_code": "too_many_job_ids"})
         if any(not isinstance(jid, str) or not JOB_ID_RE.match(jid) for jid in job_ids):
-            return self._json(400, {"error": "invalid jobIds"})
+            return self._json(400, {"error": "invalid jobIds", "error_code": "invalid_job_ids"})
         prune_jobs()
         out = {}
         with JOBS_LOCK:
@@ -2069,21 +2101,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError
             raw_items = req["items"]
         except (ValueError, KeyError, TypeError):
-            return self._json(400, {"error": "invalid JSON: items list is required"})
+            return self._json(400, {"error": "invalid JSON: items list is required", "error_code": "invalid_json"})
         if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= BATCH_MAX):
-            return self._json(400, {"error": f"items must be a list of 1 to {BATCH_MAX} items"})
+            return self._json(400, {"error": f"items must be a list of 1 to {BATCH_MAX} items", "error_code": "invalid_items"})
         validated = []
         for item in raw_items:
-            params, param_err = _validate_job_params(item, missing_error="invalid item: fileId is required")
+            params, param_err, param_code = _validate_job_params(item, missing_error="invalid item: fileId is required")
             if param_err:
-                return self._json(400, {"error": param_err})
+                return self._json(400, {"error": param_err, "error_code": param_code})
             validated.append(params)
         now = time.time()
         prune_jobs()
         results = []
         with JOBS_LOCK:
             recent, active = _user_quota_state_locked(user, now)
-            for file_id, langs, psm, action in validated:
+            for file_id, langs, psm, action, ui_lang in validated:
                 quota_err = _check_user_quota(active, len(recent))
                 if quota_err is not None:
                     error_code, error_details, _ = quota_err
@@ -2096,13 +2128,19 @@ class Handler(BaseHTTPRequestHandler):
                         "error_details": error_details,
                     })
                     continue
-                job = _build_queued_job(now, file_id, langs, psm, action, utoken, user)
+                job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
                 JOBS[job["id"]] = job
                 try:
                     _job_queue(action).put_nowait(job)
                 except queue.Full:
                     JOBS.pop(job["id"], None)
-                    results.append({"fileId": file_id, "http": 503, "status": "error", "error": "queue is full, try again shortly"})
+                    results.append({
+                        "fileId": file_id,
+                        "http": 503,
+                        "status": "error",
+                        "error": "queue is full, try again shortly",
+                        "error_code": "queue_full",
+                    })
                     continue
                 recent.append(now)
                 active += 1

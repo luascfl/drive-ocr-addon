@@ -37,7 +37,7 @@ function createHarness(options) {
 
   const CardService = {
     TextButtonStyle: { TEXT: 'TEXT', FILLED: 'FILLED' },
-    SelectionInputType: { CHECK_BOX: 'CHECK_BOX' },
+    SelectionInputType: { CHECK_BOX: 'CHECK_BOX', DROPDOWN: 'DROPDOWN' },
     newSelectionInput() {
       const s = { type: 'SelectionInput', inputType: null, title: '', fieldName: '', action: null, items: [] };
       return {
@@ -4728,6 +4728,233 @@ test('Non-replace failed jobs and isFlattenRecoverableError_ do not misclassify 
   const advanced = card.sections[3];
   assert.equal(advanced.header, 'Advanced options');
   assert.ok(advanced.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten'));
+});
+
+test('Homepage defaults to English with UI language selector and falls back to English for unknown locales', () => {
+  const h = createHarness();
+  assert.equal(h.ctx.getUiLang_(), 'en');
+  const card = h.ctx.buildHomepageCard_();
+  assert.equal(card.header.title, 'OCR for Drive');
+  assert.match(card.header.subtitle, /^Version /);
+  assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
+
+  const uiInput = card.sections.flatMap((s) => s.widgets).find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.ok(uiInput, 'expected ui_lang SelectionInput on homepage');
+  assert.equal(uiInput.inputType, 'DROPDOWN');
+  assert.equal(uiInput.title, 'Interface language');
+  assert.equal(uiInput.action.functionName, 'onUiLangChange');
+  assert.deepEqual(
+    uiInput.items.map((it) => ({ value: it.value, selected: it.selected })),
+    [
+      { value: 'en', selected: true },
+      { value: 'pt-BR', selected: false },
+    ],
+  );
+
+  // Unknown stored locale falls back cleanly to English
+  const hUnknown = createHarness({ initialProps: { OCR_UI_LANG: 'fr-FR' } });
+  assert.equal(hUnknown.ctx.getUiLang_(), 'en');
+  assert.equal(hUnknown.ctx.buildHomepageCard_().header.title, 'OCR for Drive');
+});
+
+test('Switching UI language to pt-BR persists in UserProperties and re-renders homepage, Drive, status, and reauth cards', () => {
+  const now = 1700000000000;
+  const h = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-done',
+          fileId: 'f-done',
+          title: 'Contrato.pdf',
+          action: 'replace',
+          status: 'done',
+          pages: 4,
+          run_s: 75,
+          rotated: 90,
+          split: 2,
+          upgraded: 1,
+          result_id: 'f-done',
+          finishedAt: now - 120000,
+        },
+        {
+          jobId: 'j-err',
+          fileId: 'f-err',
+          title: 'Protegido.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'already_searchable',
+          finishedAt: now - 60000,
+        },
+      ]),
+    },
+  });
+
+  // Switch to pt-BR via homepage selector
+  const switchRes = h.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } } },
+  });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(h.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(switchRes.navigation.op, 'updateCard');
+  assert.match(switchRes.notification.text, /Idioma da interface salvo: Português \(Brasil\)\./);
+
+  const homePt = switchRes.navigation.card;
+  assert.equal(homePt.header.title, 'OCR para Drive');
+  assert.match(homePt.header.subtitle, /^Versão /);
+  assert.equal(homePt.fixedFooter.primaryButton.text, 'Ver status do OCR');
+  const uiInputPt = homePt.sections.flatMap((s) => s.widgets).find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.equal(uiInputPt.title, 'Idioma da interface');
+  assert.deepEqual(
+    uiInputPt.items.map((it) => ({ value: it.value, selected: it.selected })),
+    [
+      { value: 'en', selected: false },
+      { value: 'pt-BR', selected: true },
+    ],
+  );
+
+  // Persisted across reloads: Drive card renders in Portuguese
+  const drivePt = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f-new', 'Relatorio.pdf', true)] },
+  });
+  assert.equal(drivePt.header.title, 'OCR para Drive');
+  assert.equal(drivePt.sections[0].header, 'Arquivos selecionados (1)');
+  assert.equal(drivePt.sections[0].widgets[0].text, '1 PDF pronto.');
+  const startBtnPt = drivePt.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtnPt.text, 'Iniciar OCR (1)');
+  assert.equal(drivePt.sections[3].header, 'Opções avançadas');
+
+  // Status card renders in Portuguese (done, error, recovery button, footer)
+  const statusPt = h.ctx.buildStatusCard_();
+  assert.equal(statusPt.header.title, 'Status do OCR');
+  const recentPt = statusPt.sections.find((s) => s.header === 'Tarefas recentes');
+  assert.ok(recentPt, 'expected Portuguese Recent jobs header');
+  const paras = recentPt.widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  assert.ok(paras.some((t) => /Concluído, arquivo substituído/.test(t) && /4 páginas/.test(t)));
+  assert.ok(paras.some((t) => /Falhou: Já pesquisável/.test(t)));
+  const recoverBtn = recentPt.widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrRecover');
+  assert.ok(recoverBtn && /Achatar e refazer OCR/.test(recoverBtn.text));
+  assert.equal(statusPt.fixedFooter.primaryButton.text, 'Atualizar');
+  assert.equal(statusPt.fixedFooter.secondaryButton.text, 'Limpar concluídas');
+
+  // Reauth card renders in Portuguese
+  const reauthPt = h.ctx.buildReauthCard_();
+  assert.equal(reauthPt.header.title, 'Reautorização necessária');
+
+  // Switching back to English restores English immediately and persists
+  const backRes = h.ctx.onUiLangChange({ formInputs: { ui_lang: ['en'] } });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'en');
+  assert.equal(backRes.navigation.card.header.title, 'OCR for Drive');
+  assert.match(backRes.notification.text, /Interface language saved: English\./);
+});
+
+test('classifySubmissionHttpError_ branches on error_code without English text in en and pt-BR, with legacy fallback', () => {
+  // Structured error_code with non-English error text in pt-BR mode
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  hPt.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+
+  const stale = hPt.ctx.classifySubmissionHttpError_(400, {
+    error_code: 'unsupported_language',
+    error: 'idioma indisponivel',
+  });
+  assert.equal(stale.kind, 'stale_language');
+  assert.equal(stale.isStaleLanguage, true);
+  assert.equal(hPt.scriptCache.has('OCR_SERVER_HEALTH'), false);
+  assert.match(stale.message, /idioma de OCR selecionado/i);
+
+  const unauth = hPt.ctx.classifySubmissionHttpError_(401, { error_code: 'unauthorized', error: 'sem autorizacao' });
+  assert.equal(unauth.kind, 'auth');
+  assert.equal(unauth.isAuthError, true);
+  assert.match(unauth.message, /Autorização expirada/);
+
+  const activeLim = hPt.ctx.classifySubmissionHttpError_(429, {
+    error_code: 'active_limit',
+    error: 'limite ativo',
+    error_details: { active: 2, max_active: 2 },
+  });
+  assert.equal(activeLim.kind, 'active_limit');
+  assert.equal(activeLim.isActiveLimit, true);
+  assert.match(activeLim.message, /Limite de tarefas ativas atingido \(2 de 2/);
+
+  const rateLim = hPt.ctx.classifySubmissionHttpError_(429, { error_code: 'rate_limited', error: 'muitas requisicoes' });
+  assert.equal(rateLim.kind, 'quota');
+  assert.match(rateLim.message, /Muitas solicitações/);
+
+  const qFull = hPt.ctx.classifySubmissionHttpError_(503, { error_code: 'queue_full', error: 'fila cheia' });
+  assert.equal(qFull.kind, 'unavailable');
+  assert.match(qFull.message, /fila do servidor está cheia/i);
+
+  // Legacy rollout fallback (no error_code, English error string) still works in en mode
+  const hEn = createHarness();
+  const legacyStale = hEn.ctx.classifySubmissionHttpError_(400, { error: 'unsupported language' });
+  assert.equal(legacyStale.kind, 'stale_language');
+  assert.equal(legacyStale.isStaleLanguage, true);
+  assert.match(legacyStale.message, /Selected OCR language is no longer available/);
+});
+
+test('Flatten submissions forward uiLang (en by default, pt-BR when selected) on /jobs, /jobs/batch, and 404 fallback', () => {
+  // Default en on /jobs and /jobs/batch
+  const hEn = createHarness();
+  hEn.ctx.startJob_(pdfItem('f1', 'Scan.pdf', true), 'flatten', 'por+eng');
+  const singleEnPayload = JSON.parse(hEn.fetchCalls[0].params.payload);
+  assert.equal(singleEnPayload.uiLang, 'en');
+
+  hEn.ctx.startJob_(pdfItem('f2', 'Scan2.pdf', true), 'replace', 'por+eng');
+  const replacePayload = JSON.parse(hEn.fetchCalls[1].params.payload);
+  assert.equal(replacePayload.uiLang, undefined);
+
+  // pt-BR on /jobs/batch
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  hPt.ctx.startJobsBatch_([pdfItem('f3', 'Rel.pdf', true)], 'flatten', 'por+eng');
+  const batchPtPayload = JSON.parse(hPt.fetchCalls[0].params.payload);
+  assert.equal(batchPtPayload.items[0].uiLang, 'pt-BR');
+
+  // pt-BR on 404 fallback to serial /jobs
+  const hFallback = createHarness({
+    initialProps: { OCR_UI_LANG: 'pt-BR' },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) return [404, { error: 'not found' }];
+      return [202, { jobId: 'job-fb-1', fileId: JSON.parse(params.payload).fileId }];
+    },
+  });
+  hFallback.ctx.startJobsBatch_([pdfItem('f4', 'Rel2.pdf', true)], 'flatten', 'por+eng');
+  const fallbackJobCall = hFallback.fetchCalls.find((c) => c.url.endsWith('/jobs'));
+  assert.equal(JSON.parse(fallbackJobCall.params.payload).uiLang, 'pt-BR');
+});
+
+test('I18N catalog maintains strict key and placeholder parity between en and pt-BR', () => {
+  const h = createHarness();
+  const en = h.ctx.I18N.en;
+  const pt = h.ctx.I18N['pt-BR'];
+
+  function extractPlaceholders(str) {
+    return Array.from(String(str).matchAll(/\{([a-zA-Z0-9_]+)\}/g)).map((m) => m[1]).sort();
+  }
+
+  function assertParity(objA, objB, prefix) {
+    const keysA = Object.keys(objA).sort();
+    const keysB = Object.keys(objB).sort();
+    assert.deepEqual(keysB, keysA, `Key mismatch at ${prefix || 'root'}`);
+    for (const key of keysA) {
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      const valA = objA[key];
+      const valB = objB[key];
+      assert.equal(typeof valB, typeof valA, `Type mismatch at ${fullKey}`);
+      if (valA && typeof valA === 'object') {
+        assertParity(valA, valB, fullKey);
+      } else {
+        assert.ok(String(valA).trim().length > 0, `Empty en value at ${fullKey}`);
+        assert.ok(String(valB).trim().length > 0, `Empty pt-BR value at ${fullKey}`);
+        assert.deepEqual(
+          extractPlaceholders(valB),
+          extractPlaceholders(valA),
+          `Placeholder mismatch at ${fullKey}`,
+        );
+      }
+    }
+  }
+
+  assertParity(en, pt, '');
 });
 
 test('queued job records truncate titles to MAX_TITLE_LEN and preserve timestamp semantics across startJob_, batch, and 404 fallback', () => {

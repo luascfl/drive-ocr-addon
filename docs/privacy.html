@@ -13,6 +13,9 @@
     --code-bg: #f1f3f4;
     --code-fg: #202124;
     --link-fg: #1a56db;
+    --border: #dadce0;
+    --btn-active-bg: #1a56db;
+    --btn-active-fg: #ffffff;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -22,6 +25,9 @@
       --code-bg: #28292c;
       --code-fg: #e8eaed;
       --link-fg: #8ab4f8;
+      --border: #3c4043;
+      --btn-active-bg: #8ab4f8;
+      --btn-active-fg: #121212;
     }
   }
   html { background-color: var(--bg); color: var(--fg); }
@@ -30,9 +36,33 @@
   a, a:visited { background-color: var(--bg); color: var(--link-fg); }
   code { background-color: var(--code-bg); color: var(--code-fg); padding: 0 .25rem; border-radius: 3px; }
   footer { margin-top: 3rem; font-size: .9rem; background-color: var(--bg); color: var(--muted-fg); }
+  .lang-switch { display: flex; justify-content: flex-end; gap: .5rem; margin-bottom: 1.5rem; }
+  .lang-switch button {
+    font: inherit;
+    font-size: .9rem;
+    padding: .3rem .75rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--bg);
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .lang-switch button[aria-pressed="true"] {
+    background-color: var(--btn-active-bg);
+    color: var(--btn-active-fg);
+    border-color: var(--btn-active-bg);
+    font-weight: 600;
+  }
+  .lang-switch button:focus-visible { outline: 2px solid var(--link-fg); outline-offset: 2px; }
 </style>
 </head>
 <body>
+<nav class="lang-switch" aria-label="Language">
+  <button type="button" data-lang-btn="en" aria-pressed="true">English</button>
+  <button type="button" data-lang-btn="pt-BR" aria-pressed="false">Português (Brasil)</button>
+</nav>
+
+<main data-lang-block="en">
 <h1>Privacy policy: OCR for Drive</h1>
 <p>Last updated: 2026-10-16. <a href="index.html">Back to the home page</a>.</p>
 
@@ -69,5 +99,82 @@
 <p>Relevant changes will be published on this page with a new update date.</p>
 
 <footer>This policy describes the measured behavior of the server on the date above.</footer>
+</main>
+
+<main data-lang-block="pt-BR" hidden>
+<h1>Política de privacidade: OCR para Drive</h1>
+<p>Última atualização: 16/10/2026. <a href="index.html">Voltar para a página inicial</a>.</p>
+
+<h2>Quem somos</h2>
+<p>OCR para Drive é um complemento do Google Drive que cria uma versão pesquisável de PDFs digitalizados usando reconhecimento óptico de caracteres (OCR). É um projeto mantido por um desenvolvedor independente e está em fase de testes. Contato: abra uma issue no repositório do projeto no GitHub.</p>
+
+<h2>O que fazemos com seus dados</h2>
+<p>Quando você solicita OCR em um PDF, o complemento envia ao nosso servidor o identificador do arquivo e a autorização concedida por você ao complemento. O servidor baixa esse PDF do seu Drive, endireita páginas deitadas, executa o OCR em cada página dupla intacta, divide digitalizações de página dupla junto com a camada de texto e <strong>substitui o conteúdo desse mesmo arquivo</strong> pela versão pesquisável (mesmo nome, mesma pasta). Se você escolher "Achatar e refazer OCR", ele salva um novo arquivo, "&lt;nome&gt; (achatado).pdf" (ou "&lt;name&gt; (flatten).pdf" em inglês), na mesma pasta. "Reverter OCR" restaura o conteúdo original. O complemento acessa apenas os arquivos que você autorizar, um de cada vez (permissão <code>drive.file</code>). Ele também lê o nome, o tipo e o identificador dos itens selecionados no Drive para exibir o botão adequado, e usa a permissão de "conectar-se a um serviço externo" para se comunicar com o nosso servidor.</p>
+
+<h2>O que armazenamos</h2>
+<ul>
+  <li><strong>O conteúdo dos seus documentos não é armazenado.</strong> O PDF e as imagens das páginas permanecem em um diretório temporário no servidor apenas enquanto a tarefa está em execução, e são apagados ao finalizar, inclusive em caso de erro. A exclusão é uma remoção comum do sistema de arquivos, não uma sobrescrita segura em disco.</li>
+  <li><strong>Sua autorização (token de acesso) não é armazenada.</strong> Ela existe apenas na memória do servidor durante a execução da tarefa e é descartada em seguida.</li>
+  <li>Para aplicar o limite de uso por pessoa, o servidor mantém, <strong>apenas em memória</strong>, um código ilegível derivado da sua identidade no Drive. Ele desaparece quando o servidor é reiniciado. Não lemos nem armazenamos seu endereço de e-mail.</li>
+  <li><strong>No seu próprio Drive</strong>, antes de substituir um arquivo o servidor marca a versão original como "manter para sempre" para que a opção Reverter continue funcionando. Essa versão anterior conta para o seu espaço de armazenamento do Google até você reverter. O servidor também adiciona três pequenas propriedades ao arquivo, privadas a este complemento: o identificador da versão original, um checksum do resultado e a data. Elas são removidas quando você reverte. Você também pode excluir a versão mantida diretamente no Drive (Gerenciar versões).</li>
+  <li><strong>O próprio complemento</strong> guarda, nas suas propriedades de usuário do Apps Script (privadas a você), os identificadores e nomes dos seus últimos 10 trabalhos de OCR, para exibição na tela de status, suas preferências de idioma e, por até 5 minutos, o identificador de arquivos aguardando sua permissão para que o OCR comece assim que você autorizar. Ele nunca armazena conteúdo de documentos.</li>
+  <li><strong>Logs técnicos do servidor</strong> contêm apenas: tamanho do arquivo, número de páginas, idioma de OCR, tempos de execução, o resultado (sucesso ou código de erro) e data e hora. Eles não contêm nome de arquivo, identificador, endereço de e-mail, texto do documento ou endereço IP. Atualmente esses logs são limitados apenas pelo espaço em disco do servidor, sem prazo de expiração definido.</li>
+  <li>O estado de cada tarefa (em execução, concluída, erro) é mantido apenas em memória e expira após 1 hora.</li>
+</ul>
+
+<h2>Com quem compartilhamos</h2>
+<p>Apenas com o Google, para acessar seu Drive e validar sua autorização, e com a infraestrutura de servidor auto-hospedada operada pelo administrador da instância. Não vendemos dados, não os usamos para publicidade e não os usamos para treinar modelos.</p>
+
+<h2>Limite de uso</h2>
+<p>Para proteger o serviço, cada usuário pode executar no máximo 2 tarefas ao mesmo tempo e 30 por dia.</p>
+
+<h2>Seus direitos e como revogar o acesso</h2>
+<p>Você pode revogar o acesso a qualquer momento em <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Como não armazenamos o conteúdo dos seus documentos nem dados que identifiquem você, não há dados seus do nosso lado para exportar ou excluir. Os resultados ficam no seu Drive e somente você tem controle sobre eles. Em caso de dúvidas, abra uma issue no repositório.</p>
+
+<h2>Uso de dados das APIs do Google</h2>
+<p>O uso e a transferência para qualquer outro aplicativo de informações recebidas das APIs do Google seguirão a <a href="https://developers.google.com/terms/api-services-user-data-policy">Política de Dados do Usuário dos Serviços de API do Google</a>, incluindo os requisitos de Uso Limitado.</p>
+
+<h2>Alterações</h2>
+<p>Alterações relevantes serão publicadas nesta página com uma nova data de atualização.</p>
+
+<footer>Esta política descreve o comportamento verificado do servidor na data acima.</footer>
+</main>
+
+<script>
+(function () {
+  var STORAGE_KEY = 'ocr_drive_ui_lang';
+  var TITLES = { en: 'Privacy policy: OCR for Drive', 'pt-BR': 'Política de privacidade: OCR para Drive' };
+  var NAV_LABELS = { en: 'Language', 'pt-BR': 'Idioma' };
+  var nav = document.querySelector('.lang-switch');
+  var buttons = document.querySelectorAll('[data-lang-btn]');
+  var blocks = document.querySelectorAll('[data-lang-block]');
+
+  function applyLang(lang, persist) {
+    var active = lang === 'pt-BR' ? 'pt-BR' : 'en';
+    document.documentElement.lang = active;
+    document.title = TITLES[active];
+    if (nav) nav.setAttribute('aria-label', NAV_LABELS[active]);
+    blocks.forEach(function (el) {
+      el.hidden = el.getAttribute('data-lang-block') !== active;
+    });
+    buttons.forEach(function (btn) {
+      btn.setAttribute('aria-pressed', String(btn.getAttribute('data-lang-btn') === active));
+    });
+    if (persist) {
+      try { window.localStorage.setItem(STORAGE_KEY, active); } catch (e) {}
+    }
+  }
+
+  buttons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      applyLang(btn.getAttribute('data-lang-btn'), true);
+    });
+  });
+
+  var saved = null;
+  try { saved = window.localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  applyLang(saved === 'pt-BR' ? 'pt-BR' : 'en', false);
+})();
+</script>
 </body>
 </html>

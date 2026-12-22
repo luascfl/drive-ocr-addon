@@ -26,17 +26,18 @@ var OCR_VERSION = '0.1.26';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var PROP_LANG = 'OCR_LANG';
+var PROP_UI_LANG = 'OCR_UI_LANG';
 var DEFAULT_LANG = 'por+eng';
+var DEFAULT_UI_LANG = 'en';
+var SUPPORTED_UI_LANGS = ['en', 'pt-BR'];
+var UI_LANG_LABELS = {
+  en: 'English',
+  'pt-BR': 'Portugu\u00eas (Brasil)'
+};
 var FALLBACK_LANGS = ['por', 'eng', 'ara', 'heb'];
 var FALLBACK_MAX_ACTIVE_JOBS = 2;
 var HEALTH_CACHE_KEY = 'OCR_SERVER_HEALTH';
 var LANG_CACHE_TTL_S = 6 * 60 * 60;
-var LANG_NAMES = {
-  por: 'Portuguese',
-  eng: 'English',
-  ara: 'Arabic',
-  heb: 'Hebrew'
-};
 var MAX_JOBS = 10;
 var MAX_SELECTION = 10;
 var PENDING_TTL_MS = 5 * 60 * 1000;
@@ -45,98 +46,572 @@ var MAX_TITLE_LEN = 120;
 var MAX_BUTTON_TITLE_LEN = 32;
 var PDF = 'application/pdf';
 
-var OCR_ERRORS = {
-  already_searchable: {
-    title: 'Already searchable',
-    detail: 'Every page already has text. Your original file was not changed.'
+var I18N = {
+  en: {
+    langNames: {
+      por: 'Portuguese',
+      eng: 'English',
+      ara: 'Arabic',
+      heb: 'Hebrew'
+    },
+    errors: {
+      already_searchable: {
+        title: 'Already searchable',
+        detail: 'Every page already has text. Your original file was not changed.'
+      },
+      not_pdf: {
+        title: 'Not a PDF',
+        detail: 'Only PDF files can be processed.'
+      },
+      no_parents: {
+        title: 'Folder not confirmed',
+        detail: 'Move this file into a Drive folder and try again, or use Start OCR to replace the file in place.'
+      },
+      too_large: {
+        title: 'File too large',
+        detail: 'This file exceeds the size limit. Compress or split the PDF and try again.'
+      },
+      too_many_pages: {
+        title: 'Too many pages',
+        detail: 'This PDF exceeds the page limit. Split the PDF and try again.'
+      },
+      page_too_large: {
+        title: 'Page too large',
+        detail: 'A page exceeds the maximum allowed dimensions. Resize or split the PDF and try again.'
+      },
+      ocr_timeout: {
+        title: 'OCR timed out',
+        detail: 'Processing took too long to finish. Try again, or split a large PDF into smaller files.'
+      },
+      invalid_pdf: {
+        title: 'Invalid PDF',
+        detail: 'The file is corrupted or password-protected. Remove any password protection and try again.'
+      },
+      overlay_unavailable: {
+        title: 'Overlay unavailable',
+        detail: 'The text layer cannot be added without re-encoding pages. Your original file was not changed.'
+      },
+      file_changed: {
+        title: 'File changed',
+        detail: 'The file was edited while OCR was running, so nothing was changed.'
+      },
+      nothing_to_revert: {
+        title: 'Nothing to revert',
+        detail: 'This file was not OCR\'d by this add-on.'
+      },
+      revision_unavailable: {
+        title: 'Original version unavailable',
+        detail: 'The original version could not be preserved or found, so nothing was changed.'
+      },
+      replace_failed: {
+        title: 'Replace failed',
+        detail: 'Google Drive did not accept the updated file.'
+      },
+      drive_not_found: {
+        title: 'File access missing',
+        detail: 'OCR for Drive does not have access to this file. Grant access and try again.'
+      },
+      drive_forbidden: {
+        title: 'Permission denied',
+        detail: 'You do not have permission to edit this file in Google Drive.'
+      },
+      drive_auth: {
+        title: 'Authorization expired',
+        detail: 'Your Google Drive authorization expired. Re-authorize the add-on and try again.'
+      },
+      drive_unreachable: {
+        title: 'Drive unreachable',
+        detail: 'Google Drive did not respond.'
+      },
+      drive_error: {
+        title: 'Drive error',
+        detail: 'Google Drive returned a temporary error.'
+      },
+      created_elsewhere: {
+        title: 'Created in another folder',
+        detail: 'Google Drive saved the copy in a different folder. Check My Drive for the file.'
+      },
+      internal: {
+        title: 'Internal error',
+        detail: 'An unexpected server error occurred.'
+      }
+    },
+    stages: {
+      downloading: 'Downloading PDF',
+      preparing: 'Preparing pages',
+      ocr: 'Running OCR',
+      uploading: 'Saving result',
+      reverting: 'Reverting file'
+    },
+    done: {
+      replace: 'Done, file replaced',
+      flatten: 'Done, new copy created',
+      revert: 'Done, original restored'
+    },
+    actionLabels: {
+      replace: 'OCR',
+      flatten: 'Flatten',
+      revert: 'Revert'
+    },
+    actionLowerLabels: {
+      replace: 'OCR',
+      flatten: 'flatten',
+      revert: 'revert'
+    },
+    actionStarted: {
+      replace: 'OCR started',
+      flatten: 'Flatten started',
+      revert: 'Revert started'
+    },
+    app_title: 'OCR for Drive',
+    card_subtitle: 'Version {version}',
+    this_pdf: 'this PDF',
+    file_fallback: 'File',
+    active_conflict_notice: '{label} is already running for {name}. Wait for it to finish before retrying.',
+    banner_auth_expired: 'Authorization expired. Reopen the add-on or refresh Drive, then try again.',
+    banner_refresh_http: 'Could not refresh job status (HTTP {code}). Try again shortly.',
+    banner_server_unreachable: 'Could not reach the OCR server. Check your connection and try again.',
+    banner_server_unavailable: 'OCR server is temporarily unavailable. Try refreshing in a moment.',
+    time_just_now: 'just now',
+    time_min_ago: '{n} min ago',
+    time_hour_ago_one: '{n} hour ago',
+    time_hour_ago_other: '{n} hours ago',
+    time_day_ago_one: '{n} day ago',
+    time_day_ago_other: '{n} days ago',
+    quota_active_limit_detail: 'Active job limit reached ({active} of {max_active} running). Wait for a job to finish before starting another.',
+    quota_active_limit: 'Active job limit reached. Wait for a running job to finish before starting another.',
+    quota_daily_limit_detail: 'Daily job limit reached ({used} of {max_daily} used in the last 24 hours). Try again tomorrow.',
+    quota_daily_limit: 'Daily job limit reached. Try again in 24 hours.',
+    quota_rate_limited: 'Too many requests. Try again shortly.',
+    quota_generic: 'Usage limit reached. Try again later.',
+    error_fallback_title: 'Error',
+    error_fallback_detail: 'An error occurred while processing this file.',
+    error_too_many_pages_detail: '{pages} pages exceeds the {max_pages}-page limit. Split the PDF and try again.',
+    error_too_large_detail: '{size_mb} MB exceeds the {max_mb} MB limit. Compress or split the PDF and try again.',
+    error_page_too_large_detail: 'Page {page} exceeds the maximum allowed dimensions. Resize or split the PDF and try again.',
+    reauth_title: 'Re-authorization required',
+    reauth_p1: 'Your Google Drive authorization for OCR for Drive has expired or is missing required permissions.',
+    reauth_p2: 'Reload Google Drive and reopen OCR for Drive to refresh your session. If the issue persists, revoke and re-grant access to OCR for Drive in your Google Account third-party app permissions.',
+    btn_back_to_status: 'Back to OCR status',
+    ocr_lang_title: 'OCR languages',
+    ocr_lang_helper: 'Choose one or more languages to recognize.',
+    ocr_lang_reset_notice: 'Select at least one language; reset to Portuguese and English.',
+    ocr_lang_saved_notice: 'OCR languages saved: {names}.',
+    ui_lang_title: 'Interface language',
+    ui_lang_helper: 'Choose the language used for menus, buttons, and messages.',
+    ui_lang_saved_notice: 'Interface language saved: {name}.',
+    btn_grant_next: 'Grant access to next PDF ({count} left)',
+    btn_cancel: 'Cancel',
+    home_intro: 'Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.',
+    section_recent_activity: 'Recent activity',
+    activity_active_one: '{n} active job',
+    activity_active_other: '{n} active jobs',
+    activity_recent_one: '{n} recent job',
+    activity_recent_other: '{n} recent jobs',
+    home_activity_summary: '{parts}. Open View OCR status below for details.',
+    btn_view_status: 'View OCR status',
+    recovery_not_pdf: '{title} is not a PDF and could not be processed.',
+    recovery_access_denied: 'Access to {title} was not granted yet. Click Grant access to next PDF to try again.',
+    recovery_verify_failed: 'Could not verify access to {title}.',
+    batch_started_one: 'Started {label} for {n} PDF.',
+    batch_started_other: 'Started {label} for {n} PDFs.',
+    batch_queued: '{n} queued for access.',
+    batch_skipped: '{n} skipped.',
+    batch_failed_detail: '{n} failed ({error}).',
+    batch_failed: '{n} failed.',
+    batch_select_pdf_first: 'Select a PDF first.',
+    batch_fail_prefix_one: '{n} PDF could not be started',
+    batch_fail_prefix_other: '{n} PDFs could not be started',
+    cap_pdf_one: '{n} PDF',
+    cap_pdf_other: '{n} PDFs',
+    file_count_one: '{n} file',
+    file_count_other: '{n} files',
+    concurrency_none_active: 'Up to {cap} can run at once. Starting {files} will queue {max} and report an active job limit notice for the rest.',
+    concurrency_some_available: 'Up to {cap} can run at once ({active} already running). Starting {files} will queue {available} and report an active job limit notice for the rest.',
+    concurrency_none_available: 'Up to {cap} can run at once ({active} already running). Wait for a running job to finish before starting another.',
+    err_server_not_configured: 'The OCR server is not configured. Check the add-on server URL and try again.',
+    err_stale_language: 'Selected OCR language is no longer available on the server. Review the updated OCR languages and try again.',
+    err_bad_request: 'The request was rejected by the OCR server. Check your selection and try again.',
+    err_auth: 'Authorization expired or missing. Re-authorize OCR for Drive and try again.',
+    err_queue_full: 'The server queue is full. Try again in a minute.',
+    err_server_http: 'Server error (HTTP {code})',
+    row_not_pdf: 'Not a PDF (skipped)',
+    row_revert_in_progress: 'Revert in progress',
+    row_ocr_in_progress: 'OCR in progress',
+    row_needs_permission: 'Needs permission',
+    row_revertible: 'OCR done, can be reverted',
+    row_ready: 'Ready',
+    row_ocr_done: 'OCR done',
+    row_flatten_in_progress: '{base} - Flatten copy in progress',
+    row_last_failed: 'Last {action} failed: {title}',
+    btn_refresh_status: 'Refresh status',
+    section_selected_files: 'Selected files ({count})',
+    selection_truncated: 'Only the first {max} of {total} selected files are shown and processed.',
+    summary_ready_one: '{n} PDF ready',
+    summary_ready_other: '{n} PDFs ready',
+    summary_needs_flatten_one: '{n} needs flatten',
+    summary_needs_flatten_other: '{n} need flatten',
+    summary_need_access_one: '{n} needs access',
+    summary_need_access_other: '{n} need access',
+    summary_revertible: '{n} revertible',
+    summary_started: '{n} started',
+    summary_skipped: '{n} skipped',
+    summary_none: 'No files selected.',
+    replace_notice_one: 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.',
+    replace_notice_other: 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.',
+    flatten_helper: 'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.',
+    btn_start_ocr_count: 'Start OCR ({count})',
+    btn_flatten_count: 'Flatten and re-OCR (new copy) ({count})',
+    btn_revert_count: 'Revert OCR ({count})',
+    no_actions_running: 'OCR is running in the background. Open View OCR status below to track progress.',
+    no_actions_select: 'Select at least one PDF to run OCR.',
+    section_advanced: 'Advanced options',
+    notice_no_pending: 'No pending permission requests.',
+    notice_pending_cleared: 'Pending permission queue cleared.',
+    btn_recover_flatten: 'Flatten and re-OCR {title}',
+    btn_recover_start: 'Start OCR {title}',
+    btn_recover_retry: 'Retry {title}',
+    btn_recover_grant: 'Grant access to {title}',
+    btn_recover_reauth: 'Re-authorize for {title}',
+    notice_grant_in_drive: 'Select the PDF in Drive and click Start OCR to grant access.',
+    notice_select_in_drive: 'Select the PDF in Drive to run this action.',
+    status_pending_refresh: 'Status pending refresh',
+    status_queued: 'Queued',
+    status_queue_pos: 'position {pos}',
+    status_processing: 'Processing',
+    status_ocr_progress: 'OCR page {done} of {total} ({pct}%)',
+    status_done_fallback: 'Done',
+    meta_page_one: '{n} page',
+    meta_page_other: '{n} pages',
+    meta_rotated: 'rotated {deg}\u00b0',
+    meta_split_one: '{n} page split',
+    meta_split_other: '{n} pages split',
+    meta_improved_one: '{n} page improved',
+    meta_improved_other: '{n} pages improved',
+    status_failed_prefix: 'Failed: {title}',
+    status_expired: 'Expired',
+    status_expired_detail: 'Server status expired after 1 hour or a server restart. The file in Drive may already be updated.',
+    status_title: 'OCR status',
+    btn_refresh: 'Refresh',
+    status_empty_title: 'No OCR jobs yet.',
+    status_empty_step1: '1. Select a scanned PDF in Google Drive.',
+    status_empty_step2: '2. Click <b>Start OCR</b> in the side panel.',
+    status_empty_step3: '3. Return here to track progress and open finished files.',
+    section_active_jobs: 'Active jobs',
+    active_jobs_refresh_hint: 'Status updates when you click Refresh.',
+    section_recent_jobs: 'Recent jobs',
+    btn_open_file: 'Open {title}',
+    btn_clear_finished: 'Clear finished'
   },
-  not_pdf: {
-    title: 'Not a PDF',
-    detail: 'Only PDF files can be processed.'
-  },
-  no_parents: {
-    title: 'Folder not confirmed',
-    detail: 'Move this file into a Drive folder and try again, or use Start OCR to replace the file in place.'
-  },
-  too_large: {
-    title: 'File too large',
-    detail: 'This file exceeds the size limit. Compress or split the PDF and try again.'
-  },
-  too_many_pages: {
-    title: 'Too many pages',
-    detail: 'This PDF exceeds the page limit. Split the PDF and try again.'
-  },
-  page_too_large: {
-    title: 'Page too large',
-    detail: 'A page exceeds the maximum allowed dimensions. Resize or split the PDF and try again.'
-  },
-  ocr_timeout: {
-    title: 'OCR timed out',
-    detail: 'Processing took too long to finish. Try again, or split a large PDF into smaller files.'
-  },
-  invalid_pdf: {
-    title: 'Invalid PDF',
-    detail: 'The file is corrupted or password-protected. Remove any password protection and try again.'
-  },
-  overlay_unavailable: {
-    title: 'Overlay unavailable',
-    detail: 'The text layer cannot be added without re-encoding pages. Your original file was not changed.'
-  },
-  file_changed: {
-    title: 'File changed',
-    detail: 'The file was edited while OCR was running, so nothing was changed.'
-  },
-  nothing_to_revert: {
-    title: 'Nothing to revert',
-    detail: 'This file was not OCR\'d by this add-on.'
-  },
-  revision_unavailable: {
-    title: 'Original version unavailable',
-    detail: 'The original version could not be preserved or found, so nothing was changed.'
-  },
-  replace_failed: {
-    title: 'Replace failed',
-    detail: 'Google Drive did not accept the updated file.'
-  },
-  drive_not_found: {
-    title: 'File access missing',
-    detail: 'OCR for Drive does not have access to this file. Grant access and try again.'
-  },
-  drive_forbidden: {
-    title: 'Permission denied',
-    detail: 'You do not have permission to edit this file in Google Drive.'
-  },
-  drive_auth: {
-    title: 'Authorization expired',
-    detail: 'Your Google Drive authorization expired. Re-authorize the add-on and try again.'
-  },
-  drive_unreachable: {
-    title: 'Drive unreachable',
-    detail: 'Google Drive did not respond.'
-  },
-  drive_error: {
-    title: 'Drive error',
-    detail: 'Google Drive returned a temporary error.'
-  },
-  created_elsewhere: {
-    title: 'Created in another folder',
-    detail: 'Google Drive saved the copy in a different folder. Check My Drive for the file.'
-  },
-  internal: {
-    title: 'Internal error',
-    detail: 'An unexpected server error occurred.'
+  'pt-BR': {
+    langNames: {
+      por: 'Portugu\u00eas',
+      eng: 'Ingl\u00eas',
+      ara: '\u00c1rabe',
+      heb: 'Hebraico'
+    },
+    errors: {
+      already_searchable: {
+        title: 'J\u00e1 pesquis\u00e1vel',
+        detail: 'Todas as p\u00e1ginas j\u00e1 possuem texto. O arquivo original n\u00e3o foi alterado.'
+      },
+      not_pdf: {
+        title: 'N\u00e3o \u00e9 um PDF',
+        detail: 'Apenas arquivos PDF podem ser processados.'
+      },
+      no_parents: {
+        title: 'Pasta n\u00e3o confirmada',
+        detail: 'Mova este arquivo para uma pasta no Drive e tente novamente, ou use Iniciar OCR para substituir o arquivo no local.'
+      },
+      too_large: {
+        title: 'Arquivo muito grande',
+        detail: 'Este arquivo excede o limite de tamanho. Comprima ou divida o PDF e tente novamente.'
+      },
+      too_many_pages: {
+        title: 'Muitas p\u00e1ginas',
+        detail: 'Este PDF excede o limite de p\u00e1ginas. Divida o PDF e tente novamente.'
+      },
+      page_too_large: {
+        title: 'P\u00e1gina muito grande',
+        detail: 'Uma p\u00e1gina excede as dimens\u00f5es m\u00e1ximas permitidas. Redimensione ou divida o PDF e tente novamente.'
+      },
+      ocr_timeout: {
+        title: 'Tempo limite do OCR esgotado',
+        detail: 'O processamento demorou demais para concluir. Tente novamente ou divida um PDF grande em arquivos menores.'
+      },
+      invalid_pdf: {
+        title: 'PDF inv\u00e1lido',
+        detail: 'O arquivo est\u00e1 corrompido ou protegido por senha. Remova a prote\u00e7\u00e3o por senha e tente novamente.'
+      },
+      overlay_unavailable: {
+        title: 'Sobreposi\u00e7\u00e3o indispon\u00edvel',
+        detail: 'N\u00e3o \u00e9 poss\u00edvel adicionar a camada de texto sem recodificar as p\u00e1ginas. O arquivo original n\u00e3o foi alterado.'
+      },
+      file_changed: {
+        title: 'Arquivo alterado',
+        detail: 'O arquivo foi editado enquanto o OCR estava em execu\u00e7\u00e3o, ent\u00e3o nada foi alterado.'
+      },
+      nothing_to_revert: {
+        title: 'Nada para reverter',
+        detail: 'Este arquivo n\u00e3o passou por OCR neste complemento.'
+      },
+      revision_unavailable: {
+        title: 'Vers\u00e3o original indispon\u00edvel',
+        detail: 'N\u00e3o foi poss\u00edvel preservar ou encontrar a vers\u00e3o original, ent\u00e3o nada foi alterado.'
+      },
+      replace_failed: {
+        title: 'Falha ao substituir',
+        detail: 'O Google Drive n\u00e3o aceitou o arquivo atualizado.'
+      },
+      drive_not_found: {
+        title: 'Sem acesso ao arquivo',
+        detail: 'O OCR para Drive n\u00e3o tem acesso a este arquivo. Conceda acesso e tente novamente.'
+      },
+      drive_forbidden: {
+        title: 'Permiss\u00e3o negada',
+        detail: 'Voc\u00ea n\u00e3o tem permiss\u00e3o para editar este arquivo no Google Drive.'
+      },
+      drive_auth: {
+        title: 'Autoriza\u00e7\u00e3o expirada',
+        detail: 'Sua autoriza\u00e7\u00e3o do Google Drive expirou. Reautorize o complemento e tente novamente.'
+      },
+      drive_unreachable: {
+        title: 'Drive inacess\u00edvel',
+        detail: 'O Google Drive n\u00e3o respondeu.'
+      },
+      drive_error: {
+        title: 'Erro no Drive',
+        detail: 'O Google Drive retornou um erro tempor\u00e1rio.'
+      },
+      created_elsewhere: {
+        title: 'Criado em outra pasta',
+        detail: 'O Google Drive salvou a c\u00f3pia em uma pasta diferente. Verifique o Meu Drive.'
+      },
+      internal: {
+        title: 'Erro interno',
+        detail: 'Ocorreu um erro inesperado no servidor.'
+      }
+    },
+    stages: {
+      downloading: 'Baixando PDF',
+      preparing: 'Preparando p\u00e1ginas',
+      ocr: 'Executando OCR',
+      uploading: 'Salvando resultado',
+      reverting: 'Revertendo arquivo'
+    },
+    done: {
+      replace: 'Conclu\u00eddo, arquivo substitu\u00eddo',
+      flatten: 'Conclu\u00eddo, nova c\u00f3pia criada',
+      revert: 'Conclu\u00eddo, original restaurado'
+    },
+    actionLabels: {
+      replace: 'OCR',
+      flatten: 'Achatamento',
+      revert: 'Revers\u00e3o'
+    },
+    actionLowerLabels: {
+      replace: 'OCR',
+      flatten: 'achatamento',
+      revert: 'revers\u00e3o'
+    },
+    actionStarted: {
+      replace: 'OCR iniciado',
+      flatten: 'Achatamento iniciado',
+      revert: 'Revers\u00e3o iniciada'
+    },
+    app_title: 'OCR para Drive',
+    card_subtitle: 'Vers\u00e3o {version}',
+    this_pdf: 'este PDF',
+    file_fallback: 'Arquivo',
+    active_conflict_notice: '{label} j\u00e1 est\u00e1 em execu\u00e7\u00e3o para {name}. Aguarde concluir antes de tentar novamente.',
+    banner_auth_expired: 'Autoriza\u00e7\u00e3o expirada. Reabra o complemento ou atualize o Drive e tente novamente.',
+    banner_refresh_http: 'N\u00e3o foi poss\u00edvel atualizar o status (HTTP {code}). Tente novamente em breve.',
+    banner_server_unreachable: 'N\u00e3o foi poss\u00edvel conectar ao servidor de OCR. Verifique sua conex\u00e3o e tente novamente.',
+    banner_server_unavailable: 'O servidor de OCR est\u00e1 temporariamente indispon\u00edvel. Tente atualizar em instantes.',
+    time_just_now: 'agora mesmo',
+    time_min_ago: 'h\u00e1 {n} min',
+    time_hour_ago_one: 'h\u00e1 {n} hora',
+    time_hour_ago_other: 'h\u00e1 {n} horas',
+    time_day_ago_one: 'h\u00e1 {n} dia',
+    time_day_ago_other: 'h\u00e1 {n} dias',
+    quota_active_limit_detail: 'Limite de tarefas ativas atingido ({active} de {max_active} em execu\u00e7\u00e3o). Aguarde uma tarefa terminar antes de iniciar outra.',
+    quota_active_limit: 'Limite de tarefas ativas atingido. Aguarde uma tarefa em execu\u00e7\u00e3o terminar antes de iniciar outra.',
+    quota_daily_limit_detail: 'Limite di\u00e1rio de tarefas atingido ({used} de {max_daily} usadas nas \u00faltimas 24 horas). Tente novamente amanh\u00e3.',
+    quota_daily_limit: 'Limite di\u00e1rio de tarefas atingido. Tente novamente em 24 horas.',
+    quota_rate_limited: 'Muitas solicita\u00e7\u00f5es. Tente novamente em breve.',
+    quota_generic: 'Limite de uso atingido. Tente novamente mais tarde.',
+    error_fallback_title: 'Erro',
+    error_fallback_detail: 'Ocorreu um erro ao processar este arquivo.',
+    error_too_many_pages_detail: '{pages} p\u00e1ginas excedem o limite de {max_pages} p\u00e1ginas. Divida o PDF e tente novamente.',
+    error_too_large_detail: '{size_mb} MB excedem o limite de {max_mb} MB. Comprima ou divida o PDF e tente novamente.',
+    error_page_too_large_detail: 'A p\u00e1gina {page} excede as dimens\u00f5es m\u00e1ximas permitidas. Redimensione ou divida o PDF e tente novamente.',
+    reauth_title: 'Reautoriza\u00e7\u00e3o necess\u00e1ria',
+    reauth_p1: 'Sua autoriza\u00e7\u00e3o do Google Drive para o OCR para Drive expirou ou est\u00e1 sem as permiss\u00f5es necess\u00e1rias.',
+    reauth_p2: 'Recarregue o Google Drive e reabra o OCR para Drive para renovar sua sess\u00e3o. Se o problema persistir, revogue e conceda novamente o acesso nas permiss\u00f5es de aplicativos de terceiros da sua Conta Google.',
+    btn_back_to_status: 'Voltar para o status do OCR',
+    ocr_lang_title: 'Idiomas do OCR',
+    ocr_lang_helper: 'Escolha um ou mais idiomas para reconhecer.',
+    ocr_lang_reset_notice: 'Selecione pelo menos um idioma; redefinido para Portugu\u00eas e Ingl\u00eas.',
+    ocr_lang_saved_notice: 'Idiomas do OCR salvos: {names}.',
+    ui_lang_title: 'Idioma da interface',
+    ui_lang_helper: 'Escolha o idioma usado nos menus, bot\u00f5es e mensagens.',
+    ui_lang_saved_notice: 'Idioma da interface salvo: {name}.',
+    btn_grant_next: 'Conceder acesso ao pr\u00f3ximo PDF ({count} restantes)',
+    btn_cancel: 'Cancelar',
+    home_intro: 'Selecione um PDF digitalizado no Drive e clique em Iniciar OCR. O arquivo \u00e9 endireitado se necess\u00e1rio, p\u00e1ginas duplas s\u00e3o divididas ao meio e o arquivo \u00e9 substitu\u00eddo por uma vers\u00e3o pesquis\u00e1vel. Voc\u00ea pode reverter depois.',
+    section_recent_activity: 'Atividade recente',
+    activity_active_one: '{n} tarefa ativa',
+    activity_active_other: '{n} tarefas ativas',
+    activity_recent_one: '{n} tarefa recente',
+    activity_recent_other: '{n} tarefas recentes',
+    home_activity_summary: '{parts}. Abra Ver status do OCR abaixo para detalhes.',
+    btn_view_status: 'Ver status do OCR',
+    recovery_not_pdf: '{title} n\u00e3o \u00e9 um PDF e n\u00e3o p\u00f4de ser processado.',
+    recovery_access_denied: 'O acesso a {title} ainda n\u00e3o foi concedido. Clique em Conceder acesso ao pr\u00f3ximo PDF para tentar novamente.',
+    recovery_verify_failed: 'N\u00e3o foi poss\u00edvel verificar o acesso a {title}.',
+    batch_started_one: '{label} iniciado para {n} PDF.',
+    batch_started_other: '{label} iniciado para {n} PDFs.',
+    batch_queued: '{n} na fila de permiss\u00e3o.',
+    batch_skipped: '{n} ignorado(s).',
+    batch_failed_detail: '{n} com falha ({error}).',
+    batch_failed: '{n} com falha.',
+    batch_select_pdf_first: 'Selecione um PDF primeiro.',
+    batch_fail_prefix_one: '{n} PDF n\u00e3o p\u00f4de ser iniciado',
+    batch_fail_prefix_other: '{n} PDFs n\u00e3o puderam ser iniciados',
+    cap_pdf_one: '{n} PDF',
+    cap_pdf_other: '{n} PDFs',
+    file_count_one: '{n} arquivo',
+    file_count_other: '{n} arquivos',
+    concurrency_none_active: 'At\u00e9 {cap} podem rodar ao mesmo tempo. Iniciar {files} colocar\u00e1 {max} na fila e exibir\u00e1 um aviso de limite de tarefas ativas para o restante.',
+    concurrency_some_available: 'At\u00e9 {cap} podem rodar ao mesmo tempo ({active} j\u00e1 em execu\u00e7\u00e3o). Iniciar {files} colocar\u00e1 {available} na fila e exibir\u00e1 um aviso de limite de tarefas ativas para o restante.',
+    concurrency_none_available: 'At\u00e9 {cap} podem rodar ao mesmo tempo ({active} j\u00e1 em execu\u00e7\u00e3o). Aguarde uma tarefa em execu\u00e7\u00e3o terminar antes de iniciar outra.',
+    err_server_not_configured: 'O servidor de OCR n\u00e3o est\u00e1 configurado. Verifique a URL do servidor do complemento e tente novamente.',
+    err_stale_language: 'O idioma de OCR selecionado n\u00e3o est\u00e1 mais dispon\u00edvel no servidor. Revise os idiomas de OCR atualizados e tente novamente.',
+    err_bad_request: 'A solicita\u00e7\u00e3o foi rejeitada pelo servidor de OCR. Verifique sua sele\u00e7\u00e3o e tente novamente.',
+    err_auth: 'Autoriza\u00e7\u00e3o expirada ou ausente. Reautorize o OCR para Drive e tente novamente.',
+    err_queue_full: 'A fila do servidor est\u00e1 cheia. Tente novamente em um minuto.',
+    err_server_http: 'Erro no servidor (HTTP {code})',
+    row_not_pdf: 'N\u00e3o \u00e9 um PDF (ignorado)',
+    row_revert_in_progress: 'Revers\u00e3o em andamento',
+    row_ocr_in_progress: 'OCR em andamento',
+    row_needs_permission: 'Precisa de permiss\u00e3o',
+    row_revertible: 'OCR conclu\u00eddo, pode ser revertido',
+    row_ready: 'Pronto',
+    row_ocr_done: 'OCR conclu\u00eddo',
+    row_flatten_in_progress: '{base} - C\u00f3pia achatada em andamento',
+    row_last_failed: '\u00daltimo {action} falhou: {title}',
+    btn_refresh_status: 'Atualizar status',
+    section_selected_files: 'Arquivos selecionados ({count})',
+    selection_truncated: 'Apenas os primeiros {max} de {total} arquivos selecionados s\u00e3o exibidos e processados.',
+    summary_ready_one: '{n} PDF pronto',
+    summary_ready_other: '{n} PDFs prontos',
+    summary_needs_flatten_one: '{n} precisa de achatamento',
+    summary_needs_flatten_other: '{n} precisam de achatamento',
+    summary_need_access_one: '{n} precisa de acesso',
+    summary_need_access_other: '{n} precisam de acesso',
+    summary_revertible: '{n} revers\u00edvel(is)',
+    summary_started: '{n} iniciado(s)',
+    summary_skipped: '{n} ignorado(s)',
+    summary_none: 'Nenhum arquivo selecionado.',
+    replace_notice_one: 'Iniciar OCR substitui o PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
+    replace_notice_other: 'Iniciar OCR substitui cada PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
+    flatten_helper: 'Cria uma c\u00f3pia separada e maior em tons de cinza (300 DPI) para comparar com um OCR j\u00e1 existente sem alterar o arquivo original.',
+    btn_start_ocr_count: 'Iniciar OCR ({count})',
+    btn_flatten_count: 'Achatar e refazer OCR (nova c\u00f3pia) ({count})',
+    btn_revert_count: 'Reverter OCR ({count})',
+    no_actions_running: 'O OCR est\u00e1 em execu\u00e7\u00e3o em segundo plano. Abra Ver status do OCR abaixo para acompanhar o progresso.',
+    no_actions_select: 'Selecione pelo menos um PDF para executar o OCR.',
+    section_advanced: 'Op\u00e7\u00f5es avan\u00e7adas',
+    notice_no_pending: 'Nenhuma solicita\u00e7\u00e3o de permiss\u00e3o pendente.',
+    notice_pending_cleared: 'Fila de permiss\u00f5es pendentes limpa.',
+    btn_recover_flatten: 'Achatar e refazer OCR {title}',
+    btn_recover_start: 'Iniciar OCR {title}',
+    btn_recover_retry: 'Tentar novamente {title}',
+    btn_recover_grant: 'Conceder acesso a {title}',
+    btn_recover_reauth: 'Reautorizar {title}',
+    notice_grant_in_drive: 'Selecione o PDF no Drive e clique em Iniciar OCR para conceder acesso.',
+    notice_select_in_drive: 'Selecione o PDF no Drive para executar esta a\u00e7\u00e3o.',
+    status_pending_refresh: 'Status aguardando atualiza\u00e7\u00e3o',
+    status_queued: 'Na fila',
+    status_queue_pos: 'posi\u00e7\u00e3o {pos}',
+    status_processing: 'Processando',
+    status_ocr_progress: 'OCR p\u00e1gina {done} de {total} ({pct}%)',
+    status_done_fallback: 'Conclu\u00eddo',
+    meta_page_one: '{n} p\u00e1gina',
+    meta_page_other: '{n} p\u00e1ginas',
+    meta_rotated: 'girado {deg}\u00b0',
+    meta_split_one: '{n} p\u00e1gina dividida',
+    meta_split_other: '{n} p\u00e1ginas divididas',
+    meta_improved_one: '{n} p\u00e1gina melhorada',
+    meta_improved_other: '{n} p\u00e1ginas melhoradas',
+    status_failed_prefix: 'Falhou: {title}',
+    status_expired: 'Expirado',
+    status_expired_detail: 'O status no servidor expirou ap\u00f3s 1 hora ou reinicializa\u00e7\u00e3o. O arquivo no Drive j\u00e1 pode estar atualizado.',
+    status_title: 'Status do OCR',
+    btn_refresh: 'Atualizar',
+    status_empty_title: 'Nenhuma tarefa de OCR ainda.',
+    status_empty_step1: '1. Selecione um PDF digitalizado no Google Drive.',
+    status_empty_step2: '2. Clique em <b>Iniciar OCR</b> no painel lateral.',
+    status_empty_step3: '3. Volte aqui para acompanhar o progresso e abrir os arquivos conclu\u00eddos.',
+    section_active_jobs: 'Tarefas ativas',
+    active_jobs_refresh_hint: 'O status \u00e9 atualizado quando voc\u00ea clica em Atualizar.',
+    section_recent_jobs: 'Tarefas recentes',
+    btn_open_file: 'Abrir {title}',
+    btn_clear_finished: 'Limpar conclu\u00eddas'
   }
 };
 
-var OCR_STAGES = {
-  downloading: 'Downloading PDF',
-  preparing: 'Preparing pages',
-  ocr: 'Running OCR',
-  uploading: 'Saving result',
-  reverting: 'Reverting file'
-};
-var OCR_DONE = { replace: 'Done, file replaced', flatten: 'Done, new copy created', revert: 'Done, original restored' };
-var OCR_ACTION_LABELS = { replace: 'OCR', flatten: 'Flatten', revert: 'Revert' };
+function normalizeUiLang_(lang) {
+  return lang === 'pt-BR' ? 'pt-BR' : DEFAULT_UI_LANG;
+}
+
+function getUiLang_() {
+  var saved = PropertiesService.getUserProperties().getProperty(PROP_UI_LANG);
+  return normalizeUiLang_(saved);
+}
+
+function setUiLang_(lang) {
+  var normalized = normalizeUiLang_(lang);
+  PropertiesService.getUserProperties().setProperty(PROP_UI_LANG, normalized);
+  return normalized;
+}
+
+function msg_(lang) {
+  return I18N[normalizeUiLang_(lang || getUiLang_())] || I18N[DEFAULT_UI_LANG];
+}
+
+function t_(key, params, lang) {
+  var cat = msg_(lang);
+  var template = Object.prototype.hasOwnProperty.call(cat, key) ? cat[key] : I18N[DEFAULT_UI_LANG][key];
+  if (typeof template !== 'string') return String(key || '');
+  if (!params) return template;
+  return template.replace(/\{([a-zA-Z0-9_]+)\}/g, function (match, name) {
+    return Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match;
+  });
+}
+
+function plural_(count, oneKey, otherKey, params, lang) {
+  var merged = { n: count };
+  if (params) {
+    Object.keys(params).forEach(function (k) { merged[k] = params[k]; });
+  }
+  return t_(count === 1 ? oneKey : otherKey, merged, lang);
+}
+
+function getLangName_(code, lang) {
+  var names = msg_(lang).langNames || {};
+  return names[code] || code;
+}
+
+function getActionLabel_(action, lang) {
+  var labels = msg_(lang).actionLabels || {};
+  return labels[action] || labels.replace || 'OCR';
+}
+
+function getActionLowerLabel_(action, lang) {
+  var labels = msg_(lang).actionLowerLabels || {};
+  return labels[action] || labels.replace || 'OCR';
+}
 
 function isTerminalStatus_(status) {
   return status === 'done' || status === 'error' || status === 'expired';
@@ -187,9 +662,10 @@ function conflictingActiveAction_(activeEntry, targetAction) {
 }
 
 function formatActiveConflictNotice_(conflictAction, title) {
-  var label = OCR_ACTION_LABELS[conflictAction] || 'OCR';
-  var name = String(title || 'this PDF').replace(/[\s\u0000-\u001f]+/g, ' ').trim() || 'this PDF';
-  return label + ' is already running for ' + name + '. Wait for it to finish before retrying.';
+  var label = getActionLabel_(conflictAction);
+  var fallbackName = t_('this_pdf');
+  var name = String(title || fallbackName).replace(/[\s\u0000-\u001f]+/g, ' ').trim() || fallbackName;
+  return t_('active_conflict_notice', { label: label, name: name });
 }
 
 function latestJobByFile_(jobs) {
@@ -330,29 +806,29 @@ function syncActiveJobs_(jobs, opts) {
               j.finishedAt = Date.now();
               dirty = true;
             } else if (scode === 401) {
-              banner = 'Authorization expired. Reopen the add-on or refresh Drive, then try again.';
+              banner = t_('banner_auth_expired');
               unreachable = true;
             } else {
-              banner = 'Could not refresh job status (HTTP ' + scode + '). Try again shortly.';
+              banner = t_('banner_refresh_http', { code: scode });
               unreachable = true;
             }
           } catch (err) {
-            banner = 'Could not reach the OCR server. Check your connection and try again.';
+            banner = t_('banner_server_unreachable');
             unreachable = true;
           }
         });
       } else if (code === 401) {
-        banner = 'Authorization expired. Reopen the add-on or refresh Drive, then try again.';
+        banner = t_('banner_auth_expired');
         unreachable = true;
       } else if (code === 503) {
-        banner = 'OCR server is temporarily unavailable. Try refreshing in a moment.';
+        banner = t_('banner_server_unavailable');
         unreachable = true;
       } else {
-        banner = 'Could not refresh job status (HTTP ' + code + '). Try again shortly.';
+        banner = t_('banner_refresh_http', { code: code });
         unreachable = true;
       }
     } catch (err) {
-      banner = 'Could not reach the OCR server. Check your connection and try again.';
+      banner = t_('banner_server_unreachable');
       unreachable = true;
     }
   }
@@ -389,13 +865,13 @@ function formatDuration_(seconds) {
 function formatRelativeTime_(timestampMs) {
   if (typeof timestampMs !== 'number' || !isFinite(timestampMs) || timestampMs <= 0) return '';
   var diffS = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
-  if (diffS < 60) return 'just now';
+  if (diffS < 60) return t_('time_just_now');
   var mins = Math.floor(diffS / 60);
-  if (mins < 60) return mins + ' min ago';
+  if (mins < 60) return t_('time_min_ago', { n: mins });
   var hours = Math.floor(mins / 60);
-  if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+  if (hours < 24) return plural_(hours, 'time_hour_ago_one', 'time_hour_ago_other');
   var days = Math.floor(hours / 24);
-  return days + (days === 1 ? ' day ago' : ' days ago');
+  return plural_(days, 'time_day_ago_one', 'time_day_ago_other');
 }
 
 function parseJsonSafe_(text) {
@@ -404,47 +880,48 @@ function parseJsonSafe_(text) {
 
 function formatQuotaError_(body) {
   var d = (body && body.error_details) || {};
-  if (body && body.error === 'active_limit') {
+  var errCode = (body && (body.error_code || body.error)) || '';
+  if (errCode === 'active_limit') {
     if (d.active !== undefined && d.max_active !== undefined) {
-      return 'Active job limit reached (' + d.active + ' of ' + d.max_active + ' running). Wait for a job to finish before starting another.';
+      return t_('quota_active_limit_detail', { active: d.active, max_active: d.max_active });
     }
-    return 'Active job limit reached. Wait for a running job to finish before starting another.';
+    return t_('quota_active_limit');
   }
-  if (body && body.error === 'daily_limit') {
+  if (errCode === 'daily_limit') {
     if (d.used !== undefined && d.max_daily !== undefined) {
-      return 'Daily job limit reached (' + d.used + ' of ' + d.max_daily + ' used in the last 24 hours). Try again tomorrow.';
+      return t_('quota_daily_limit_detail', { used: d.used, max_daily: d.max_daily });
     }
-    return 'Daily job limit reached. Try again in 24 hours.';
+    return t_('quota_daily_limit');
   }
-  return 'Usage limit reached. Try again later.';
+  if (errCode === 'rate_limited') {
+    return t_('quota_rate_limited');
+  }
+  return t_('quota_generic');
 }
 
 function formatJobError_(code, details) {
   var d = details || {};
-  var entry = OCR_ERRORS[code];
-  var title = entry ? entry.title : String(code || 'Error');
-  var detail = entry ? entry.detail : 'An error occurred while processing this file.';
+  var errors = msg_().errors || {};
+  var entry = errors[code];
+  var title = entry ? entry.title : String(code || t_('error_fallback_title'));
+  var detail = entry ? entry.detail : t_('error_fallback_detail');
   if (code === 'too_many_pages' && d.pages !== undefined && d.max_pages !== undefined) {
-    detail = d.pages + ' pages exceeds the ' + d.max_pages + '-page limit. Split the PDF and try again.';
+    detail = t_('error_too_many_pages_detail', { pages: d.pages, max_pages: d.max_pages });
   } else if (code === 'too_large' && d.size_mb !== undefined && d.max_mb !== undefined) {
-    detail = d.size_mb + ' MB exceeds the ' + d.max_mb + ' MB limit. Compress or split the PDF and try again.';
+    detail = t_('error_too_large_detail', { size_mb: d.size_mb, max_mb: d.max_mb });
   } else if (code === 'page_too_large' && d.page !== undefined && d.page !== null) {
-    detail = 'Page ' + d.page + ' exceeds the maximum allowed dimensions. Resize or split the PDF and try again.';
+    detail = t_('error_page_too_large_detail', { page: d.page });
   }
   return { title: title, detail: detail };
 }
 
 function buildReauthCard_() {
   return CardService.newCardBuilder()
-    .setHeader(CardService.newCardHeader().setTitle('Re-authorization required').setSubtitle('Version ' + OCR_VERSION))
+    .setHeader(CardService.newCardHeader().setTitle(t_('reauth_title')).setSubtitle(t_('card_subtitle', { version: OCR_VERSION })))
     .addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText(
-        'Your Google Drive authorization for OCR for Drive has expired or is missing required permissions.'
-      ))
-      .addWidget(CardService.newTextParagraph().setText(
-        'Reload Google Drive and reopen OCR for Drive to refresh your session. If the issue persists, revoke and re-grant access to OCR for Drive in your Google Account third-party app permissions.'
-      ))
-      .addWidget(CardService.newTextButton().setText('Back to OCR status')
+      .addWidget(CardService.newTextParagraph().setText(t_('reauth_p1')))
+      .addWidget(CardService.newTextParagraph().setText(t_('reauth_p2')))
+      .addWidget(CardService.newTextButton().setText(t_('btn_back_to_status'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh'))))
     .build();
 }
@@ -542,16 +1019,31 @@ function extractLangSelection_(e) {
   return [];
 }
 
+function extractUiLangSelection_(e) {
+  if (!e) return null;
+  var common = e.commonEventObject && e.commonEventObject.formInputs && e.commonEventObject.formInputs.ui_lang;
+  if (common && common.stringInputs && Array.isArray(common.stringInputs.value) && common.stringInputs.value.length) {
+    return common.stringInputs.value[0];
+  }
+  if (e.formInputs && Array.isArray(e.formInputs.ui_lang) && e.formInputs.ui_lang.length) {
+    return e.formInputs.ui_lang[0];
+  }
+  if (e.formInputs && typeof e.formInputs.ui_lang === 'string') {
+    return e.formInputs.ui_lang;
+  }
+  return null;
+}
+
 function buildLangInput_(availableLangs) {
   var available = (Array.isArray(availableLangs) && availableLangs.length) ? availableLangs : getAvailableLangs_();
   var selected = getSelectedLangs_(available);
   var input = CardService.newSelectionInput()
     .setType(CardService.SelectionInputType.CHECK_BOX)
-    .setTitle('OCR languages')
+    .setTitle(t_('ocr_lang_title'))
     .setFieldName('ocr_lang')
     .setOnChangeAction(CardService.newAction().setFunctionName('onOcrLangChange'));
   available.forEach(function (code) {
-    input.addItem(LANG_NAMES[code] || code, code, selected.indexOf(code) !== -1);
+    input.addItem(getLangName_(code), code, selected.indexOf(code) !== -1);
   });
   return input;
 }
@@ -559,14 +1051,33 @@ function buildLangInput_(availableLangs) {
 function buildLangSection_(availableLangs) {
   return CardService.newCardSection()
     .addWidget(buildLangInput_(availableLangs))
-    .addWidget(CardService.newTextParagraph().setText('Choose one or more languages to recognize.'));
+    .addWidget(CardService.newTextParagraph().setText(t_('ocr_lang_helper')));
+}
+
+function buildUiLangInput_() {
+  var current = getUiLang_();
+  var input = CardService.newSelectionInput()
+    .setType(CardService.SelectionInputType.DROPDOWN)
+    .setTitle(t_('ui_lang_title'))
+    .setFieldName('ui_lang')
+    .setOnChangeAction(CardService.newAction().setFunctionName('onUiLangChange'));
+  SUPPORTED_UI_LANGS.forEach(function (code) {
+    input.addItem(UI_LANG_LABELS[code] || code, code, current === code);
+  });
+  return input;
+}
+
+function buildUiLangSection_() {
+  return CardService.newCardSection()
+    .addWidget(buildUiLangInput_())
+    .addWidget(CardService.newTextParagraph().setText(t_('ui_lang_helper')));
 }
 
 function buildHomepageCard_(notices, remainingQueue) {
   notices = notices || [];
   remainingQueue = remainingQueue || [];
   var card = CardService.newCardBuilder()
-    .setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION));
+    .setHeader(CardService.newCardHeader().setTitle(t_('app_title')).setSubtitle(t_('card_subtitle', { version: OCR_VERSION })));
   if (notices.length || remainingQueue.length) {
     var noticeSection = CardService.newCardSection();
     notices.forEach(function (m) {
@@ -574,11 +1085,11 @@ function buildHomepageCard_(notices, remainingQueue) {
     });
     if (remainingQueue.length > 0) {
       noticeSection.addWidget(CardService.newTextButton()
-        .setText('Grant access to next PDF (' + remainingQueue.length + ' left)')
+        .setText(t_('btn_grant_next', { count: remainingQueue.length }))
         .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
       noticeSection.addWidget(CardService.newTextButton()
-        .setText('Cancel')
+        .setText(t_('btn_cancel'))
         .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrCancelQueue')));
     }
@@ -586,7 +1097,7 @@ function buildHomepageCard_(notices, remainingQueue) {
   }
   card
     .addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.')));
+      .addWidget(CardService.newTextParagraph().setText(t_('home_intro'))));
 
   var jobs = loadJobs_();
   var now = Date.now();
@@ -602,19 +1113,20 @@ function buildHomepageCard_(notices, remainingQueue) {
   });
   if (activeCount > 0 || recentCount > 0) {
     var activityParts = [];
-    if (activeCount) activityParts.push(activeCount + (activeCount === 1 ? ' active job' : ' active jobs'));
-    if (recentCount) activityParts.push(recentCount + (recentCount === 1 ? ' recent job' : ' recent jobs'));
+    if (activeCount) activityParts.push(plural_(activeCount, 'activity_active_one', 'activity_active_other'));
+    if (recentCount) activityParts.push(plural_(recentCount, 'activity_recent_one', 'activity_recent_other'));
     card.addSection(CardService.newCardSection()
-      .setHeader('Recent activity')
+      .setHeader(t_('section_recent_activity'))
       .addWidget(CardService.newTextParagraph().setText(
-        activityParts.join(', ') + '. Open View OCR status below for details.'
+        t_('home_activity_summary', { parts: activityParts.join(', ') })
       )));
   }
 
   card.addSection(buildLangSection_());
+  card.addSection(buildUiLangSection_());
   card.setFixedFooter(CardService.newFixedFooter()
     .setPrimaryButton(CardService.newTextButton()
-      .setText('View OCR status')
+      .setText(t_('btn_view_status'))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatus'))));
 
   return card.build();
@@ -626,6 +1138,19 @@ function onHomepage() {
   return [buildHomepageCard_(rec.startedMessages, rec.remainingQueue)];
 }
 
+function onUiLangChange(e) {
+  var selected = extractUiLangSelection_(e);
+  var lang = setUiLang_(selected);
+  var items = e && e.drive && e.drive.selectedItems;
+  var card = renderCurrentCard_(items);
+  return CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText(
+      t_('ui_lang_saved_notice', { name: UI_LANG_LABELS[lang] || lang }, lang)
+    ))
+    .setNavigation(CardService.newNavigation().updateCard(card))
+    .build();
+}
+
 function onOcrLangChange(e) {
   var selected = extractLangSelection_(e) || [];
   var props = PropertiesService.getUserProperties();
@@ -634,13 +1159,13 @@ function onOcrLangChange(e) {
     var items = e && e.drive && e.drive.selectedItems;
     var card = renderCurrentCard_(items);
     return CardService.newActionResponseBuilder()
-      .setNotification(CardService.newNotification().setText('Select at least one language; reset to Portuguese and English.'))
+      .setNotification(CardService.newNotification().setText(t_('ocr_lang_reset_notice')))
       .setNavigation(CardService.newNavigation().updateCard(card))
       .build();
   }
   props.setProperty(PROP_LANG, selected.join('+'));
-  var names = selected.map(function (code) { return LANG_NAMES[code] || code; });
-  return notify_('OCR languages saved: ' + names.join(', ') + '.');
+  var names = selected.map(function (code) { return getLangName_(code); });
+  return notify_(t_('ocr_lang_saved_notice', { names: names.join(', ') }));
 }
 
 /** Escapes HTML special characters for CardService.TextParagraph widgets. */
@@ -874,20 +1399,20 @@ function reconcilePendingQueue_(allItems, options) {
         ourResults[entry.id] = lookup.isOurResult;
         if (it.mimeType !== PDF) {
           result.counts.skipped++;
-          result.startedMessages.push((it.title || 'File') + ' is not a PDF and could not be processed.');
+          result.startedMessages.push(t_('recovery_not_pdf', { title: it.title || t_('file_fallback') }));
           return;
         }
       } else if (lookup.status === 'denied') {
         result.remainingEntries.push(entry);
         result.remainingQueue.push(entry.id);
         result.startedMessages.push(
-          'Access to ' + (entry.title || 'PDF') + ' was not granted yet. Click Grant access to next PDF to try again.'
+          t_('recovery_access_denied', { title: entry.title || 'PDF' })
         );
         return;
       } else {
         result.remainingEntries.push(entry);
         result.remainingQueue.push(entry.id);
-        var lookupErr = lookup.message || ('Could not verify access to ' + (entry.title || 'PDF') + '.');
+        var lookupErr = lookup.message || t_('recovery_verify_failed', { title: entry.title || 'PDF' });
         result.counts.failed++;
         result.counts.lastError = lookupErr;
         result.startedMessages.push(lookupErr);
@@ -956,7 +1481,8 @@ function appendJobs_(newJobs) {
 }
 
 function actionStartedLabel_(action) {
-  return { replace: 'OCR started', flatten: 'Flatten started', revert: 'Revert started' }[action] || 'OCR started';
+  var labels = msg_().actionStarted || {};
+  return labels[action] || labels.replace || 'OCR started';
 }
 
 /** Classifies a selected Drive item into a single canonical state shared by card rendering and action handlers. */
@@ -1001,50 +1527,46 @@ function formatBatchSummary_(action, counts) {
   var queued = counts.queued || 0;
   var skipped = counts.skipped || 0;
   var failed = counts.failed || 0;
-  var label = { replace: 'OCR', flatten: 'Flatten', revert: 'Revert' }[action] || 'OCR';
+  var label = getActionLabel_(action);
   var parts = [];
-  if (started) parts.push('Started ' + label + ' for ' + started + (started === 1 ? ' PDF.' : ' PDFs.'));
-  if (queued) parts.push(queued + ' queued for access.');
-  if (skipped) parts.push(skipped + ' skipped.');
+  if (started) parts.push(plural_(started, 'batch_started_one', 'batch_started_other', { label: label }));
+  if (queued) parts.push(t_('batch_queued', { n: queued }));
+  if (skipped) parts.push(t_('batch_skipped', { n: skipped }));
   if (failed) {
     var cleanError = counts.lastError ? String(counts.lastError).replace(/[\s.]+$/, '') : '';
     parts.push(cleanError
-      ? failed + ' failed (' + cleanError + ').'
-      : failed + ' failed.');
+      ? t_('batch_failed_detail', { n: failed, error: cleanError })
+      : t_('batch_failed', { n: failed }));
   }
-  return parts.length ? parts.join(' ') : 'Select a PDF first.';
+  return parts.length ? parts.join(' ') : t_('batch_select_pdf_first');
 }
 
 function formatBatchFailureNotice_(counts) {
   var failed = counts.failed || 0;
   if (!failed) return null;
-  var prefix = failed + (failed === 1 ? ' PDF could not be started' : ' PDFs could not be started');
+  var prefix = plural_(failed, 'batch_fail_prefix_one', 'batch_fail_prefix_other');
   return counts.lastError ? prefix + ': ' + counts.lastError : prefix + '.';
 }
 
 function formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs) {
-  var capLabel = maxActiveJobs + (maxActiveJobs === 1 ? ' PDF' : ' PDFs');
+  var capLabel = plural_(maxActiveJobs, 'cap_pdf_one', 'cap_pdf_other');
+  var filesLabel = plural_(toStart, 'file_count_one', 'file_count_other');
   var available = Math.max(0, maxActiveJobs - activeJobCount);
   if (activeJobCount === 0) {
-    return 'Up to ' + capLabel + ' can run at once. Starting ' + toStart +
-      (toStart === 1 ? ' file' : ' files') + ' will queue ' + maxActiveJobs +
-      ' and report an active job limit notice for the rest.';
+    return t_('concurrency_none_active', { cap: capLabel, files: filesLabel, max: maxActiveJobs });
   }
   if (available > 0) {
-    return 'Up to ' + capLabel + ' can run at once (' + activeJobCount + ' already running). Starting ' +
-      toStart + (toStart === 1 ? ' file' : ' files') + ' will queue ' + available +
-      ' and report an active job limit notice for the rest.';
+    return t_('concurrency_some_available', { cap: capLabel, active: activeJobCount, files: filesLabel, available: available });
   }
-  return 'Up to ' + capLabel + ' can run at once (' + activeJobCount +
-    ' already running). Wait for a running job to finish before starting another.';
+  return t_('concurrency_none_available', { cap: capLabel, active: activeJobCount });
 }
 
 function formatTransportError_(err) {
   var raw = String((err && err.message) || err || '');
   if (raw.indexOf('__OCR_URL__') !== -1 || /invalid (argument|url)/i.test(raw)) {
-    return 'The OCR server is not configured. Check the add-on server URL and try again.';
+    return t_('err_server_not_configured');
   }
-  return 'Could not reach the OCR server. Check your connection and try again.';
+  return t_('banner_server_unreachable');
 }
 
 function makeSubmissionError_(message, flags) {
@@ -1064,13 +1586,14 @@ function formatSubmissionCatchError_(err) {
 }
 
 function classifySubmissionHttpError_(code, body) {
-  var errCode = (body && (body.error_code || body.error)) || '';
+  var structuredCode = (body && typeof body.error_code === 'string') ? body.error_code : '';
+  var legacyError = (body && typeof body.error === 'string') ? body.error : '';
   if (code === 400) {
-    if (errCode === 'unsupported language' || (body && body.error === 'unsupported language')) {
+    if (structuredCode === 'unsupported_language' || (!structuredCode && legacyError === 'unsupported language')) {
       try { CacheService.getScriptCache().remove(HEALTH_CACHE_KEY); } catch (e) { /* ignore */ }
       return {
         kind: 'stale_language',
-        message: 'Selected OCR language is no longer available on the server. Review the updated OCR languages and try again.',
+        message: t_('err_stale_language'),
         isAuthError: false,
         isStaleLanguage: true,
         isActiveLimit: false,
@@ -1079,17 +1602,17 @@ function classifySubmissionHttpError_(code, body) {
     }
     return {
       kind: 'bad_request',
-      message: 'The request was rejected by the OCR server. Check your selection and try again.',
+      message: t_('err_bad_request'),
       isAuthError: false,
       isStaleLanguage: false,
       isActiveLimit: false,
       stopBatch: false
     };
   }
-  if (code === 401) {
+  if (code === 401 || structuredCode === 'unauthorized') {
     return {
       kind: 'auth',
-      message: 'Authorization expired or missing. Re-authorize OCR for Drive and try again.',
+      message: t_('err_auth'),
       isAuthError: true,
       isStaleLanguage: false,
       isActiveLimit: false,
@@ -1097,8 +1620,9 @@ function classifySubmissionHttpError_(code, body) {
     };
   }
   if (code === 429) {
-    var quotaBody = { error: errCode, error_details: body && body.error_details };
-    var isActiveLimit = errCode === 'active_limit';
+    var quotaCode = structuredCode || legacyError;
+    var quotaBody = { error_code: quotaCode, error: legacyError, error_details: body && body.error_details };
+    var isActiveLimit = quotaCode === 'active_limit';
     return {
       kind: isActiveLimit ? 'active_limit' : 'quota',
       message: formatQuotaError_(quotaBody),
@@ -1108,10 +1632,10 @@ function classifySubmissionHttpError_(code, body) {
       stopBatch: true
     };
   }
-  if (code === 503) {
+  if (code === 503 || structuredCode === 'queue_full') {
     return {
       kind: 'unavailable',
-      message: 'The server queue is full. Try again in a minute.',
+      message: t_('err_queue_full'),
       isAuthError: false,
       isStaleLanguage: false,
       isActiveLimit: false,
@@ -1120,7 +1644,7 @@ function classifySubmissionHttpError_(code, body) {
   }
   return {
     kind: 'server_error',
-    message: 'Server error (HTTP ' + code + ')',
+    message: t_('err_server_http', { code: code }),
     isAuthError: false,
     isStaleLanguage: false,
     isActiveLimit: false,
@@ -1142,12 +1666,14 @@ function buildQueuedJobRecord_(jobId, item, action, startedAt) {
 /** Sends one job to the server. Returns a short message for the user. */
 function startJob_(item, action, lang, createdOut) {
   var activeLang = lang || getUserLang_();
+  var reqPayload = { fileId: item.id, action: action, lang: activeLang };
+  if (action === 'flatten') reqPayload.uiLang = getUiLang_();
   var res;
   try {
     res = UrlFetchApp.fetch(OCR_URL + '/jobs', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-      payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
+      payload: JSON.stringify(reqPayload)
     });
   } catch (err) {
     throw makeSubmissionError_(formatTransportError_(err));
@@ -1163,7 +1689,7 @@ function startJob_(item, action, lang, createdOut) {
   if (createdOut && jobRecord.jobId) {
     createdOut.job = jobRecord;
   }
-  return { replace: 'OCR started: ', flatten: 'Flatten started: ', revert: 'Revert started: ' }[action] + item.title;
+  return actionStartedLabel_(action) + ': ' + item.title;
 }
 
 /** Classifies a batch submission HTTP error and updates shared error flags on out. */
@@ -1196,6 +1722,7 @@ function startJobsBatch_(items, action, lang) {
   };
   if (!items || !items.length) return out;
   var activeLang = lang || getUserLang_();
+  var uiLang = action === 'flatten' ? getUiLang_() : null;
   var token = ScriptApp.getOAuthToken();
   var now = Date.now();
   try {
@@ -1203,7 +1730,11 @@ function startJobsBatch_(items, action, lang) {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: { Authorization: 'Bearer ' + token },
       payload: JSON.stringify({
-        items: items.map(function (it) { return { fileId: it.id, action: action, lang: activeLang }; })
+        items: items.map(function (it) {
+          var entry = { fileId: it.id, action: action, lang: activeLang };
+          if (uiLang) entry.uiLang = uiLang;
+          return entry;
+        })
       })
     });
     var code = res.getResponseCode();
@@ -1229,10 +1760,12 @@ function startJobsBatch_(items, action, lang) {
     if (code === 404) {
       for (var j = 0; j < items.length; j++) {
         var item = items[j];
+        var singlePayload = { fileId: item.id, action: action, lang: activeLang };
+        if (uiLang) singlePayload.uiLang = uiLang;
         var sres = UrlFetchApp.fetch(OCR_URL + '/jobs', {
           method: 'post', contentType: 'application/json', muteHttpExceptions: true,
           headers: { Authorization: 'Bearer ' + token },
-          payload: JSON.stringify({ fileId: item.id, action: action, lang: activeLang })
+          payload: JSON.stringify(singlePayload)
         });
         var scode = sres.getResponseCode();
         var sbody = parseJsonSafe_(sres.getContentText());
@@ -1319,7 +1852,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     var activeEntry = state === 'not_pdf' ? null : activeFiles[it.id];
     var note;
     if (state === 'not_pdf') {
-      note = 'Not a PDF (skipped)';
+      note = t_('row_not_pdf');
       skippedCount++;
     } else {
       var blockingAction = blockingActionFor_(activeEntry);
@@ -1327,7 +1860,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
         note = actionStartedLabel_(startedIds[it.id]);
         startedCount++;
       } else if (state === 'active') {
-        note = blockingAction === 'revert' ? 'Revert in progress' : 'OCR in progress';
+        note = blockingAction === 'revert' ? t_('row_revert_in_progress') : t_('row_ocr_in_progress');
         startedCount++;
       } else {
         var latestJob = latestJobs[it.id];
@@ -1338,26 +1871,26 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
             && (!latestJob.action || latestJob.action === 'replace')
             && isFlattenRecoverableError_(latestJob.error));
         if (state === 'need_access') {
-          note = 'Needs permission';
+          note = t_('row_needs_permission');
           needAccessCount++;
         } else if (state === 'revertible') {
-          note = 'OCR done, can be reverted';
+          note = t_('row_revertible');
           revertibleCount++;
         } else if (isFlattenRecoverable) {
-          note = 'Ready';
+          note = t_('row_ready');
           needsFlattenCount++;
         } else {
-          note = 'Ready';
+          note = t_('row_ready');
           readyCount++;
         }
         if (activeEntry && activeEntry.flatten) {
-          var baseStatus = state === 'revertible' ? 'OCR done' : note;
-          note = baseStatus + ' - Flatten copy in progress';
+          var baseStatus = state === 'revertible' ? t_('row_ocr_done') : note;
+          note = t_('row_flatten_in_progress', { base: baseStatus });
         } else {
           if (latestJob && latestJob.status === 'error') {
             var errInfo = formatJobError_(latestJob.error, latestJob.error_details);
-            var errAction = { replace: 'OCR', flatten: 'flatten', revert: 'revert' }[latestJob.action] || 'OCR';
-            note = 'Last ' + errAction + ' failed: ' + escapeHtml_(errInfo.title);
+            var errAction = getActionLowerLabel_(latestJob.action);
+            note = t_('row_last_failed', { action: errAction, title: escapeHtml_(errInfo.title) });
           }
         }
       }
@@ -1377,7 +1910,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
 
   var card = CardService.newCardBuilder()
-    .setHeader(CardService.newCardHeader().setTitle('OCR for Drive').setSubtitle('Version ' + OCR_VERSION));
+    .setHeader(CardService.newCardHeader().setTitle(t_('app_title')).setSubtitle(t_('card_subtitle', { version: OCR_VERSION })));
 
   if (errorBanner) {
     card.addSection(CardService.newCardSection()
@@ -1387,30 +1920,30 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (syncBanner) {
     card.addSection(CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(syncBanner) + '</b>'))
-      .addWidget(CardService.newTextButton().setText('Refresh status')
+      .addWidget(CardService.newTextButton().setText(t_('btn_refresh_status'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh'))));
   }
 
   // Section 1: Selection Summary
   var summarySection = CardService.newCardSection()
-    .setHeader('Selected files (' + items.length + ')');
+    .setHeader(t_('section_selected_files', { count: items.length }));
   if (truncated) {
     summarySection.addWidget(CardService.newTextParagraph().setText(
-      '<b>Only the first ' + MAX_SELECTION + ' of ' + allItems.length + ' selected files are shown and processed.</b>'
+      '<b>' + t_('selection_truncated', { max: MAX_SELECTION, total: allItems.length }) + '</b>'
     ));
   }
   startedMessages.forEach(function (m) {
     summarySection.addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(m) + '</b>'));
   });
   var summaryParts = [];
-  if (readyCount) summaryParts.push(readyCount + (readyCount === 1 ? ' PDF ready' : ' PDFs ready'));
-  if (needsFlattenCount) summaryParts.push(needsFlattenCount + (needsFlattenCount === 1 ? ' needs flatten' : ' need flatten'));
-  if (needAccessCount) summaryParts.push(needAccessCount + (needAccessCount === 1 ? ' needs access' : ' need access'));
-  if (revertibleCount) summaryParts.push(revertibleCount + ' revertible');
-  if (startedCount) summaryParts.push(startedCount + ' started');
-  if (skippedCount) summaryParts.push(skippedCount + ' skipped');
+  if (readyCount) summaryParts.push(plural_(readyCount, 'summary_ready_one', 'summary_ready_other'));
+  if (needsFlattenCount) summaryParts.push(plural_(needsFlattenCount, 'summary_needs_flatten_one', 'summary_needs_flatten_other'));
+  if (needAccessCount) summaryParts.push(plural_(needAccessCount, 'summary_need_access_one', 'summary_need_access_other'));
+  if (revertibleCount) summaryParts.push(t_('summary_revertible', { n: revertibleCount }));
+  if (startedCount) summaryParts.push(t_('summary_started', { n: startedCount }));
+  if (skippedCount) summaryParts.push(t_('summary_skipped', { n: skippedCount }));
   summarySection.addWidget(CardService.newTextParagraph().setText(
-    summaryParts.length ? summaryParts.join(', ') + '.' : 'No files selected.'
+    summaryParts.length ? summaryParts.join(', ') + '.' : t_('summary_none')
   ));
   rows.forEach(function (row) {
     summarySection.addWidget(CardService.newDecoratedText()
@@ -1428,9 +1961,9 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var flattenInAdvanced = toFlatten > 0 && !promoteFlatten;
   var showLangAboveActions = startInPrimary || promoteFlatten;
   var replaceNoticeText = (toStart + remainingQueue.length) === 1
-    ? 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.'
-    : 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.';
-  var flattenHelperText = 'Creates a separate, larger 300 DPI grayscale copy so you can compare against existing OCR without changing the original file.';
+    ? t_('replace_notice_one')
+    : t_('replace_notice_other');
+  var flattenHelperText = t_('flatten_helper');
 
   // Section 2: OCR Languages (rendered above Primary Actions only when Start OCR or promoted Flatten is in Primary Actions)
   if (showLangAboveActions) {
@@ -1453,7 +1986,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
   if (startInPrimary) {
     actionsSection.addWidget(CardService.newTextButton()
-      .setText('Start OCR (' + toStart + ')')
+      .setText(t_('btn_start_ocr_count', { count: toStart }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
     hasActions = true;
@@ -1463,25 +1996,25 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       actionsSection.addWidget(CardService.newTextParagraph().setText(flattenHelperText));
     }
     actionsSection.addWidget(CardService.newTextButton()
-      .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+      .setText(t_('btn_flatten_count', { count: toFlatten }))
       .setTextButtonStyle(startInPrimary ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     hasActions = true;
   }
   if (remainingQueue.length > 0) {
     actionsSection.addWidget(CardService.newTextButton()
-      .setText('Grant access to next PDF (' + remainingQueue.length + ' left)')
+      .setText(t_('btn_grant_next', { count: remainingQueue.length }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
     actionsSection.addWidget(CardService.newTextButton()
-      .setText('Cancel')
+      .setText(t_('btn_cancel'))
       .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrCancelQueue')));
     hasActions = true;
   }
   if (toRevert > 0) {
     actionsSection.addWidget(CardService.newTextButton()
-      .setText('Revert OCR (' + toRevert + ')')
+      .setText(t_('btn_revert_count', { count: toRevert }))
       .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRevert')));
     hasActions = true;
@@ -1489,8 +2022,8 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (!hasActions) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(
       startedCount > 0
-        ? 'OCR is running in the background. Open View OCR status below to track progress.'
-        : 'Select at least one PDF to run OCR.'
+        ? t_('no_actions_running')
+        : t_('no_actions_select')
     ));
   }
   card.addSection(actionsSection);
@@ -1498,7 +2031,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   // Section 4: Collapsible Advanced Options
   if (flattenInAdvanced || startInAdvanced) {
     var advancedSection = CardService.newCardSection()
-      .setHeader('Advanced options')
+      .setHeader(t_('section_advanced'))
       .setCollapsible(true)
       .setNumUncollapsibleWidgets(0);
     if (flattenInAdvanced) {
@@ -1508,7 +2041,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       advancedSection
         .addWidget(CardService.newTextParagraph().setText(flattenHelperText))
         .addWidget(CardService.newTextButton()
-          .setText('Flatten and re-OCR (new copy) (' + toFlatten + ')')
+          .setText(t_('btn_flatten_count', { count: toFlatten }))
           .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
           .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     }
@@ -1516,7 +2049,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       advancedSection
         .addWidget(CardService.newTextParagraph().setText(replaceNoticeText))
         .addWidget(CardService.newTextButton()
-          .setText('Start OCR (' + toStart + ')')
+          .setText(t_('btn_start_ocr_count', { count: toStart }))
           .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
           .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
     }
@@ -1526,7 +2059,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   // Fixed Footer: Status Navigation
   card.setFixedFooter(CardService.newFixedFooter()
     .setPrimaryButton(CardService.newTextButton()
-      .setText('View OCR status')
+      .setText(t_('btn_view_status'))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatus'))));
 
   return card.build();
@@ -1689,7 +2222,7 @@ function onOcrContinue(e) {
   var rec = reconcilePendingQueue_(allItems, { recoveryOnly: !allItems.length });
   if (!rec.hadPending) {
     return CardService.newActionResponseBuilder()
-      .setNotification(CardService.newNotification().setText('No pending permission requests.'))
+      .setNotification(CardService.newNotification().setText(t_('notice_no_pending')))
       .setNavigation(CardService.newNavigation().updateCard(renderCurrentCard_(allItems, [], {}, [])))
       .build();
   }
@@ -1723,7 +2256,7 @@ function onOcrCancelQueue(e) {
   var card = items.length ? onDriveItemsSelected(e) : buildHomepageCard_();
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().updateCard(card))
-    .setNotification(CardService.newNotification().setText('Pending permission queue cleared.'))
+    .setNotification(CardService.newNotification().setText(t_('notice_pending_cleared')))
     .build();
 }
 
@@ -1757,32 +2290,32 @@ function buildRecoveryButton_(job) {
   var origAction = String(job.action || 'replace');
   if (isFlattenRecoverableError_(code)) {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Flatten and re-OCR ' + shortTitle)
+    return CardService.newTextButton().setText(t_('btn_recover_flatten', { title: shortTitle }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
   }
   if (code === 'no_parents') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Start OCR ' + shortTitle)
+    return CardService.newTextButton().setText(t_('btn_recover_start', { title: shortTitle }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'replace', origAction: origAction }));
   }
   if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Retry ' + shortTitle)
+    return CardService.newTextButton().setText(t_('btn_recover_retry', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: origAction, origAction: origAction }));
   }
   if (code === 'drive_not_found') {
     if (!job.fileId) return null;
-    return CardService.newTextButton().setText('Grant access to ' + shortTitle)
+    return CardService.newTextButton().setText(t_('btn_recover_grant', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'grant', origAction: origAction }));
   }
   if (code === 'drive_auth') {
-    return CardService.newTextButton().setText('Re-authorize for ' + shortTitle)
+    return CardService.newTextButton().setText(t_('btn_recover_reauth', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId || ''), title: title, action: 'reauthorize', origAction: origAction }));
   }
@@ -1806,23 +2339,24 @@ function cacheTerminalJob_(job, st) {
 function formatActiveJobHtml_(job, st) {
   var lines = ['<b>' + escapeHtml_(job.title || 'PDF') + '</b>'];
   if (!st) {
-    lines.push('Status pending refresh');
+    lines.push(t_('status_pending_refresh'));
     return lines.join('<br>');
   }
   if (st.status === 'queued') {
-    var actionLabel = OCR_ACTION_LABELS[st.action || job.action] || 'OCR';
-    var q = ['Queued', actionLabel];
-    if (st.queue_pos) q.push('position ' + st.queue_pos);
+    var actionLabel = getActionLabel_(st.action || job.action);
+    var q = [t_('status_queued'), actionLabel];
+    if (st.queue_pos) q.push(t_('status_queue_pos', { pos: st.queue_pos }));
     if (st.age_s !== undefined) q.push(formatDuration_(st.age_s));
     lines.push(q.join(' \u00b7 '));
     return lines.join('<br>');
   }
   if (st.status === 'running') {
-    var stageLabel = OCR_STAGES[st.stage] || 'Processing';
+    var stages = msg_().stages || {};
+    var stageLabel = stages[st.stage] || t_('status_processing');
     if (st.stage === 'ocr' && st.pages_total > 0) {
       var done = st.pages_done || 0;
       var pct = Math.min(100, Math.round((done * 100) / st.pages_total));
-      var progress = 'OCR page ' + done + ' of ' + st.pages_total + ' (' + pct + '%)';
+      var progress = t_('status_ocr_progress', { done: done, total: st.pages_total, pct: pct });
       if (st.run_s !== undefined) progress += ' \u00b7 ' + formatDuration_(st.run_s);
       lines.push(progress);
     } else {
@@ -1832,7 +2366,7 @@ function formatActiveJobHtml_(job, st) {
     }
     return lines.join('<br>');
   }
-  lines.push(escapeHtml_(st.status || 'Processing'));
+  lines.push(escapeHtml_(st.status || t_('status_processing')));
   return lines.join('<br>');
 }
 
@@ -1842,24 +2376,25 @@ function formatRecentJobHtml_(job) {
   var timeSuffix = relTime ? ' \u00b7 ' + relTime : '';
   if (job.status === 'done') {
     var action = job.action || 'replace';
-    var doneLabel = OCR_DONE[action] || 'Done';
+    var doneLabels = msg_().done || {};
+    var doneLabel = doneLabels[action] || t_('status_done_fallback');
     var meta = [];
-    if (job.pages) meta.push(job.pages + (job.pages === 1 ? ' page' : ' pages'));
+    if (job.pages) meta.push(plural_(job.pages, 'meta_page_one', 'meta_page_other'));
     if (job.run_s !== undefined) meta.push(formatDuration_(job.run_s));
     if (action === 'replace') {
-      if (job.rotated) meta.push('rotated ' + job.rotated + '\u00b0');
-      if (job.split) meta.push(job.split + (job.split === 1 ? ' page split' : ' pages split'));
-      if (job.upgraded) meta.push(job.upgraded + (job.upgraded === 1 ? ' page improved' : ' pages improved'));
+      if (job.rotated) meta.push(t_('meta_rotated', { deg: job.rotated }));
+      if (job.split) meta.push(plural_(job.split, 'meta_split_one', 'meta_split_other'));
+      if (job.upgraded) meta.push(plural_(job.upgraded, 'meta_improved_one', 'meta_improved_other'));
     }
     lines.push(escapeHtml_(doneLabel) + timeSuffix);
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
   } else if (job.status === 'error') {
     var errInfo = formatJobError_(job.error, job.error_details);
-    lines.push('Failed: ' + escapeHtml_(errInfo.title) + timeSuffix);
+    lines.push(t_('status_failed_prefix', { title: escapeHtml_(errInfo.title) }) + timeSuffix);
     lines.push(escapeHtml_(errInfo.detail));
   } else if (job.status === 'expired') {
-    lines.push('Expired' + timeSuffix);
-    lines.push('Server status expired after 1 hour or a server restart. The file in Drive may already be updated.');
+    lines.push(t_('status_expired') + timeSuffix);
+    lines.push(t_('status_expired_detail'));
   }
   return lines.join('<br>');
 }
@@ -1882,7 +2417,7 @@ function buildStatusCard_(notice, opts) {
   });
 
   var card = CardService.newCardBuilder()
-    .setHeader(CardService.newCardHeader().setTitle('OCR status').setSubtitle('Version ' + OCR_VERSION));
+    .setHeader(CardService.newCardHeader().setTitle(t_('status_title')).setSubtitle(t_('card_subtitle', { version: OCR_VERSION })));
 
   if (notice) {
     card.addSection(CardService.newCardSection()
@@ -1892,7 +2427,7 @@ function buildStatusCard_(notice, opts) {
   if (banner) {
     var bannerSection = CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(banner) + '</b>'))
-      .addWidget(CardService.newTextButton().setText('Refresh')
+      .addWidget(CardService.newTextButton().setText(t_('btn_refresh'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
     card.addSection(bannerSection);
   }
@@ -1900,22 +2435,22 @@ function buildStatusCard_(notice, opts) {
   if (!jobs.length) {
     card.addSection(CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText(
-        '<b>No OCR jobs yet.</b><br>' +
-        '1. Select a scanned PDF in Google Drive.<br>' +
-        '2. Click <b>Start OCR</b> in the side panel.<br>' +
-        '3. Return here to track progress and open finished files.'
+        '<b>' + t_('status_empty_title') + '</b><br>' +
+        t_('status_empty_step1') + '<br>' +
+        t_('status_empty_step2') + '<br>' +
+        t_('status_empty_step3')
       )));
   } else {
     if (activeJobs.length) {
-      var activeSection = CardService.newCardSection().setHeader('Active jobs');
+      var activeSection = CardService.newCardSection().setHeader(t_('section_active_jobs'));
       activeJobs.forEach(function (j) {
         activeSection.addWidget(CardService.newTextParagraph().setText(formatActiveJobHtml_(j, liveStates[j.jobId])));
       });
-      activeSection.addWidget(CardService.newTextParagraph().setText('Status updates when you click Refresh.'));
+      activeSection.addWidget(CardService.newTextParagraph().setText(t_('active_jobs_refresh_hint')));
       card.addSection(activeSection);
     }
     if (recentJobs.length) {
-      var recentSection = CardService.newCardSection().setHeader('Recent jobs');
+      var recentSection = CardService.newCardSection().setHeader(t_('section_recent_jobs'));
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
@@ -1925,16 +2460,16 @@ function buildStatusCard_(notice, opts) {
             if (recoverBtn) recentSection.addWidget(recoverBtn);
           }
         } else if (j.result_id && j.status === 'done') {
-          recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
+          recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.title) }))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
         } else if (j.status === 'expired' && j.fileId) {
           var expTitle = String(j.title || 'PDF');
           var expShortTitle = formatButtonFileName_(j.title);
           var expOrigAction = String(j.action || 'replace');
-          recentSection.addWidget(CardService.newTextButton().setText('Open ' + expShortTitle)
+          recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: expShortTitle }))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.fileId) + '/view')));
           if (canRecoverRecentJob_(j, latestJobs, activeFiles, expOrigAction)) {
-            recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
+            recentSection.addWidget(CardService.newTextButton().setText(t_('btn_recover_retry', { title: expShortTitle }))
               .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
                 .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
           }
@@ -1946,10 +2481,10 @@ function buildStatusCard_(notice, opts) {
 
   if (jobs.length) {
     var footer = CardService.newFixedFooter()
-      .setPrimaryButton(CardService.newTextButton().setText('Refresh')
+      .setPrimaryButton(CardService.newTextButton().setText(t_('btn_refresh'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
     if (recentJobs.length) {
-      footer.setSecondaryButton(CardService.newTextButton().setText('Clear finished')
+      footer.setSecondaryButton(CardService.newTextButton().setText(t_('btn_clear_finished'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrClearFinished')));
     }
     card.setFixedFooter(footer);
@@ -1969,7 +2504,7 @@ function onOcrRecover(e) {
   }
   if (action === 'grant') {
     if (!fileId) {
-      return notify_('Select the PDF in Drive and click Start OCR to grant access.');
+      return notify_(t_('notice_grant_in_drive'));
     }
     var origAction = p.origAction || 'replace';
     savePending_([{ id: fileId, title: String(title || 'PDF').slice(0, MAX_TITLE_LEN), source: 'recovery' }], origAction);
@@ -1978,7 +2513,7 @@ function onOcrRecover(e) {
       .build();
   }
   if (!fileId) {
-    return notify_('Select the PDF in Drive to run this action.');
+    return notify_(t_('notice_select_in_drive'));
   }
   var jobs = loadJobs_();
   var activeFiles = activeFileActions_(jobs);
