@@ -15,7 +15,7 @@ shopt -s nullglob
 
 py_files=(server/*.py scripts/*.py)
 sh_files=(deploy/*.sh scripts/*.sh .githooks/pre-commit)
-mjs_files=(web/*.mjs)
+js_files=(web/*.mjs addon/test_addon.js)
 
 ruff check .
 
@@ -29,6 +29,8 @@ for f in "${sh_files[@]}"; do
   bash -n "$f"
 done
 
-for f in "${mjs_files[@]}"; do
+python3 -m json.tool addon/appsscript.json > /dev/null
+
+for f in "${js_files[@]}"; do
   node --check "$f"
 done

@@ -45,7 +45,7 @@ ruff check .
 python3 -m py_compile server/*.py scripts/*.py
 for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
 python3 -m json.tool addon/appsscript.json > /dev/null
-for f in web/*.mjs; do node --check "$f"; done
+for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
 ```
 
 Notes:
