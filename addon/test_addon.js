@@ -1525,7 +1525,7 @@ test('Server unreachable during Drive card load shows warning with Refresh statu
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'OCR in progress');
 
-  const actionsSection = card.sections[3];
+  const actionsSection = card.sections[2];
   const revertBtn = actionsSection.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
   assert.ok(revertBtn, 'Revert OCR should be unlocked via Drive metadata fallback');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
@@ -2044,7 +2044,7 @@ test('toFlatten count gates Advanced options and excludes active-flatten, active
   assert.equal(queuedAdv.widgets.find((w) => w.type === 'TextButton').text, 'Flatten and re-OCR (new copy) (2)');
 });
 
-test('OCR language section renders above Start OCR when toStart > 0 or toFlatten > 0 and hides when both are zero', () => {
+test('OCR language section renders above Primary Actions only for Start OCR or promoted flatten, moves into Advanced options for revertible-only, and hides when both are zero', () => {
   const h = createHarness({
     initialProps: {
       OCR_LANG: 'ara+heb',
@@ -2084,14 +2084,21 @@ test('OCR language section renders above Start OCR when toStart > 0 or toFlatten
     },
   });
 
-  // 1. Revertible-only PDF (toStart === 0, toFlatten === 1) still renders language section above Primary Actions
+  // 1. Revertible-only PDF (toStart === 0, toFlatten === 1) renders Revert OCR immediately and places OCR languages inside collapsed Advanced options
   const revCard = h.ctx.onDriveItemsSelected({
     drive: { selectedItems: [pdfItem('f_rev', 'Done.pdf', true)] },
   });
   const langIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'SelectionInput'));
   const actionsIdx = revCard.sections.findIndex((s) => s.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert'));
-  assert.equal(langIdx, 1);
-  assert.equal(actionsIdx, 2);
+  const advIdx = revCard.sections.findIndex((s) => s.header === 'Advanced options');
+  assert.equal(actionsIdx, 1);
+  assert.equal(advIdx, 2);
+  assert.equal(langIdx, advIdx, 'OCR languages should be inside Advanced options for revertible-only selection');
+  assert.equal(revCard.sections[advIdx].collapsible, true);
+  assert.equal(revCard.sections[advIdx].numUncollapsibleWidgets, 0);
+  const advLangWidgetIdx = revCard.sections[advIdx].widgets.findIndex((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  const advFlattenWidgetIdx = revCard.sections[advIdx].widgets.findIndex((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(advLangWidgetIdx >= 0 && advFlattenWidgetIdx > advLangWidgetIdx, 'OCR languages should appear above Flatten button inside Advanced options');
 
   // 2. Revertible PDF with active flatten (toStart === 0, toFlatten === 0) hides language section and Advanced options
   const revFlatCard = h.ctx.onDriveItemsSelected({
@@ -2681,6 +2688,155 @@ test('Unselected recovery grant auto-starts on homepage, keeps denied recovery i
   assert.equal(loaded.entries.length, 2);
   assert.equal(loaded.entries[0].id, 'legacy_1');
   assert.equal(loaded.entries[0].source, 'selection');
+});
+
+test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-starts on grant, and handles denied grant', () => {
+  // 1. Multi-file selection queue continued from homepage: promotes first PDF, auto-starts on grant, preserves later PDFs
+  const h = createHarness({
+    driveFiles: {
+      sel_1: {
+        id: 'sel_1',
+        name: 'First_Scan.pdf',
+        mimeType: 'application/pdf',
+        md5Checksum: 'm1',
+        appProperties: {},
+      },
+      sel_2: {
+        id: 'sel_2',
+        name: 'Second_Scan.pdf',
+        mimeType: 'application/pdf',
+        md5Checksum: 'm2',
+        appProperties: {},
+      },
+    },
+  });
+  const startRes = h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('sel_1', 'First_Scan.pdf', false),
+        pdfItem('sel_2', 'Second_Scan.pdf', false),
+      ],
+    },
+  });
+  assert.equal(startRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(startRes.requestedFileScopes, ['sel_1']);
+
+  // User returns to homepage with empty selection; both selection entries remain queued without Drive v3 lookups
+  const homeBefore = h.ctx.onHomepage();
+  assert.equal(homeBefore.length, 1);
+  assert.equal(
+    h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length,
+    0,
+    'selection-only queue should not query Drive v3 on homepage before continue'
+  );
+  const homeContBtn = homeBefore[0].sections[0].widgets.find(
+    (w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'
+  );
+  assert.ok(homeContBtn, 'expected Grant access to next PDF button on homepage');
+  assert.match(homeContBtn.text, /\(2 left\)/);
+
+  // User clicks Grant access to next PDF from homepage (empty selection)
+  const contRes1 = h.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(contRes1.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(contRes1.requestedFileScopes, ['sel_1']);
+
+  const promotedPending = JSON.parse(h.propsStore.OCR_PENDING);
+  assert.deepEqual(promotedPending.entries, [
+    { id: 'sel_1', title: 'First_Scan.pdf', source: 'recovery' },
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'selection' },
+  ]);
+
+  // User grants access to sel_1 -> onHomepage verifies and auto-starts sel_1 while preserving sel_2 without querying sel_2
+  const homeAfterFirst = h.ctx.onHomepage();
+  const driveLookupsAfterFirst = h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(driveLookupsAfterFirst.length, 1, 'should only query Drive v3 for promoted sel_1');
+  assert.ok(driveLookupsAfterFirst[0].url.includes('/sel_1?'));
+  const postBatches1 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches1.length, 1);
+  assert.equal(JSON.parse(postBatches1[0].params.payload).items[0].fileId, 'sel_1');
+  assert.ok(
+    homeAfterFirst[0].sections[0].widgets.some(
+      (w) => w.type === 'TextParagraph' && w.text.includes('OCR started: First_Scan.pdf')
+    )
+  );
+  const contBtnAfterFirst = homeAfterFirst[0].sections[0].widgets.find(
+    (w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'
+  );
+  assert.ok(contBtnAfterFirst, 'expected remaining queue button for sel_2');
+  assert.match(contBtnAfterFirst.text, /\(1 left\)/);
+  assert.deepEqual(JSON.parse(h.propsStore.OCR_PENDING).entries, [
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'selection' },
+  ]);
+
+  // Clicking Grant access on homepage promotes sel_2 and subsequent grant auto-starts it and clears queue
+  const contRes2 = h.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(contRes2.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(contRes2.requestedFileScopes, ['sel_2']);
+  assert.deepEqual(JSON.parse(h.propsStore.OCR_PENDING).entries, [
+    { id: 'sel_2', title: 'Second_Scan.pdf', source: 'recovery' },
+  ]);
+
+  const homeAfterSecond = h.ctx.onHomepage();
+  const postBatches2 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(postBatches2.length, 2);
+  assert.equal(JSON.parse(postBatches2[1].params.payload).items[0].fileId, 'sel_2');
+  assert.equal(h.propsStore.OCR_PENDING, undefined, 'queue should be cleared after last PDF starts');
+  assert.ok(
+    homeAfterSecond[0].sections[0].widgets.some(
+      (w) => w.type === 'TextParagraph' && w.text.includes('OCR started: Second_Scan.pdf')
+    )
+  );
+  assert.equal(
+    homeAfterSecond[0].sections[0].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue'),
+    undefined
+  );
+
+  // 2. Denied grant (HTTP 404 from Drive v3) keeps promoted entry queued with retry notice and preserves later selection entries
+  const hDenied = createHarness();
+  hDenied.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('den_1', 'Denied_First.pdf', false),
+        pdfItem('den_2', 'Queued_Second.pdf', false),
+      ],
+    },
+  });
+  const deniedCont1 = hDenied.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(deniedCont1.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(deniedCont1.requestedFileScopes, ['den_1']);
+
+  const homeDenied = hDenied.ctx.onHomepage();
+  const driveLookupsDenied = hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(driveLookupsDenied.length, 1, 'should only query Drive v3 for promoted den_1');
+  assert.ok(driveLookupsDenied[0].url.includes('/den_1?'));
+  assert.ok(
+    homeDenied[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && /not granted yet/i.test(w.text)),
+    'expected denied-grant retry guidance on homepage'
+  );
+  assert.deepEqual(JSON.parse(hDenied.propsStore.OCR_PENDING).entries, [
+    { id: 'den_1', title: 'Denied_First.pdf', source: 'recovery' },
+    { id: 'den_2', title: 'Queued_Second.pdf', source: 'selection' },
+  ]);
+
+  // Clicking Grant access again retries den_1 without dropping den_2
+  const retryRes = hDenied.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(retryRes.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(retryRes.requestedFileScopes, ['den_1']);
+
+  // 3. Reselecting a promoted PDF in Drive before granting skips Drive v3 lookup in reconcilePendingQueue_
+  const hResel = createHarness();
+  hResel.ctx.onOcrStart({
+    drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
+  });
+  hResel.ctx.onOcrContinue({ drive: { selectedItems: [] } });
+  assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].source, 'recovery');
+
+  hResel.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
+  });
+  const reselDriveCalls = hResel.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger Drive v3 lookup');
+  assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].id, 'sel_r1');
 });
 
 test('Completing or expiring the last queued PDF in onOcrContinue updates Drive card and removes stale queue buttons', () => {
@@ -4029,6 +4185,549 @@ test('buildDriveCard_ with cold health cache and failing /health sends exactly 1
   assert.equal(scriptCache.has(ctx.HEALTH_CACHE_KEY), true);
   const texts2 = allParagraphTexts(card2);
   assert.equal(texts2.some((t) => t.includes('can run at once')), false);
+});
+
+test('Retrying failed or expired recent job supersedes old entry and hides stale retry buttons', () => {
+  const now = Date.now();
+  let jobCounter = 0;
+  let serverStatus = { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 3, run_s: 4 };
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-err-1',
+          fileId: 'f-1',
+          title: 'Invoice.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'ocr_timeout',
+          startedAt: now - 10 * 60 * 1000,
+          finishedAt: now - 9 * 60 * 1000,
+        },
+        {
+          jobId: 'j-exp-2',
+          fileId: 'f-2',
+          title: 'Archive.pdf',
+          action: 'flatten',
+          status: 'expired',
+          startedAt: now - 70 * 60 * 1000,
+          finishedAt: now - 5 * 60 * 1000,
+        },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        jobCounter++;
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'j-retry-' + jobCounter }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const ids = JSON.parse(params.payload).jobIds;
+        const jobs = {};
+        ids.forEach((id) => { jobs[id] = serverStatus; });
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ jobs }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Initial status card shows Retry for both f-1 (error) and f-2 (expired)
+  const initialCard = h.ctx.buildStatusCard_();
+  const initialRecent = initialCard.sections.find((s) => s.header === 'Recent jobs');
+  const initialBtns = initialRecent.widgets.filter((w) => w.type === 'TextButton');
+  const f1RetryBtn = initialBtns.find((b) => b.text === 'Retry Invoice.pdf');
+  const f2RetryBtn = initialBtns.find((b) => b.text === 'Retry Archive.pdf');
+  assert.ok(f1RetryBtn, 'expected Retry button for f-1');
+  assert.ok(f2RetryBtn, 'expected Retry button for f-2');
+
+  // Click Retry on f-1 -> starts 1 job, marks j-err-1 superseded, hides Retry on j-err-1
+  const res1 = h.ctx.onOcrRecover({ parameters: f1RetryBtn.action.parameters });
+  assert.equal(res1.navigation.op, 'updateCard');
+  const stored1 = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(stored1.find((j) => j.jobId === 'j-err-1').superseded, true);
+  assert.ok(stored1.find((j) => j.jobId === 'j-retry-1'), 'expected new retry job appended');
+
+  const active1 = res1.navigation.card.sections.find((s) => s.header === 'Active jobs');
+  assert.ok(active1, 'expected Active jobs section');
+  assert.match(active1.widgets[0].text, /Invoice\.pdf/);
+  const recent1 = res1.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const recentBtns1 = recent1.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(recentBtns1.some((b) => b.text === 'Retry Invoice.pdf'), false, 'superseded error must hide Retry button');
+  assert.equal(recentBtns1.some((b) => b.text === 'Retry Archive.pdf'), true, 'unrelated expired job keeps Retry button');
+
+  // Click Retry on f-2 (expired) -> hides Retry on j-exp-2 while keeping Open link and history text
+  const res2 = h.ctx.onOcrRecover({ parameters: f2RetryBtn.action.parameters });
+  const stored2 = JSON.parse(h.propsStore.OCR_JOBS);
+  assert.equal(stored2.find((j) => j.jobId === 'j-exp-2').superseded, true);
+  const recent2 = res2.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const recentBtns2 = recent2.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(recentBtns2.some((b) => b.text === 'Retry Archive.pdf'), false, 'superseded expired job must hide Retry button');
+  assert.equal(recentBtns2.some((b) => b.text === 'Open Archive.pdf'), true, 'expired job retains Open link');
+
+  // Once j-retry-1 finishes, Recent jobs shows Open for completed job and keeps old error as history without Retry
+  serverStatus = { status: 'done', pages: 3, run_s: 12, result_id: 'res-f1' };
+  const doneCard = h.ctx.buildStatusCard_();
+  const doneRecent = doneCard.sections.find((s) => s.header === 'Recent jobs');
+  const doneParas = doneRecent.widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  assert.ok(doneParas.some((t) => t.includes('Invoice.pdf') && t.includes('Failed: OCR timed out')), 'older error remains readable as history');
+  const doneBtns = doneRecent.widgets.filter((w) => w.type === 'TextButton');
+  assert.ok(doneBtns.some((b) => b.text === 'Open Invoice.pdf' && b.openLink && b.openLink.url.includes('res-f1')));
+  assert.equal(doneBtns.some((b) => b.action && b.action.functionName === 'onOcrRecover'), false, 'no stale retry buttons remain');
+});
+
+test('buildStatusCard_ hides recovery buttons on non-latest records and respects active action conflict rules', () => {
+  const now = Date.now();
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        // Legacy older error (without superseded flag) followed by newer done job for same fileId
+        { jobId: 'j-old-err', fileId: 'f-done', title: 'Finished.pdf', action: 'replace', status: 'error', error: 'drive_error', startedAt: now - 50000 },
+        { jobId: 'j-new-done', fileId: 'f-done', title: 'Finished.pdf', action: 'replace', status: 'done', result_id: 'res-done', startedAt: now - 40000 },
+        // Active flatten does NOT block replace recovery, but DOES block flatten recovery
+        { jobId: 'j-act-flat', fileId: 'f-flat-ok', title: 'FlatOk.pdf', action: 'flatten', startedAt: now - 30000 },
+        { jobId: 'j-err-rep', fileId: 'f-flat-ok', title: 'FlatOk.pdf', action: 'replace', status: 'error', error: 'ocr_timeout', startedAt: now - 20000 },
+        { jobId: 'j-act-flat2', fileId: 'f-flat-blk', title: 'FlatBlock.pdf', action: 'flatten', startedAt: now - 30000 },
+        { jobId: 'j-err-flat', fileId: 'f-flat-blk', title: 'FlatBlock.pdf', action: 'replace', status: 'error', error: 'already_searchable', startedAt: now - 20000 },
+        // Active replace blocks flatten recovery
+        { jobId: 'j-act-rep', fileId: 'f-rep-blk', title: 'RepBlock.pdf', action: 'replace', startedAt: now - 30000 },
+        { jobId: 'j-err-flat2', fileId: 'f-rep-blk', title: 'RepBlock.pdf', action: 'replace', status: 'error', error: 'already_searchable', startedAt: now - 20000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        const ids = JSON.parse(params.payload).jobIds;
+        const jobs = {};
+        ids.forEach((id) => { jobs[id] = { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2 }; });
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ jobs }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  const btns = recent.widgets.filter((w) => w.type === 'TextButton');
+  const labels = btns.map((b) => b.text);
+
+  assert.ok(labels.includes('Open Finished.pdf'));
+  assert.equal(labels.includes('Retry Finished.pdf'), false, 'non-latest error must not render Retry');
+  assert.equal(labels.includes('Retry FlatOk.pdf'), true, 'active flatten does not block replace recovery');
+  assert.equal(labels.includes('Flatten and re-OCR FlatBlock.pdf'), false, 'active flatten blocks duplicate flatten recovery');
+  assert.equal(labels.includes('Flatten and re-OCR RepBlock.pdf'), false, 'active replace blocks flatten recovery');
+});
+
+test('onOcrRecover blocks duplicate submissions while conflicting job is active and allows non-conflicting replace during flatten', () => {
+  const now = Date.now();
+  const makeHarnessForActive = (activeAction) => createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-err', fileId: 'f-1', title: 'A <B>.pdf', action: activeAction, status: 'error', error: 'ocr_timeout', startedAt: now - 60000 },
+        { jobId: 'j-act', fileId: 'f-1', title: 'A <B>.pdf', action: activeAction, startedAt: now - 10000 },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({
+            jobs: { 'j-act': { status: 'running', stage: 'ocr', pages_done: 2, pages_total: 5 } },
+          }),
+        };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return {
+          getResponseCode: () => 202,
+          getContentText: () => JSON.stringify({ jobId: 'j-new' }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Active replace blocks replace, revert, and flatten
+  for (const targetAction of ['replace', 'revert', 'flatten']) {
+    const h = makeHarnessForActive('replace');
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: targetAction, origAction: 'replace' } });
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, `active replace must block ${targetAction}`);
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs/status')).length, 1, 'should sync active jobs once without duplicate status poll');
+    assert.equal(res.navigation.op, 'updateCard');
+    assert.match(res.notification.text, /OCR is already running for A <B>\.pdf/i);
+    const noticeText = res.navigation.card.sections[0].widgets[0].text;
+    assert.match(noticeText, /OCR is already running for A &lt;B&gt;\.pdf/);
+    assert.doesNotMatch(noticeText, /<font/i);
+  }
+
+  // Active revert blocks replace, revert, and flatten
+  for (const targetAction of ['replace', 'revert', 'flatten']) {
+    const h = makeHarnessForActive('revert');
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: targetAction, origAction: 'revert' } });
+    assert.equal(h.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, `active revert must block ${targetAction}`);
+    assert.match(res.notification.text, /Revert is already running/i);
+  }
+
+  // Active flatten blocks duplicate flatten, but allows replace
+  const hFlatBlock = makeHarnessForActive('flatten');
+  const resFlatBlock = hFlatBlock.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'flatten', origAction: 'flatten' } });
+  assert.equal(hFlatBlock.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, 'active flatten must block duplicate flatten');
+  assert.match(resFlatBlock.notification.text, /Flatten is already running/i);
+
+  const hFlatAllow = makeHarnessForActive('flatten');
+  const resFlatAllow = hFlatAllow.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'replace', origAction: 'replace' } });
+  assert.equal(hFlatAllow.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 1, 'active flatten must allow replace');
+  assert.equal(resFlatAllow.navigation.op, 'updateCard');
+});
+
+test('onOcrRecover succeeds after prior active job finishes, fails, or expires during syncActiveJobs_', () => {
+  const now = Date.now();
+  const terminalPayloads = [
+    { label: 'done', state: { status: 'done', pages: 2, run_s: 5, result_id: 'res-1' } },
+    { label: 'error', state: { status: 'error', error: 'drive_error' } },
+    { label: 'expired', state: { status: 'expired' } },
+  ];
+
+  for (const tc of terminalPayloads) {
+    let statusCalls = 0;
+    const h = createHarness({
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          { jobId: 'j-prev-act', fileId: 'f-1', title: 'Scan.pdf', action: 'replace', startedAt: now - 20000 },
+        ]),
+      },
+      onFetch(url, params) {
+        if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+          statusCalls++;
+          const ids = JSON.parse(params.payload).jobIds;
+          const jobs = {};
+          ids.forEach((id) => {
+            jobs[id] = id === 'j-prev-act' ? tc.state : { status: 'queued', action: 'replace', queue_pos: 1 };
+          });
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ jobs }) };
+        }
+        if (params && params.method === 'post' && url.endsWith('/jobs')) {
+          return { getResponseCode: () => 202, getContentText: () => JSON.stringify({ jobId: 'j-after-' + tc.label }) };
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    const res = h.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'Scan.pdf', action: 'replace', origAction: 'replace' } });
+    assert.ok(statusCalls >= 1, `${tc.label}: expected syncActiveJobs_ to poll /jobs/status`);
+    const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+    assert.equal(postJobs.length, 1, `${tc.label}: expected startJob_ to run after sync`);
+    assert.equal(res.navigation.op, 'updateCard');
+    assert.match(res.notification.text, /OCR started: Scan\.pdf/);
+  }
+});
+
+test('no_parents error renders Start OCR recovery button and submits replace action when clicked', () => {
+  const now = Date.now();
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j-np-no-id',
+          title: 'OrphanNoId.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'no_parents',
+          startedAt: now - 30000,
+          finishedAt: now - 20000,
+        },
+        {
+          jobId: 'j-np-1',
+          fileId: 'f-np-1',
+          title: 'SharedFile.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'no_parents',
+          startedAt: now - 15000,
+          finishedAt: now - 10000,
+        },
+      ]),
+    },
+    onFetch(url, params) {
+      if (params && params.method === 'post' && url.endsWith('/jobs')) {
+        return { getResponseCode: () => 202, getContentText: () => JSON.stringify({ jobId: 'j-np-replace' }) };
+      }
+      if (params && params.method === 'post' && url.endsWith('/jobs/status')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ jobs: { 'j-np-replace': { status: 'queued', action: 'replace' } } }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const card = h.ctx.buildStatusCard_();
+  const recent = card.sections.find((s) => s.header === 'Recent jobs');
+  const btns = recent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(btns.length, 1, 'only no_parents entry with fileId renders a recovery button');
+  assert.equal(btns[0].text, 'Start OCR SharedFile.pdf');
+  assert.equal(btns[0].style, 'FILLED');
+  assert.equal(btns[0].action.functionName, 'onOcrRecover');
+  assert.deepEqual(Object.assign({}, btns[0].action.parameters), {
+    fileId: 'f-np-1',
+    title: 'SharedFile.pdf',
+    action: 'replace',
+    origAction: 'flatten',
+  });
+
+  // Clicking Start OCR submits a replace job and supersedes the no_parents failure
+  const res = h.ctx.onOcrRecover({ parameters: btns[0].action.parameters });
+  assert.equal(res.navigation.op, 'updateCard');
+  const postJobs = h.fetchCalls.filter((c) => c.url.endsWith('/jobs'));
+  assert.equal(postJobs.length, 1);
+  const sent = JSON.parse(postJobs[0].params.payload);
+  assert.equal(sent.fileId, 'f-np-1');
+  assert.equal(sent.action, 'replace');
+
+  const updatedRecent = res.navigation.card.sections.find((s) => s.header === 'Recent jobs');
+  const updatedBtns = updatedRecent.widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(updatedBtns.length, 0, 'superseded no_parents entry hides Start OCR button');
+});
+
+test('onOcrRecover grant and reauthorize flows remain unaffected when no job is running', () => {
+  const h = createHarness();
+  const reauthRes = h.ctx.onOcrRecover({ parameters: { fileId: 'f-auth', title: 'Auth.pdf', action: 'reauthorize', origAction: 'replace' } });
+  assert.equal(reauthRes.navigation.op, 'pushCard');
+  assert.equal(h.fetchCalls.length, 0);
+
+  const grantRes = h.ctx.onOcrRecover({ parameters: { fileId: 'f-grant', title: 'Grant.pdf', action: 'grant', origAction: 'replace' } });
+  assert.deepEqual(grantRes.requestedFileScopes, ['f-grant']);
+  assert.equal(h.fetchCalls.length, 0);
+});
+
+
+test('Revertible-only PDF places Revert OCR directly under summary and puts OCR languages + Flatten inside collapsed Advanced options', () => {
+  const h = createHarness({
+    initialProps: { OCR_LANG: 'por+eng' },
+    driveFiles: {
+      f_rev: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+    },
+  });
+  const sel = [pdfItem('f_rev', 'Already_OCR.pdf', true)];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  assert.equal(card.sections.length, 3);
+  assert.equal(card.sections[0].header, 'Selected files (1)');
+  assert.equal(card.sections[0].widgets[0].text, '1 revertible.');
+
+  // Section 1: Primary Actions directly below summary (no OCR languages section above Revert OCR)
+  const actions = card.sections[1];
+  assert.equal(actions.widgets.find((w) => w.type === 'SelectionInput'), undefined);
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.ok(revertBtn, 'expected Revert OCR button in Primary Actions');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(revertBtn.style, 'TEXT');
+
+  // Section 2: Collapsed Advanced options containing OCR languages above Flatten and re-OCR
+  const advanced = card.sections[2];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.equal(advanced.collapsible, true);
+  assert.equal(advanced.numUncollapsibleWidgets, 0);
+  const langIdx = advanced.widgets.findIndex((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  const flattenIdx = advanced.widgets.findIndex((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(langIdx >= 0, 'expected ocr_lang checkbox group inside Advanced options');
+  assert.ok(flattenIdx > langIdx, 'expected Flatten button below OCR languages inside Advanced options');
+  assert.equal(advanced.widgets[langIdx].action.functionName, 'onOcrLangChange');
+  assert.equal(advanced.widgets[flattenIdx].text, 'Flatten and re-OCR (new copy) (1)');
+  assert.equal(advanced.widgets[flattenIdx].style, 'TEXT');
+
+  // Changing OCR languages from Advanced options saves PROP_LANG and applies to onOcrFlatten
+  const changeRes = h.ctx.onOcrLangChange({
+    drive: { selectedItems: sel },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['ara', 'eng'] } } } },
+  });
+  assert.equal(h.propsStore.OCR_LANG, 'ara+eng');
+  assert.equal(changeRes.notification.text, 'OCR languages saved: Arabic, English.');
+
+  h.fetchCalls.length = 0;
+  const flatRes = h.ctx.onOcrFlatten({
+    drive: { selectedItems: sel },
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['ara', 'eng'] } } } },
+  });
+  assert.equal(flatRes.notification.text, 'Started Flatten for 1 PDF.');
+  const batchCall = h.fetchCalls.find((c) => c.url.endsWith('/jobs/batch'));
+  assert.ok(batchCall, 'expected /jobs/batch request for flatten');
+  const payload = JSON.parse(batchCall.params.payload);
+  assert.equal(payload.items[0].action, 'flatten');
+  assert.equal(payload.items[0].lang, 'ara+eng');
+});
+
+test('Single PDF failing with already_searchable or overlay_unavailable promotes FILLED Flatten and demotes Start OCR to Advanced options', () => {
+  for (const errCode of ['already_searchable', 'overlay_unavailable']) {
+    const h = createHarness({
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          {
+            jobId: 'j_fail_' + errCode,
+            fileId: 'f1',
+            title: 'Searchable.pdf',
+            action: 'replace',
+            status: 'error',
+            error: errCode,
+          },
+        ]),
+      },
+    });
+    const sel = [pdfItem('f1', 'Searchable.pdf', true)];
+    const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+    assert.equal(card.sections.length, 4, `expected 4 sections for ${errCode}`);
+
+    // Section 0: Summary prints needs flatten, never 1 PDF ready.
+    const summary = card.sections[0];
+    assert.equal(summary.widgets[0].text, '1 needs flatten.');
+    assert.doesNotMatch(summary.widgets[0].text, /ready/i);
+
+    // Section 1: OCR languages above Primary Actions
+    const langSection = card.sections[1];
+    assert.ok(langSection.widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+    // Section 2: Primary Actions promotes Flatten and re-OCR as FILLED, omits Start OCR
+    const actions = card.sections[2];
+    const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+    assert.ok(flattenBtn, `expected promoted Flatten button for ${errCode}`);
+    assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (1)');
+    assert.equal(flattenBtn.style, 'FILLED');
+    assert.equal(
+      actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart'),
+      undefined,
+      'Start OCR should be demoted out of Primary Actions when no fresh PDFs exist'
+    );
+
+    // Section 3: Collapsed Advanced options contains demoted TEXT Start OCR (1) and no duplicate language selector
+    const advanced = card.sections[3];
+    assert.equal(advanced.header, 'Advanced options');
+    assert.equal(advanced.collapsible, true);
+    assert.equal(advanced.numUncollapsibleWidgets, 0);
+    assert.equal(advanced.widgets.find((w) => w.type === 'SelectionInput'), undefined, 'must not duplicate ocr_lang widget');
+    const startBtn = advanced.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+    assert.ok(startBtn, `expected demoted Start OCR button in Advanced options for ${errCode}`);
+    assert.equal(startBtn.text, 'Start OCR (1)');
+    assert.equal(startBtn.style, 'TEXT');
+
+    // Demoted Start OCR still executes cleanly via runAction_ (e.g. after external edit)
+    const retryRes = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+    assert.equal(retryRes.notification.text, 'Started OCR for 1 PDF.');
+  }
+});
+
+test('Mixed fresh PDF and already_searchable PDF surfaces both Start OCR and Flatten in Primary Actions with OCR languages above', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_search',
+          fileId: 'f_search',
+          title: 'HasText.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'already_searchable',
+        },
+      ]),
+    },
+  });
+  const sel = [
+    pdfItem('f_fresh', 'Fresh.pdf', true),
+    pdfItem('f_search', 'HasText.pdf', true),
+  ];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  // 3 sections: Summary, OCR Languages, Primary Actions (no Advanced options needed)
+  assert.equal(card.sections.length, 3);
+  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready, 1 needs flatten.');
+  assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+  const actions = card.sections[2];
+  const startBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  assert.ok(startBtn && flattenBtn, 'expected both Start OCR and Flatten in Primary Actions');
+  assert.equal(startBtn.text, 'Start OCR (2)');
+  assert.equal(startBtn.style, 'FILLED');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.style, 'TEXT');
+  assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined);
+});
+
+test('Mixed revertible PDF and overlay_unavailable PDF promotes FILLED Flatten alongside Revert OCR and demotes Start OCR', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_ov',
+          fileId: 'f_ov',
+          title: 'LockedOverlay.pdf',
+          action: 'replace',
+          status: 'error',
+          error: 'overlay_unavailable',
+        },
+      ]),
+    },
+    driveFiles: {
+      f_rev: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+    },
+  });
+  const sel = [
+    pdfItem('f_rev', 'Done.pdf', true),
+    pdfItem('f_ov', 'LockedOverlay.pdf', true),
+  ];
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+
+  assert.equal(card.sections.length, 4);
+  assert.equal(card.sections[0].widgets[0].text, '1 needs flatten, 1 revertible.');
+  assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
+
+  const actions = card.sections[2];
+  const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
+  const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
+  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.style, 'FILLED');
+  assert.equal(revertBtn.text, 'Revert OCR (1)');
+  assert.equal(revertBtn.style, 'TEXT');
+
+  const advanced = card.sections[3];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.equal(advanced.widgets.find((w) => w.type === 'SelectionInput'), undefined);
+  const startBtn = advanced.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.text, 'Start OCR (1)');
+  assert.equal(startBtn.style, 'TEXT');
+});
+
+test('Non-replace failed jobs and isFlattenRecoverableError_ do not misclassify non-recoverable errors', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        {
+          jobId: 'j_flat_err',
+          fileId: 'f1',
+          title: 'FlatFail.pdf',
+          action: 'flatten',
+          status: 'error',
+          error: 'overlay_unavailable',
+        },
+      ]),
+    },
+  });
+  assert.equal(h.ctx.isFlattenRecoverableError_('already_searchable'), true);
+  assert.equal(h.ctx.isFlattenRecoverableError_('overlay_unavailable'), true);
+  assert.equal(h.ctx.isFlattenRecoverableError_('invalid_pdf'), false);
+
+  const card = h.ctx.onDriveItemsSelected({
+    drive: { selectedItems: [pdfItem('f1', 'FlatFail.pdf', true)] },
+  });
+  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready.');
+  const startBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtn.style, 'FILLED');
+  const advanced = card.sections[3];
+  assert.equal(advanced.header, 'Advanced options');
+  assert.ok(advanced.widgets.some((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten'));
 });
 
 
