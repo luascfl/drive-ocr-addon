@@ -79,7 +79,7 @@
 <ul>
   <li>This project is in a <strong>testing phase</strong>: it has not been verified by Google yet, so Google shows an "unverified app" warning.</li>
   <li>Each user can run at most 2 jobs at once and 30 per day. The server is small: a 51-page PDF takes about 13 minutes.</li>
-  <li>PDFs up to 50 MB and 60 pages.</li>
+  <li>PDFs up to 50 MB and 60 pages on the default deployment (<code>OCR_MAX_PAGES=60</code> in <code>deploy/setup.sh</code>; running <code>server/ocr_server.py</code> directly defaults to 100 pages).</li>
 </ul>
 
 <h2>Privacy</h2>
@@ -108,7 +108,7 @@
 <ul>
   <li>Este projeto está em <strong>fase de testes</strong>: ele ainda não foi verificado pelo Google, portanto o Google exibe um aviso de "app não verificado".</li>
   <li>Cada usuário pode executar no máximo 2 tarefas ao mesmo tempo e 30 por dia. O servidor é pequeno: um PDF de 51 páginas leva cerca de 13 minutos.</li>
-  <li>PDFs de até 50 MB e 60 páginas.</li>
+  <li>PDFs de até 50 MB e 60 páginas na implantação padrão (<code>OCR_MAX_PAGES=60</code> em <code>deploy/setup.sh</code>; executar <code>server/ocr_server.py</code> diretamente usa 100 páginas por padrão).</li>
 </ul>
 
 <h2>Privacidade</h2>

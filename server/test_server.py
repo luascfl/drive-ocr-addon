@@ -196,14 +196,38 @@ def _ensure_worker():
         _WORKER_STARTED = True
 
 
-ensure_worker = _ensure_worker
+class _ServerHarnessTestCase(unittest.TestCase):
+    """Shared local FakeGoogle + S.Handler integration test harness."""
 
+    GOOGLE_HANDLER: ClassVar[type[BaseHTTPRequestHandler]] = FakeGoogle
+    SERVER_FACTORY: ClassVar[type[ThreadingHTTPServer]] = ThreadingHTTPServer
+    SERVER_KWARGS: ClassVar[dict[str, object]] = {}
+    START_WORKER: ClassVar[bool] = False
+    USE_TEMP_DIR: ClassVar[bool] = False
+    _BASE_SAVED_ATTRS: ClassVar[tuple[str, ...]] = (
+        "TOKEN",
+        "ALLOWED_AUD",
+        "TOKENINFO",
+        "DRIVE_API",
+        "DRIVE_UPLOAD",
+        "log",
+        "USER_ACTIVE_MAX",
+        "USER_DAILY_MAX",
+    )
+    EXTRA_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
+    RESET_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
+    DEFAULT_FILE_NAME: ClassVar[str] = "Relatorio.pdf"
+    DEFAULT_FILE_PARENTS: ClassVar[tuple[str, ...]] = ("PASTA_1",)
+    DEFAULT_FILE_DATA: ClassVar[bytes] = b"%PDF-1.4\n%fake\n"
+    DEFAULT_SUBMIT_EXTRA: ClassVar[dict[str, object]] = {}
+    DEFAULT_WAIT_TIMEOUT: ClassVar[float] = 15
+    DEFAULT_WAIT_INTERVAL: ClassVar[float] = 0.05
 
-@unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
-class JobFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+        saved_names = dict.fromkeys((*cls._BASE_SAVED_ATTRS, *cls.EXTRA_SAVED_ATTRS))
+        cls._saved = {name: getattr(S, name) for name in saved_names}
+        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), cls.GOOGLE_HANDLER)
         threading.Thread(target=cls.google.serve_forever, daemon=True).start()
         port = cls.google.server_port
         S.TOKEN = SERVICE_TOKEN
@@ -211,55 +235,116 @@ class JobFlow(unittest.TestCase):
         S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
         S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
         S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        S.INSTALLED_LANGS = None
         cls.logs = []
         S.log = lambda **kw: cls.logs.append(kw)
-        _ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+        if cls.START_WORKER:
+            _ensure_worker()
+        cls.srv = cls.SERVER_FACTORY(("127.0.0.1", 0), S.Handler, **cls.SERVER_KWARGS)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.tmp = tempfile.mkdtemp()
-        cls.pdf = os.path.join(cls.tmp, "a.pdf")
-        synthetic_pdf(cls.pdf)
-        with open(cls.pdf, "rb") as f:
-            cls.pdf_bytes = f.read()
+        if cls.USE_TEMP_DIR:
+            cls.tmp = tempfile.mkdtemp()
 
     @classmethod
     def tearDownClass(cls):
-        cls.google.shutdown()
         cls.srv.shutdown()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        cls.srv.server_close()
+        cls.google.shutdown()
+        cls.google.server_close()
+        for name, value in cls._saved.items():
+            setattr(S, name, value)
+        if cls.USE_TEMP_DIR and hasattr(cls, "tmp"):
+            shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
+        FakeGoogle.files = {}
+        FakeGoogle.uploads = []
+        FakeGoogle.gate = None
+        FakeGoogle.after_download = None
         FakeGoogle.pins = []
         FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.IDENT_NEG_CACHE.clear()
+        FakeGoogle.multipart_requests = []
+        FakeGoogle.next_status = None
+        with S.JOBS_LOCK:
+            S.JOBS.clear()
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+            S.USER_JOBS.clear()
         S.IP_LIMITER.clear()
-        S.USER_JOBS.clear()
         S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        for name in self.RESET_SAVED_ATTRS:
+            setattr(S, name, self._saved[name])
         self.logs.clear()
 
-    def add(self, fid, data=None, **meta):
-        data = self.pdf_bytes if data is None else data
-        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_ORIGINAL_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
+    def tearDown(self):
+        if FakeGoogle.gate:
+            FakeGoogle.gate.set()
+            FakeGoogle.gate = None
+        for name in self.RESET_SAVED_ATTRS:
+            setattr(S, name, self._saved[name])
 
-    def wait(self, jid, token, timeout=60):
+    def _default_file_data(self):
+        return self.DEFAULT_FILE_DATA
+
+    def add(self, fid, data=None, *, head="rev1", revisions=None, props=None, pinned=None, **meta):
+        if data is None:
+            data = self._default_file_data()
+        m = {
+            "id": fid,
+            "name": self.DEFAULT_FILE_NAME,
+            "mimeType": "application/pdf",
+            "parents": list(self.DEFAULT_FILE_PARENTS),
+            "size": str(len(data)),
+        }
+        m.update(meta)
+        FakeGoogle.files[fid] = {
+            "meta": m,
+            "data": data,
+            "revisions": dict(revisions) if revisions is not None else {head: data},
+            "head": head,
+            "pinned": set(pinned) if pinned is not None else set(),
+            "props": dict(props) if props is not None else {},
+        }
+        return FakeGoogle.files[fid]
+
+    def submit(self, token, fid="ARQUIVO_0001", **extra):
+        payload = {"fileId": fid, **self.DEFAULT_SUBMIT_EXTRA, **extra}
+        return call(self.base, "POST", "/jobs", payload, token=token)
+
+    def wait(self, jid, token, timeout=None, interval=None):
+        timeout = self.DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+        interval = self.DEFAULT_WAIT_INTERVAL if interval is None else interval
         end = time.time() + timeout
         while time.time() < end:
             code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
             self.assertEqual(code, 200)
             if st["status"] in ("done", "error"):
                 return st
-            time.sleep(0.3)
-        self.fail("job did not finish")
+            time.sleep(interval)
+        self.fail(f"job {jid} did not finish in {timeout}s")
 
-    def submit(self, token, fid="ARQUIVO_0001", **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
+
+@unittest.skipUnless(HAVE_TOOLS, "tesseract, poppler or ImageMagick missing")
+class JobFlow(_ServerHarnessTestCase):
+    START_WORKER = True
+    USE_TEMP_DIR = True
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS",)
+    DEFAULT_FILE_PARENTS = ("PASTA_ORIGINAL_1",)
+    DEFAULT_WAIT_TIMEOUT = 60
+    DEFAULT_WAIT_INTERVAL = 0.3
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        S.INSTALLED_LANGS = None
+        cls.pdf = os.path.join(cls.tmp, "a.pdf")
+        synthetic_pdf(cls.pdf)
+        with open(cls.pdf, "rb") as f:
+            cls.pdf_bytes = f.read()
+
+    def _default_file_data(self):
+        return self.pdf_bytes
 
     def test_replace_overwrites_the_original_content_with_the_user_token(self):
         self.add("ARQUIVO_0001")
@@ -1529,10 +1614,10 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
         self.logs.clear()
 
-    def _request(self, method, path, headers=None, timeout=10.0):
+    def _request(self, method, path, headers=None, timeout=10.0, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
             raw = resp.read()
             return resp.status, dict(resp.getheaders()), json.loads(raw or b"{}")
@@ -1894,6 +1979,136 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(statuses, [200] * 9)
         self.assertLessEqual(peak, 3)
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+    def test_get_job_404_releases_jobs_lock_before_writing_response(self):
+        ana = tok("ana_404")
+        bia = tok("bia_404")
+        bia_key = S.identify(bia)
+        now = time.time()
+        with S.JOBS_LOCK:
+            S.JOBS["other_user_job"] = {
+                "id": "other_user_job",
+                "status": "queued",
+                "created": now,
+                "action": "replace",
+                "_user": bia_key,
+            }
+
+        orig_send = S.Handler._send
+        try:
+            for path in ("/jobs/missing_job_01", "/jobs/other_user_job"):
+                with self.subTest(path=path):
+                    stalled = threading.Event()
+                    release = threading.Event()
+                    lock_held = [None]
+
+                    def stalled_send(handler, code, body=b"", ctype="application/json", extra=None,
+                                     _stalled=stalled, _release=release, _lock_held=lock_held):
+                        if code == 404:
+                            acquired = S.JOBS_LOCK.acquire(blocking=False)
+                            _lock_held[0] = not acquired
+                            if acquired:
+                                S.JOBS_LOCK.release()
+                            _stalled.set()
+                            _release.wait(timeout=5.0)
+                        return orig_send(handler, code, body, ctype, extra)
+
+                    S.Handler._send = stalled_send
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        fut = pool.submit(
+                            self._request,
+                            "GET",
+                            path,
+                            {"Authorization": "Bearer " + ana},
+                        )
+                        self.assertTrue(stalled.wait(timeout=5.0))
+                        t0 = time.monotonic()
+                        h_status, _, h_body = self._request("GET", "/health", timeout=2.0)
+                        health_elapsed = time.monotonic() - t0
+                        release.set()
+                        status, _, body = fut.result(timeout=5.0)
+
+                    self.assertFalse(lock_held[0])
+                    self.assertEqual(h_status, 200)
+                    self.assertTrue(h_body.get("ok"))
+                    self.assertLess(health_elapsed, 0.25)
+                    self.assertEqual(status, 404)
+                    self.assertEqual(body, {"error": "unknown or expired job", "error_code": "job_not_found"})
+        finally:
+            S.Handler._send = orig_send
+            with S.JOBS_LOCK:
+                S.JOBS.clear()
+
+    def test_post_job_429_releases_jobs_lock_before_writing_response(self):
+        ana = tok("ana_429")
+        ana_key = S.identify(ana)
+        now = time.time()
+        orig_send = S.Handler._send
+        orig_langs = S.INSTALLED_LANGS
+        orig_active_max = S.USER_ACTIVE_MAX
+        orig_daily_max = S.USER_DAILY_MAX
+        stalled = threading.Event()
+        release = threading.Event()
+        lock_held = [None]
+
+        def stalled_send(handler, code, body=b"", ctype="application/json", extra=None):
+            if code == 429:
+                acquired = S.JOBS_LOCK.acquire(blocking=False)
+                lock_held[0] = not acquired
+                if acquired:
+                    S.JOBS_LOCK.release()
+                stalled.set()
+                release.wait(timeout=5.0)
+            return orig_send(handler, code, body, ctype, extra)
+
+        try:
+            S.INSTALLED_LANGS = ("por", "eng")
+            S.USER_ACTIVE_MAX = 1
+            S.USER_DAILY_MAX = 30
+            with S.JOBS_LOCK:
+                S.JOBS["active_job_429"] = {
+                    "id": "active_job_429",
+                    "status": "queued",
+                    "created": now,
+                    "action": "replace",
+                    "_user": ana_key,
+                }
+                S.USER_JOBS[ana_key] = [now - 90000, now]
+            S.Handler._send = stalled_send
+
+            payload = json.dumps({"fileId": "ARQUIVO_429_STALL"}).encode()
+            headers = {
+                "Authorization": "Bearer " + ana,
+                "Content-Type": "application/json",
+                "Content-Length": str(len(payload)),
+            }
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self._request, "POST", "/jobs", headers, 10.0, payload)
+                self.assertTrue(stalled.wait(timeout=5.0))
+                t0 = time.monotonic()
+                h_status, _, h_body = self._request("GET", "/health", timeout=2.0)
+                health_elapsed = time.monotonic() - t0
+                release.set()
+                status, resp_headers, body = fut.result(timeout=5.0)
+
+            self.assertFalse(lock_held[0])
+            self.assertEqual(h_status, 200)
+            self.assertTrue(h_body.get("ok"))
+            self.assertLess(health_elapsed, 0.25)
+            self.assertEqual(status, 429)
+            self.assertEqual(resp_headers.get("Retry-After"), "60")
+            self.assertEqual(body, {"error": "active_limit", "error_code": "active_limit", "error_details": {"active": 1, "max_active": 1}})
+            with S.JOBS_LOCK:
+                self.assertEqual(S.USER_JOBS.get(ana_key), [now])
+                self.assertEqual(list(S.JOBS.keys()), ["active_job_429"])
+        finally:
+            S.Handler._send = orig_send
+            S.INSTALLED_LANGS = orig_langs
+            S.USER_ACTIVE_MAX = orig_active_max
+            S.USER_DAILY_MAX = orig_daily_max
+            with S.JOBS_LOCK:
+                S.JOBS.clear()
+                S.USER_JOBS.clear()
 
 
 class StreamingIO(unittest.TestCase):
@@ -2285,41 +2500,8 @@ class DriveMultipartTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "drive_not_found")
 
 
-class TokenInfoPostTest(unittest.TestCase):
+class TokenInfoPostTest(_ServerHarnessTestCase):
     """Verifies that /tokeninfo receives OAuth tokens in a POST form body with no query string."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        FakeGoogle.requests = []
-        FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.IDENT_NEG_CACHE.clear()
-        S.IP_LIMITER.clear()
-        self.logs.clear()
 
     def test_tokeninfo_receives_post_form_body_and_empty_query_string(self):
         token = tok("ana+1=2&3")
@@ -2413,68 +2595,17 @@ class FindGutterTests(unittest.TestCase):
         self.assertAlmostEqual(cut, (84 + 90) / 2 / w, delta=1e-9)
 
 
-class RevisionValidationTest(unittest.TestCase):
+class RevisionValidationTest(_ServerHarnessTestCase):
     """Regression tests for revision ID validation and Drive URL path encoding (no external OCR binaries needed)."""
+
+    START_WORKER = True
+    USE_TEMP_DIR = True
+    DEFAULT_FILE_NAME = "Doc.pdf"
+    DEFAULT_FILE_PARENTS = ("FOLDER_1",)
 
     SHARED_PDF = b"%PDF-1.4\n%shared ocr pdf\n"
     ORIG_PDF = b"%PDF-1.4\n%original pdf\n"
     CANARY_PDF = b"%PDF-1.4\n%secret canary pdf\n"
-
-    @classmethod
-    def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log)
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        S.start_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.tmp = tempfile.mkdtemp()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log = cls._saved
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        FakeGoogle.requests = []
-        FakeGoogle.tokeninfo_requests = []
-        S.IDENT_CACHE.clear()
-        S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        self.logs.clear()
-
-    def _add(self, fid, data, head="rev1", revisions=None, props=None):
-        FakeGoogle.files[fid] = {
-            "meta": {"id": fid, "name": "Doc.pdf", "mimeType": "application/pdf", "parents": ["FOLDER_1"], "size": str(len(data))},
-            "data": data,
-            "revisions": dict(revisions or {head: data}),
-            "head": head,
-            "pinned": set(),
-            "props": dict(props or {}),
-        }
-
-    def _wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
 
     def test_revert_rejects_traversal_and_malformed_revision_ids(self):
         malicious_revs = (
@@ -2497,13 +2628,13 @@ class RevisionValidationTest(unittest.TestCase):
                 FakeGoogle.uploads.clear()
                 FakeGoogle.pins.clear()
                 FakeGoogle.requests.clear()
-                self._add("canaryTargetFileId123", self.CANARY_PDF)
-                self._add("sharedFileId123456", self.SHARED_PDF, head="rev2",
-                          revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
-                          props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
+                self.add("canaryTargetFileId123", self.CANARY_PDF)
+                self.add("sharedFileId123456", self.SHARED_PDF, head="rev2",
+                         revisions={"rev1": self.ORIG_PDF, "rev2": self.SHARED_PDF},
+                         props={"ocrPrevRev": bad_rev, "ocrMd5": shared_md5})
                 code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
                 self.assertEqual(code, 202)
-                st = self._wait(r["jobId"], t)
+                st = self.wait(r["jobId"], t)
                 self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"))
                 for method, raw_path in FakeGoogle.requests:
                     norm = posixpath.normpath(urlparse(raw_path).path)
@@ -2522,23 +2653,23 @@ class RevisionValidationTest(unittest.TestCase):
                 FakeGoogle.uploads.clear()
                 FakeGoogle.pins.clear()
                 FakeGoogle.requests.clear()
-                self._add("sharedFileId123456", self.SHARED_PDF, head="head1",
-                          revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
-                          props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
+                self.add("sharedFileId123456", self.SHARED_PDF, head="head1",
+                         revisions={rev_id: self.ORIG_PDF, "head1": self.SHARED_PDF},
+                         props={"ocrPrevRev": rev_id, "ocrMd5": shared_md5})
                 FakeGoogle.files["sharedFileId123456"]["pinned"].add(rev_id)
                 code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "revert"}, token=t)
                 self.assertEqual(code, 202)
-                st = self._wait(r["jobId"], t)
+                st = self.wait(r["jobId"], t)
                 self.assertEqual((st["status"], st["action"]), ("done", "revert"), st)
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["data"], self.ORIG_PDF)
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["props"], {})
                 self.assertEqual(FakeGoogle.files["sharedFileId123456"]["pinned"], set())
 
     def test_replace_skips_unpinning_malformed_old_prev_revision(self):
-        self._add("canaryTargetFileId123", self.CANARY_PDF)
-        self._add("sharedFileId123456", self.ORIG_PDF, head="rev1",
-                  revisions={"rev1": self.ORIG_PDF},
-                  props={"ocrPrevRev": "../../canaryTargetFileId123"})
+        self.add("canaryTargetFileId123", self.CANARY_PDF)
+        self.add("sharedFileId123456", self.ORIG_PDF, head="rev1",
+                 revisions={"rev1": self.ORIG_PDF},
+                 props={"ocrPrevRev": "../../canaryTargetFileId123"})
         old_ocr_pdf = S.ocr_pdf
 
         def fake_ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
@@ -2552,7 +2683,7 @@ class RevisionValidationTest(unittest.TestCase):
             t = tok("ana")
             code, r = call(self.base, "POST", "/jobs", {"fileId": "sharedFileId123456", "action": "replace"}, token=t)
             self.assertEqual(code, 202)
-            st = self._wait(r["jobId"], t)
+            st = self.wait(r["jobId"], t)
         finally:
             S.ocr_pdf = old_ocr_pdf
         self.assertEqual(st["status"], "done", st)
@@ -2662,83 +2793,15 @@ class LanguageSupport(unittest.TestCase):
         self.assertEqual(code, 400, body)
 
 
-class StructuredErrorTests(unittest.TestCase):
+class StructuredErrorTests(_ServerHarnessTestCase):
     """Tests for structured error_details, 429 quota differentiation, and privacy invariants (no external OCR binaries needed)."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = {
-            "TOKEN": S.TOKEN,
-            "ALLOWED_AUD": S.ALLOWED_AUD,
-            "TOKENINFO": S.TOKENINFO,
-            "DRIVE_API": S.DRIVE_API,
-            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
-            "log": S.log,
-            "MAX_PAGES": S.MAX_PAGES,
-            "MAX_BYTES": S.MAX_BYTES,
-            "USER_ACTIVE_MAX": S.USER_ACTIVE_MAX,
-            "USER_DAILY_MAX": S.USER_DAILY_MAX,
-            "run": S.run,
-        }
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        _ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        for k, v in cls._saved.items():
-            setattr(S, k, v)
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        S.IDENT_CACHE.clear()
-        S.USER_JOBS.clear()
-        S.JOBS.clear()
-        S.MAX_PAGES = self._saved["MAX_PAGES"]
-        S.MAX_BYTES = self._saved["MAX_BYTES"]
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.run = self._saved["run"]
-        self.logs.clear()
-
-    def tearDown(self):
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-        S.MAX_PAGES = self._saved["MAX_PAGES"]
-        S.MAX_BYTES = self._saved["MAX_BYTES"]
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.run = self._saved["run"]
-
-    def add(self, fid, data=b"%PDF-1.4\n%%EOF\n", **meta):
-        m = {"id": fid, "name": "Scan_livro.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
-
-    def submit(self, token, fid, **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
-
-    def wait(self, jid, token, timeout=10):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("MAX_PAGES", "MAX_BYTES", "run")
+    RESET_SAVED_ATTRS = ("MAX_PAGES", "MAX_BYTES", "run")
+    DEFAULT_FILE_NAME = "Scan_livro.pdf"
+    DEFAULT_FILE_DATA = b"%PDF-1.4\n%%EOF\n"
+    DEFAULT_WAIT_TIMEOUT = 10
 
     def test_too_many_pages_returns_error_details_with_active_limit(self):
         self.add("FILE_PAGES_01")
@@ -2836,66 +2899,10 @@ class StructuredErrorTests(unittest.TestCase):
         self.assertNotIn("error_details", st2)
 
 
-_ORIG_OCR_PDF = S.ocr_pdf
-
-
-class BatchStatusAndProgressTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        ensure_worker()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        cls.google.shutdown()
-        cls.srv.shutdown()
-
-    def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
-        S.ocr_pdf = _ORIG_OCR_PDF
-        self.logs.clear()
-
-    def tearDown(self):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-
-    def add(self, fid, data=b"%PDF-1.4\n%fake\n", **meta):
-        m = {"id": fid, "name": "Relatorio.pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))}
-        m.update(meta)
-        FakeGoogle.files[fid] = {"meta": m, "data": data, "revisions": {"rev1": data}, "head": "rev1", "pinned": set(), "props": {}}
-
-    def submit(self, token, fid="ARQUIVO_0001", **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, **extra}, token=token)
-
-    def wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.05)
-        self.fail("job did not finish")
+class BatchStatusAndProgressTests(_ServerHarnessTestCase):
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("ocr_pdf",)
+    RESET_SAVED_ATTRS = ("ocr_pdf",)
 
     def test_progress_stages_and_page_updates_in_get_and_batch_status(self):
         self.add("ARQUIVO_PROG_01")
@@ -3099,7 +3106,11 @@ class BatchStatusAndProgressTests(unittest.TestCase):
                 mock.patch.object(S, "overlay_safe", return_value=True),
                 mock.patch.object(S, "page_count", return_value=total_pages),
                 mock.patch.object(S, "prepare_pdf", return_value=(src, {})),
-                mock.patch.object(S, "inspect_replaceable_ocr_pages", return_value=set(replaceable)),
+                mock.patch.object(
+                    S._ReplaceableOcrInspector,
+                    "is_replaceable",
+                    side_effect=lambda n: n in set(replaceable),
+                ),
                 mock.patch.object(S, "is_suspicious_ocr_text", side_effect=fake_is_suspicious),
                 mock.patch.object(S, "is_ocr_significantly_better", side_effect=fake_is_better),
                 mock.patch.object(S, "strip_invisible_text_from_pages", side_effect=fake_strip),
@@ -3244,7 +3255,11 @@ class BatchStatusAndProgressTests(unittest.TestCase):
                     ),
                     mock.patch.object(S, "overlay_safe", return_value=True),
                     mock.patch.object(S, "prepare_pdf", return_value=(src, {})),
-                    mock.patch.object(S, "inspect_replaceable_ocr_pages", return_value={1, 2, 3, 4, 5}),
+                    mock.patch.object(
+                        S._ReplaceableOcrInspector,
+                        "is_replaceable",
+                        side_effect=lambda n: n in {1, 2, 3, 4, 5},
+                    ),
                     mock.patch.object(S, "is_suspicious_ocr_text", return_value=False),
                     mock.patch.object(S, "is_ocr_significantly_better", return_value=False),
                     mock.patch.object(S.shutil, "which", return_value="/usr/bin/qpdf"),
@@ -3576,66 +3591,20 @@ class BatchStatusAndProgressTests(unittest.TestCase):
             self.assertNotIn(secret, dumped)
 
 
-class OcrLockAndRevertLaneTests(unittest.TestCase):
+class OcrLockAndRevertLaneTests(_ServerHarnessTestCase):
     """Regression tests for CPU-scoped OCR_LOCK, dedicated revert lane, per-lane queue_pos, and /health."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls._saved = {
-            "TOKEN": S.TOKEN,
-            "ALLOWED_AUD": S.ALLOWED_AUD,
-            "TOKENINFO": S.TOKENINFO,
-            "DRIVE_API": S.DRIVE_API,
-            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
-            "INSTALLED_LANGS": S.INSTALLED_LANGS,
-            "log": S.log,
-            "ocr_pdf": S.ocr_pdf,
-            "drive_replace": S.drive_replace,
-            "drive_download": S.drive_download,
-        }
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        ensure_worker()
-        cls.srv = S.BoundedHTTPServer(("127.0.0.1", 0), S.Handler, max_workers=16, socket_timeout=15.0)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.google.shutdown()
-        cls.srv.shutdown()
-        for k, v in cls._saved.items():
-            setattr(S, k, v)
+    START_WORKER = True
+    SERVER_FACTORY = S.BoundedHTTPServer
+    SERVER_KWARGS: ClassVar[dict[str, object]] = {"max_workers": 16, "socket_timeout": 15.0}
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS", "ocr_pdf", "drive_replace", "drive_download")
+    RESET_SAVED_ATTRS = ("ocr_pdf", "drive_replace", "drive_download")
+    DEFAULT_SUBMIT_EXTRA: ClassVar[dict[str, object]] = {"lang": "eng"}
+    DEFAULT_WAIT_INTERVAL = 0.02
 
     def setUp(self):
-        FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
-        FakeGoogle.pins = []
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.USER_JOBS.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
+        super().setUp()
         S.INSTALLED_LANGS = ["eng", "por"]
-        S.ocr_pdf = _ORIG_OCR_PDF
-        S.drive_replace = self._saved["drive_replace"]
-        S.drive_download = self._saved["drive_download"]
-        self.logs.clear()
-
-    def tearDown(self):
-        S.ocr_pdf = _ORIG_OCR_PDF
-        S.drive_replace = self._saved["drive_replace"]
-        S.drive_download = self._saved["drive_download"]
-        if FakeGoogle.gate:
-            FakeGoogle.gate.set()
-            FakeGoogle.gate = None
 
     @staticmethod
     def _fast_ocr(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
@@ -3645,32 +3614,14 @@ class OcrLockAndRevertLaneTests(unittest.TestCase):
         return out, 1, [{"render_s": 0.01, "ocr_s": 0.01}], "full", 0
 
     def add(self, fid, data=b"%PDF-1.4\n%fake\n", revertable=False, orig=b"%PDF-1.4\n%orig\n"):
-        entry = {
-            "meta": {"id": fid, "name": fid + ".pdf", "mimeType": "application/pdf", "parents": ["PASTA_1"], "size": str(len(data))},
-            "data": data,
-            "revisions": {"rev1": data},
-            "head": "rev1",
-            "pinned": set(),
-            "props": {},
-        }
+        revisions = {"rev1": data}
+        pinned = set()
+        props = {}
         if revertable:
-            entry["revisions"]["rev0"] = orig
-            entry["pinned"].add("rev0")
-            entry["props"] = {"ocrPrevRev": "rev0", "ocrMd5": hashlib.md5(data).hexdigest(), "ocrAt": "2026-12-18"}
-        FakeGoogle.files[fid] = entry
-
-    def submit(self, token, fid, **extra):
-        return call(self.base, "POST", "/jobs", {"fileId": fid, "lang": "eng", **extra}, token=token)
-
-    def wait(self, jid, token, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            code, st = call(self.base, "GET", f"/jobs/{jid}", token=token)
-            self.assertEqual(code, 200)
-            if st["status"] in ("done", "error"):
-                return st
-            time.sleep(0.02)
-        self.fail(f"job {jid} did not finish in {timeout}s")
+            revisions["rev0"] = orig
+            pinned.add("rev0")
+            props = {"ocrPrevRev": "rev0", "ocrMd5": hashlib.md5(data).hexdigest(), "ocrAt": "2026-12-18"}
+        return super().add(fid, data, name=fid + ".pdf", revisions=revisions, pinned=pinned, props=props)
 
     def _post_process(self, pdf_bytes=b"%PDF-1.4\n%sync\n", query="lang=eng"):
         req = urllib.request.Request(
@@ -4257,49 +4208,23 @@ class CountingFakeGoogle(FakeGoogle):
         return super().do_POST()
 
 
-class BatchJobApiTests(unittest.TestCase):
+class BatchJobApiTests(_ServerHarnessTestCase):
     """Unit and regression tests for POST /jobs/status and POST /jobs/batch (no OCR binaries required)."""
+
+    GOOGLE_HANDLER = CountingFakeGoogle
+    EXTRA_SAVED_ATTRS = ("QUEUE", "QUEUE_MAX", "INSTALLED_LANGS")
 
     @classmethod
     def setUpClass(cls):
-        cls._saved = (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
-                      S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS)
-        cls.google = ThreadingHTTPServer(("127.0.0.1", 0), CountingFakeGoogle)
-        threading.Thread(target=cls.google.serve_forever, daemon=True).start()
-        port = cls.google.server_port
-        S.TOKEN = SERVICE_TOKEN
-        S.ALLOWED_AUD = {AUD}
-        S.TOKENINFO = f"http://127.0.0.1:{port}/tokeninfo"
-        S.DRIVE_API = f"http://127.0.0.1:{port}/drive/v3"
-        S.DRIVE_UPLOAD = f"http://127.0.0.1:{port}/upload/drive/v3"
+        super().setUpClass()
         S.INSTALLED_LANGS = ("por", "eng", "ara", "heb")
-        cls.logs = []
-        S.log = lambda **kw: cls.logs.append(kw)
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.shutdown()
-        cls.google.shutdown()
-        (S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.DRIVE_UPLOAD, S.log,
-         S.QUEUE, S.QUEUE_MAX, S.USER_ACTIVE_MAX, S.USER_DAILY_MAX, S.INSTALLED_LANGS) = cls._saved
 
     def setUp(self):
+        super().setUp()
         CountingFakeGoogle.tokeninfo_calls = 0
         CountingFakeGoogle.about_calls = 0
-        with S.JOBS_LOCK:
-            S.JOBS.clear()
-            S.USER_JOBS.clear()
-            S.IDENT_CACHE.clear()
-            S.IDENT_NEG_CACHE.clear()
-        S.IP_LIMITER.clear()
         S.QUEUE_MAX = 5
         S.QUEUE = S.queue.Queue(maxsize=S.QUEUE_MAX)
-        S.USER_ACTIVE_MAX = 2
-        S.USER_DAILY_MAX = 30
-        self.logs.clear()
 
     def test_batch_status_polls_10_jobs_with_single_identify_and_isolates_foreign_and_pruned(self):
         ana, bia = tok("ana"), tok("bia")
@@ -4737,6 +4662,366 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st3_b["status"], "done", st3_b)
         recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-2:]]
         self.assertCountEqual(recent_names, ["Relatorio (achatado).pdf", "Relatorio (flatten).pdf"])
+
+
+class LazyPageInspectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ocr_lazy_inspect_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _add_font(writer):
+        from pypdf.generic import DictionaryObject, NameObject
+
+        return writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }))
+
+    @staticmethod
+    def _add_image(writer):
+        from pypdf.generic import DecodedStreamObject, NameObject, NumberObject
+
+        img = DecodedStreamObject()
+        img[NameObject("/Type")] = NameObject("/XObject")
+        img[NameObject("/Subtype")] = NameObject("/Image")
+        img[NameObject("/Width")] = NumberObject(1)
+        img[NameObject("/Height")] = NumberObject(1)
+        img[NameObject("/ColorSpace")] = NameObject("/DeviceGray")
+        img[NameObject("/BitsPerComponent")] = NumberObject(8)
+        img.set_data(b"\xff")
+        return writer._add_object(img)
+
+    def _build_mixed_pdf(self, path, page_kinds):
+        """Creates a PDF where each entry in page_kinds is 'scanned' or 'digital'."""
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        img_ref = self._add_image(writer)
+        for idx, kind in enumerate(page_kinds, 1):
+            page = writer.add_blank_page(width=612, height=792)
+            stream = DecodedStreamObject()
+            if kind == "scanned":
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                    NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img_ref}),
+                })
+                stream.set_data(
+                    f"q 612 0 0 792 0 0 cm /Im1 Do Q\nq BT 3 Tr /F1 12 Tf 72 700 Td (Scanned page {idx}) Tj ET Q\n"
+                    .encode("latin-1")
+                )
+            else:
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                })
+                stream.set_data(
+                    f"q BT 0 Tr /F1 12 Tf 72 700 Td (Born digital page {idx}) Tj ET Q\n".encode("latin-1")
+                )
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        with open(path, "wb") as f:
+            writer.write(f)
+
+    def test_analyze_content_stream_short_circuits_on_visible_text_and_nested_forms(self):
+        from unittest import mock
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+        )
+
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+
+        # Page 1: 4 Form XObjects where /Fm1 has visible text; /Fm2../Fm4 must not be traversed.
+        p1 = writer.add_blank_page(width=612, height=792)
+        xobjs = DictionaryObject()
+        draw_ops = []
+        for idx in range(1, 5):
+            form = DecodedStreamObject()
+            form[NameObject("/Type")] = NameObject("/XObject")
+            form[NameObject("/Subtype")] = NameObject("/Form")
+            form[NameObject("/BBox")] = ArrayObject([
+                NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792),
+            ])
+            form[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            })
+            form.set_data(f"q BT 0 Tr /F1 12 Tf 72 700 Td (Form {idx} visible text) Tj ET Q\n".encode("latin-1"))
+            name = NameObject(f"/Fm{idx}")
+            xobjs[name] = writer._add_object(form)
+            draw_ops.append(f"q /Fm{idx} Do Q")
+        p1[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): xobjs,
+        })
+        s1 = DecodedStreamObject()
+        s1.set_data(("\n".join(draw_ops) + "\n").encode("latin-1"))
+        p1[NameObject("/Contents")] = writer._add_object(s1)
+
+        # Page 2: direct visible text before Form XObjects; zero Form XObjects should be entered.
+        p2 = writer.add_blank_page(width=612, height=792)
+        p2[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): xobjs,
+        })
+        s2 = DecodedStreamObject()
+        s2.set_data(b"q BT 0 Tr /F1 12 Tf 72 700 Td (Direct visible) Tj ET Q\nq /Fm1 Do /Fm2 Do Q\n")
+        p2[NameObject("/Contents")] = writer._add_object(s2)
+
+        pdf_path = os.path.join(self.tmp, "nested_forms.pdf")
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        orig_analyze = S._analyze_content_stream
+        calls_p1 = 0
+
+        def count_p1(*args, **kwargs):
+            nonlocal calls_p1
+            calls_p1 += 1
+            return orig_analyze(*args, **kwargs)
+
+        with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p1):
+            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {1}), set())
+        self.assertEqual(calls_p1, 2)
+
+        calls_p2 = 0
+
+        def count_p2(*args, **kwargs):
+            nonlocal calls_p2
+            calls_p2 += 1
+            return orig_analyze(*args, **kwargs)
+
+        with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p2):
+            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {2}), set())
+        self.assertEqual(calls_p2, 1)
+
+    def test_partial_ocr_only_inspects_suspect_pages_and_opens_reader_once(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 20
+        pdf_path = os.path.join(self.tmp, "partial_20.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        garbled_text = "l!1~ @# x9! _^% k0# |l1! ~@# z8* q$% w&* v4#"
+        texts = dict.fromkeys(range(1, n + 1), clean_text)
+        texts[5] = garbled_text
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_pages_called = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_pages_called.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(S, "_extract_batch_page_texts", return_value={5: garbled_text}),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        self.assertEqual(analyze_calls, 1)
+        self.assertEqual(ocr_pages_called, [[5]])
+
+    def test_missing_pages_without_suspects_never_opens_pdf_reader(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 10
+        pdf_path = os.path.join(self.tmp, "missing_10.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        texts = {i: (clean_text if i <= 8 else "") for i in range(1, n + 1)}
+
+        reader_opens = 0
+        analyze_calls = 0
+
+        def fail_reader(*_args, **_kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            raise AssertionError("PdfReader should not be opened when no suspects exist and missing_pages is non-empty")
+
+        def fail_analyze(*_args, **_kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            raise AssertionError("_analyze_content_stream should not be called")
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+
+        class _StopAfterUpgradeCheck(Exception):
+            pass
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=fail_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=fail_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=_StopAfterUpgradeCheck),
+        ):
+            with self.assertRaises(_StopAfterUpgradeCheck):
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(reader_opens, 0)
+        self.assertEqual(analyze_calls, 0)
+
+    def test_clean_searchable_pdf_probes_at_most_three_pages_when_no_improvement(self):
+        from unittest import mock
+
+        import pypdf
+
+        n = 20
+        pdf_path = os.path.join(self.tmp, "clean_20.pdf")
+        self._build_mixed_pdf(pdf_path, ["scanned"] * n)
+
+        clean_text = " ".join(["primeira pagina laranja com texto bastante limpo e legivel"] * 8)
+        texts = dict.fromkeys(range(1, n + 1), clean_text)
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_pages_called = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_pages_called.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(
+                S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, clean_text),
+            ),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        self.assertEqual(analyze_calls, 3)
+        self.assertEqual(len(ocr_pages_called), 1)
+        self.assertEqual(len(ocr_pages_called[0]), 3)
+
+    def test_mixed_document_probe_fallback_and_cached_remaining_inspection(self):
+        from unittest import mock
+
+        import pypdf
+
+        # Pages 1-2 are born-digital cover pages; pages 3-10 are replaceable scanned pages.
+        kinds = ["digital", "digital"] + ["scanned"] * 8
+        n = len(kinds)
+        pdf_path = os.path.join(self.tmp, "mixed_10.pdf")
+        self._build_mixed_pdf(pdf_path, kinds)
+
+        base_text = " ".join(["texto antigo razoavel com algumas palavras simples"] * 6)
+        better_text = " ".join(["primeira pagina laranja com texto muito limpo completo e legivel"] * 20)
+        texts = dict.fromkeys(range(1, n + 1), base_text)
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        reader_opens = 0
+        analyze_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+        ocr_batches = []
+        stripped_pages = []
+
+        def fake_ocr(_src, _work, page_list, *_args, **_kwargs):
+            ocr_batches.append(list(page_list))
+            return [], {p: f"p{p}" for p in page_list}, [], 0
+
+        def fake_strip(_src, _dst, pages_to_strip):
+            stripped_pages.extend(pages_to_strip)
+            return False  # cleanly abort upgrade after recording upgraded pages
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr),
+            mock.patch.object(
+                S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, better_text),
+            ),
+            mock.patch.object(S, "strip_invisible_text_from_pages", side_effect=fake_strip),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        # Each of the 10 pages was inspected at most once (cache prevented re-parsing).
+        self.assertEqual(analyze_calls, 10)
+        # Initial probe [1, 5, 10] hits born-digital page 1, skips born-digital page 2, picks page 3.
+        self.assertEqual(ocr_batches[0], [3, 5, 10])
+        # After probe wins, only remaining replaceable pages [4, 6, 7, 8, 9] are OCR'd.
+        self.assertEqual(ocr_batches[1], [4, 6, 7, 8, 9])
+        # Born-digital pages 1 and 2 are never stripped.
+        self.assertEqual(sorted(stripped_pages), [3, 4, 5, 6, 7, 8, 9, 10])
 
 
 class DetectRotationTests(unittest.TestCase):

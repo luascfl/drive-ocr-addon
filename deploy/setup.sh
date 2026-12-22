@@ -3,56 +3,119 @@
 # OCR_TOKEN, rewrites the unit and the Caddyfile, and restarts the service.
 #
 # usage:  sudo OCR_ALLOWED_AUD=<oauth client id of the add-on> ./deploy/setup.sh
+#         sudo ./deploy/setup.sh   # interactive terminal prompts for OCR_ALLOWED_AUD
 # optional environment:
 #   OCR_HOST            public host name for HTTPS (default: <public-ip-with-dashes>.nip.io, found through the
 #                       instance metadata). Caddy gets a Let's Encrypt certificate for it on the first request.
-#   OCR_MAX_PAGES       page limit per file (default 60; the smallest Always Free VM does about 15 s per page)
+#   OCR_MAX_PAGES       page limit per file (default 60; the smallest Always Free VM does about 15 s per page;
+#                       running server/ocr_server.py directly defaults to 100)
 #   OCR_USER_ACTIVE_MAX, OCR_USER_DAILY_MAX, OCR_QUEUE_MAX   usage limits (defaults 2, 30, 5)
 #   SETUP_SKIP_SYSTEMD=1  install files and packages only (used to test inside a container)
 #   SETUP_SKIP_CADDY=1    do not install or configure Caddy (you bring your own HTTPS proxy)
 set -euo pipefail
 
-[ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
-: "${OCR_ALLOWED_AUD:?set OCR_ALLOWED_AUD to the OAuth client id of the add-on (the aud of its tokens)}"
+OCR_ENV_FILE="${OCR_ENV_FILE:-/etc/ocr/env}"
+OCR_BIN_DEST="${OCR_BIN_DEST:-/usr/local/bin/ocr_server.py}"
+OCR_SYSTEMD_UNIT="${OCR_SYSTEMD_UNIT:-/etc/systemd/system/ocr.service}"
+OCR_JOURNALD_CONF="${OCR_JOURNALD_CONF:-/etc/systemd/journald.conf.d/retention.conf}"
+
+if [ "${SETUP_SKIP_ROOT_CHECK:-0}" != "1" ]; then
+  [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
+fi
+
+validate_allowed_aud() {
+  local val="$1"
+  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]
+}
+
+if [ -z "${OCR_ALLOWED_AUD:-}" ]; then
+  if [ -t 0 ]; then
+    EXISTING_AUD=""
+    if [ -r "$OCR_ENV_FILE" ]; then
+      EXISTING_AUD="$(grep -s '^OCR_ALLOWED_AUD=' "$OCR_ENV_FILE" | head -n 1 | cut -d= -f2- || true)"
+    fi
+    cat <<'EOF'
+OCR_ALLOWED_AUD is not set.
+Enter the OAuth 2.0 client ID (the "aud" claim) of your Apps Script add-on's Google Cloud project.
+You can provide multiple client IDs separated by commas.
+Tip: If you do not have it yet, check server logs for "auth_rejected" after authorizing the add-on,
+or run ./deploy/init-self-host.sh to discover it from logs.
+EOF
+    while :; do
+      if [ -n "$EXISTING_AUD" ]; then
+        printf 'OCR_ALLOWED_AUD [%s]: ' "$EXISTING_AUD"
+      else
+        printf 'OCR_ALLOWED_AUD: '
+      fi
+      if ! IFS= read -r INPUT_AUD; then
+        echo >&2
+        echo "Aborted: OCR_ALLOWED_AUD is required." >&2
+        exit 1
+      fi
+      INPUT_AUD="$(printf '%s' "$INPUT_AUD" | tr -d '[:space:]')"
+      if [ -z "$INPUT_AUD" ] && [ -n "$EXISTING_AUD" ]; then
+        OCR_ALLOWED_AUD="$EXISTING_AUD"
+      else
+        OCR_ALLOWED_AUD="$INPUT_AUD"
+      fi
+      if validate_allowed_aud "$OCR_ALLOWED_AUD"; then
+        break
+      fi
+      echo "Invalid OCR_ALLOWED_AUD. Use a non-empty OAuth client ID (letters, digits, '.', '_', '-', comma-separated for multiple)." >&2
+    done
+  else
+    : "${OCR_ALLOWED_AUD:?set OCR_ALLOWED_AUD to the OAuth client id of the add-on (the aud of its tokens)}"
+  fi
+fi
+
+if ! validate_allowed_aud "$OCR_ALLOWED_AUD"; then
+  echo "Invalid OCR_ALLOWED_AUD: '$OCR_ALLOWED_AUD'" >&2
+  exit 1
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_SRC="$HERE/../server/ocr_server.py"
-[ -f "$SERVER_SRC" ] || { echo "missing $SERVER_SRC"; exit 1; }
+[ -f "$SERVER_SRC" ] || { echo "missing $SERVER_SRC" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 
-echo "== packages"
-apt-get update -qq
-apt-get install -y -qq tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-ara tesseract-ocr-heb \
-  tesseract-ocr-osd poppler-utils qpdf python3 python3-pypdf curl ca-certificates gnupg >/dev/null
+if [ "${SETUP_SKIP_PACKAGES:-0}" != "1" ]; then
+  echo "== packages"
+  apt-get update -qq
+  apt-get install -y -qq tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-ara tesseract-ocr-heb \
+    tesseract-ocr-osd poppler-utils qpdf python3 python3-pypdf curl ca-certificates gnupg >/dev/null
+fi
 
-echo "== swap (the smallest Always Free VM has 1 GB of RAM)"
-if ! swapon --show --noheadings | grep -q .; then
-  if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null; fi
-  swapon /swapfile 2>/dev/null || echo "  could not enable swap here (container?), continuing"
-  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+if [ "${SETUP_SKIP_SWAP:-0}" != "1" ]; then
+  echo "== swap (the smallest Always Free VM has 1 GB of RAM)"
+  if ! swapon --show --noheadings | grep -q .; then
+    if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null; fi
+    swapon /swapfile 2>/dev/null || echo "  could not enable swap here (container?), continuing"
+    grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  fi
 fi
 
 echo "== server and configuration"
-install -m 755 "$SERVER_SRC" /usr/local/bin/ocr_server.py
-mkdir -p /etc/ocr
+mkdir -p "$(dirname "$OCR_BIN_DEST")" "$(dirname "$OCR_ENV_FILE")" "$(dirname "$OCR_SYSTEMD_UNIT")"
+install -m 755 "$SERVER_SRC" "$OCR_BIN_DEST"
 umask 077
-TOKEN="$(grep -s '^OCR_TOKEN=' /etc/ocr/env | cut -d= -f2- || true)"
+TOKEN="$(grep -s '^OCR_TOKEN=' "$OCR_ENV_FILE" | head -n 1 | cut -d= -f2- || true)"
 [ -n "$TOKEN" ] || TOKEN="$(head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head -c 40)"
-printf 'OCR_TOKEN=%s\nOCR_ALLOWED_AUD=%s\n' "$TOKEN" "$OCR_ALLOWED_AUD" > /etc/ocr/env
-chmod 600 /etc/ocr/env
+printf 'OCR_TOKEN=%s\nOCR_ALLOWED_AUD=%s\n' "$TOKEN" "$OCR_ALLOWED_AUD" > "$OCR_ENV_FILE"
+chmod 600 "$OCR_ENV_FILE"
 umask 022
 
-cat > /etc/systemd/system/ocr.service <<EOF
+cat > "$OCR_SYSTEMD_UNIT" <<EOF
 [Unit]
 Description=OCR server
 After=network.target
 [Service]
-EnvironmentFile=/etc/ocr/env
+EnvironmentFile=$OCR_ENV_FILE
 Environment=OCR_PORT=8080
 Environment=OCR_MAX_PAGES=${OCR_MAX_PAGES:-60}
 Environment=OCR_QUEUE_MAX=${OCR_QUEUE_MAX:-5}
 Environment=OCR_USER_ACTIVE_MAX=${OCR_USER_ACTIVE_MAX:-2}
 Environment=OCR_USER_DAILY_MAX=${OCR_USER_DAILY_MAX:-30}
-ExecStart=/usr/bin/python3 /usr/local/bin/ocr_server.py
+ExecStart=/usr/bin/python3 $OCR_BIN_DEST
 DynamicUser=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
@@ -64,8 +127,8 @@ WantedBy=multi-user.target
 EOF
 
 echo "== journal retention (14 days, no document content is ever logged)"
-mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nMaxRetentionSec=14day\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/retention.conf
+mkdir -p "$(dirname "$OCR_JOURNALD_CONF")"
+printf '[Journal]\nMaxRetentionSec=14day\nSystemMaxUse=200M\n' > "$OCR_JOURNALD_CONF"
 
 if [ "${SETUP_SKIP_CADDY:-0}" != "1" ]; then
   echo "== caddy (HTTPS)"
@@ -109,12 +172,14 @@ EOF
   echo "  host: $HOST"
 fi
 
-echo "== firewall inside the VM (ports 80 and 443; the cloud security list must allow them too)"
-if command -v iptables >/dev/null && iptables -S INPUT >/dev/null 2>&1; then
-  for port in 443 80; do
-    iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT
-  done
-  command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1 || true
+if [ "${SETUP_SKIP_FIREWALL:-0}" != "1" ]; then
+  echo "== firewall inside the VM (ports 80 and 443; the cloud security list must allow them too)"
+  if command -v iptables >/dev/null && iptables -S INPUT >/dev/null 2>&1; then
+    for port in 443 80; do
+      iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT
+    done
+    command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1 || true
+  fi
 fi
 
 if [ "${SETUP_SKIP_SYSTEMD:-0}" = "1" ]; then

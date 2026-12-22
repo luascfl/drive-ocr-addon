@@ -16,7 +16,7 @@ chmod +x "$MINI/deploy/push-addon.sh"
 
 printf '0.1.6\n' > "$MINI/VERSION"
 printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.6';\n" > "$MINI/addon/Code.gs"
-printf '{"timeZone":"America/Bahia","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
+printf '{"timeZone":"Etc/UTC","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
 printf '// test only\n' > "$MINI/addon/test_addon.js"
 printf '{"scriptId":"SCRIPT_ID_123","rootDir":"addon"}\n' > "$MINI/.clasp.json"
 printf 'ocr.example.nip.io\n' > "$TMP/ocr_host"
@@ -52,8 +52,8 @@ git -C "$MINI" config user.name "Test"
 git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/push-addon.sh
 git -C "$MINI" commit -q -m "initial"
 
-# Ignore .clasp.json like the real repo
-printf '.clasp.json\n' > "$MINI/.gitignore"
+# Ignore .env and .clasp.json like the real repo
+printf '.env\n.clasp.json\n' > "$MINI/.gitignore"
 git -C "$MINI" add .gitignore
 git -C "$MINI" commit -q -m "ignore clasp"
 
@@ -91,4 +91,130 @@ if run --allow-dirty >/dev/null 2>&1; then
 fi
 [ ! -e "$CAPTURE/args" ]
 
-printf 'push-addon.sh contract: dry run, clean staging, URL substitution, dirty guard, --allow-dirty and version guard passed\n'
+# Restore clean addon/Code.gs for configuration precedence tests
+git -C "$MINI" checkout -- addon/Code.gs
+
+# 5. Direct environment variables work without file overrides or .clasp.json
+mv "$MINI/.clasp.json" "$TMP/saved_clasp.json"
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_HOST="env-addon.example.test" \
+  CLASP_SCRIPT_ID="ENV_SCRIPT_ID_999" \
+  bash "$MINI/deploy/push-addon.sh" --dry-run
+)"
+grep -Fq 'Dry run: add-on release 0.1.6 staged for https://env-addon.example.test (scriptId: ENV_SCRIPT_ID_999).' <<< "$OUTPUT"
+
+# 6. .env loading and precedence (env > .env > file overrides)
+cat > "$MINI/.env" <<'EOF'
+# Add-on settings
+OCR_HOST=dotenv-addon.example.test
+CLASP_SCRIPT_ID=DOTENV_SCRIPT_ID_456
+EOF
+chmod 600 "$MINI/.env"
+
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_HOST_FILE="$TMP/ocr_host" \
+  CLASP_CONFIG_FILE="$TMP/saved_clasp.json" \
+  bash "$MINI/deploy/push-addon.sh" --dry-run
+)"
+grep -Fq 'Dry run: add-on release 0.1.6 staged for https://dotenv-addon.example.test (scriptId: DOTENV_SCRIPT_ID_456).' <<< "$OUTPUT"
+
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_HOST="override-addon.example.test" \
+  CLASP_SCRIPT_ID="OVERRIDE_SCRIPT_ID_789" \
+  bash "$MINI/deploy/push-addon.sh" --dry-run
+)"
+grep -Fq 'Dry run: add-on release 0.1.6 staged for https://override-addon.example.test (scriptId: OVERRIDE_SCRIPT_ID_789).' <<< "$OUTPUT"
+rm -f "$MINI/.env"
+
+# 7. Non-interactive shell fails fast with actionable error and ignores legacy ~/.cache/ocr_host
+mkdir -p "$TMP/legacy_home/.cache"
+printf 'legacy.example.test\n' > "$TMP/legacy_home/.cache/ocr_host"
+if ERR="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/legacy_home" \
+  bash "$MINI/deploy/push-addon.sh" --dry-run </dev/null 2>&1
+)"; then
+  echo 'non-interactive push-addon.sh without config should have failed' >&2
+  exit 1
+fi
+grep -Fq 'non-interactive' <<< "$ERR"
+grep -Fq 'OCR_HOST' <<< "$ERR"
+grep -Fq 'CLASP_SCRIPT_ID' <<< "$ERR"
+grep -Fq '.env.example' <<< "$ERR"
+grep -Fq '.clasp.json.example' <<< "$ERR"
+
+# 8. Interactive prompt saves idempotently to .env with mode 600 and preserves existing entries
+cat > "$MINI/.env" <<'EOF'
+# Existing config
+KEEP_KEY=keep-value
+EOF
+chmod 644 "$MINI/.env"
+
+python3 - "$BIN:$PATH" "$TMP/empty_home" "$MINI/deploy/push-addon.sh" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+path_env, home_dir, script_path = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+env = dict(os.environ, PATH=path_env, HOME=home_dir)
+for k in list(env):
+    if k.startswith("OCR_") or k.startswith("CLASP_"):
+        env.pop(k)
+
+proc = subprocess.Popen(
+    ["bash", script_path, "--dry-run"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+responses = [
+    ("OCR_HOST", "interactive-addon.example.test\n"),
+    ("CLASP_SCRIPT_ID", "INTERACTIVE_SCRIPT_ID_1\n"),
+    ("Save these values", "y\n"),
+]
+idx = 0
+buf = ""
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 10.0)
+    if not rlist:
+        proc.kill()
+        raise SystemExit(f"timed out waiting for interactive prompt; output so far:\n{buf}")
+    try:
+        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if idx < len(responses) and responses[idx][0] in buf:
+        os.write(master_fd, responses[idx][1].encode("utf-8"))
+        idx += 1
+
+os.close(master_fd)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    raise SystemExit(f"interactive push-addon.sh failed with rc={rc}:\n{buf}")
+if "https://interactive-addon.example.test (scriptId: INTERACTIVE_SCRIPT_ID_1)" not in buf:
+    raise SystemExit(f"missing expected dry-run output:\n{buf}")
+PY
+
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fq '# Existing config' "$MINI/.env"
+grep -Fq 'KEEP_KEY=keep-value' "$MINI/.env"
+grep -Fq 'OCR_HOST=interactive-addon.example.test' "$MINI/.env"
+grep -Fq 'CLASP_SCRIPT_ID=INTERACTIVE_SCRIPT_ID_1' "$MINI/.env"
+
+printf 'push-addon.sh contract: dry run, clean staging, URL substitution, dirty guard, --allow-dirty, version guard, env/.env/file precedence, non-interactive failure, and interactive mode-600 persistence passed\n'
