@@ -12,6 +12,7 @@ on:
       - deploy/setup.sh
       - deploy/update.sh
       - deploy/push-addon.sh
+      - deploy/dotenv-helpers.sh
   workflow_dispatch:
 
 permissions:
