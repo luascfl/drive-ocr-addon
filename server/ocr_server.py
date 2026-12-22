@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.21"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.23"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -756,10 +756,12 @@ def sample_pages(pages, k=5):
 def detect_rotation(src, work, pages):
     """Clockwise rotation (0, 90, 180 or 270) that makes most of the document upright, by a vote of Tesseract's
     orientation detection (OSD) over a few sampled pages. Pages where OSD is unsure (blank, few characters, low
-    confidence) do not vote. A rotation needs a strict majority of the confident votes."""
+    confidence) do not vote. A rotation needs a strict majority of the confident votes, and sampling stops early as
+    soon as one orientation locks a strict majority over all possible remaining votes."""
     votes = []
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
-    for n in sample_pages(pages):
+    sampled = sample_pages(pages)
+    for idx, n in enumerate(sampled):
         base = os.path.join(work, f"osd{n:04d}")
         if run(["pdftoppm", "-r", "150", "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base]).returncode != 0:
             continue
@@ -769,6 +771,10 @@ def detect_rotation(src, work, pages):
         conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.MULTILINE)
         if rot and conf and float(conf.group(1)) >= OSD_MIN_CONF:
             votes.append(int(rot.group(1)) % 360)
+            remaining = len(sampled) - idx - 1
+            top_rot, top_count = collections.Counter(votes).most_common(1)[0]
+            if top_count * 2 > len(votes) + remaining:
+                return top_rot
     if not votes:
         return 0
     rot, count = collections.Counter(votes).most_common(1)[0]
@@ -1398,10 +1404,6 @@ def _ident_cache_get(h, now):
 
 def _ident_cache_put(h, key, exp, now):
     _ttl_cache_put(IDENT_CACHE, IDENT_CACHE_MAX, h, key, exp, now)
-
-
-def _neg_cache_hit(h, now):
-    return _ttl_cache_get(IDENT_NEG_CACHE, h, now) is not None
 
 
 def _neg_cache_put(h, now):
