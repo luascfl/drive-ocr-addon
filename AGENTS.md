@@ -6,9 +6,9 @@ Instructions and guidelines for contributors and coding agents working in `drive
 
 - `server/`: Python standard-library OCR HTTP server (`ocr_server.py`) and offline unit/integration suite (`test_server.py`).
 - `web/`: In-browser searchable-PDF module (`searchable-pdf.mjs`) and Bun test suite (`searchable-pdf.test.mjs`).
-- `deploy/`: Server provisioning (`setup.sh`), release update (`update.sh`), add-on push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`).
-- `addon/`: Google Workspace Apps Script source (`Code.gs`), manifest (`appsscript.json`), and offline Node test suite (`test_addon.js`).
-- `scripts/`: Local OCR pipeline, synthetic sample generators, and accuracy tooling.
+- `deploy/`: Server provisioning (`setup.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`).
+- `addon/`: Google Workspace Apps Script source (`Code.gs`), manifest (`appsscript.json`), and offline Node unit test suite (`test_addon.js`).
+- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), and accuracy tooling (`accuracy.py`, `test_accuracy.py`).
 
 ## Architecture constraints
 
@@ -45,7 +45,7 @@ ruff check .
 python3 -m py_compile server/*.py scripts/*.py
 for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
 python3 -m json.tool addon/appsscript.json > /dev/null
-for f in web/*.mjs; do node --check "$f"; done
+for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
 ```
 
 Notes:
@@ -119,7 +119,33 @@ bash deploy/test_push_addon.sh
 node addon/test_addon.js
 ```
 
-### 5. Version and syntax checks (`syntax-checks`)
+### 5. Python script tests (`script-tests`)
+
+Run the accuracy script test suite with the same fail-on-skip guard used in CI:
+
+```bash
+python3 - <<'PY'
+import sys
+import unittest
+
+program = unittest.main(
+    module=None,
+    argv=["unittest", "scripts.test_accuracy", "-v"],
+    exit=False,
+)
+result = program.result
+if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+    sys.exit(1)
+PY
+```
+
+For quick local runs without the fail-on-skip wrapper:
+
+```bash
+python3 -m unittest scripts.test_accuracy -v
+```
+
+### 6. Version bump tests (`syntax-checks`)
 
 ```bash
 python3 scripts/bump_version.py --check
