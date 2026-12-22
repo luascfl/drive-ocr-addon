@@ -314,4 +314,211 @@ if run --dry-run >/dev/null 2>&1; then
   exit 1
 fi
 [ ! -s "$TMP/log" ]  # version validation happens before any network action
-printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal, SSH jump routing and version guard passed\n'
+printf "var OCR_VERSION = '0.1.3';\n" > "$MINI/addon/Code.gs"
+
+# Ignore .env in miniature repo like the real .gitignore
+printf '.env\n' > "$MINI/.gitignore"
+git -C "$MINI" add .gitignore
+git -C "$MINI" commit -q -m "ignore .env"
+
+# 7. Direct environment variables work without legacy file overrides
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_PUBLIC_IP="198.51.100.10" \
+  OCR_HOST="env.example.test" \
+  OCR_SSH_KEY="$TMP/key" \
+  OCR_REMOTE_USER="envuser" \
+  "$MINI/deploy/update.sh" --dry-run
+)"
+grep -Fq 'https://env.example.test/health pinned to 198.51.100.10, upload ' <<< "$OUTPUT"
+grep -Fq 'envuser@198.51.100.10' <<< "$OUTPUT"
+
+# 8. .env loading and precedence (env > .env > legacy file overrides)
+cat > "$MINI/.env" <<EOF
+# Existing operator notes
+OCR_PUBLIC_IP=198.51.100.20
+OCR_HOST=dotenv.example.test
+OCR_SSH_KEY=$TMP/key
+OCR_REMOTE_USER=dotenvuser
+EOF
+chmod 600 "$MINI/.env"
+
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_IP_FILE="$TMP/cache/ip" \
+  OCR_HOST_FILE="$TMP/cache/host" \
+  "$MINI/deploy/update.sh" --dry-run
+)"
+grep -Fq 'https://dotenv.example.test/health pinned to 198.51.100.20' <<< "$OUTPUT"
+grep -Fq 'dotenvuser@198.51.100.20' <<< "$OUTPUT"
+
+OUTPUT="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/empty_home" \
+  OCR_PUBLIC_IP="198.51.100.30" \
+  OCR_HOST="override.example.test" \
+  "$MINI/deploy/update.sh" --dry-run
+)"
+grep -Fq 'https://override.example.test/health pinned to 198.51.100.30' <<< "$OUTPUT"
+grep -Fq 'dotenvuser@198.51.100.30' <<< "$OUTPUT"
+rm -f "$MINI/.env"
+
+# 9. Non-interactive shell fails fast with actionable error and ignores legacy ~/.cache or ~/.ssh/oci_console_rsa
+mkdir -p "$TMP/legacy_home/.cache" "$TMP/legacy_home/.ssh"
+printf '127.0.0.1\n' > "$TMP/legacy_home/.cache/ocr_micro_ip"
+printf 'legacy.example.test\n' > "$TMP/legacy_home/.cache/ocr_host"
+printf 'legacy key\n' > "$TMP/legacy_home/.ssh/oci_console_rsa"
+chmod 600 "$TMP/legacy_home/.ssh/oci_console_rsa"
+
+if ERR="$(
+  PATH="$BIN:$PATH" \
+  HOME="$TMP/legacy_home" \
+  "$MINI/deploy/update.sh" --dry-run </dev/null 2>&1
+)"; then
+  echo 'non-interactive run without config should have failed' >&2
+  exit 1
+fi
+grep -Fq 'non-interactive' <<< "$ERR"
+grep -Fq 'OCR_PUBLIC_IP' <<< "$ERR"
+grep -Fq 'OCR_HOST' <<< "$ERR"
+grep -Fq 'OCR_SSH_KEY' <<< "$ERR"
+grep -Fq '.env.example' <<< "$ERR"
+
+# 10. Interactive prompt saves idempotently to .env with mode 600 and preserves existing entries
+cat > "$MINI/.env" <<'EOF'
+# Keep this comment
+EXISTING_SETTING=keep-me
+EOF
+chmod 644 "$MINI/.env"
+
+python3 - "$BIN:$PATH" "$TMP/empty_home" "$MINI/deploy/update.sh" "$TMP/key" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+path_env, home_dir, script_path, key_path = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+env = dict(os.environ, PATH=path_env, HOME=home_dir)
+for k in list(env):
+    if k.startswith("OCR_"):
+        env.pop(k)
+
+proc = subprocess.Popen(
+    [script_path, "--dry-run"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+responses = [
+    ("OCR_PUBLIC_IP", "203.0.113.42\n"),
+    ("OCR_HOST", "\n"),  # accept default 203-0-113-42.nip.io
+    ("OCR_SSH_KEY", f"{key_path}\n"),
+    ("Save these values", "y\n"),
+]
+idx = 0
+buf = ""
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 10.0)
+    if not rlist:
+        proc.kill()
+        raise SystemExit(f"timed out waiting for interactive prompt; output so far:\n{buf}")
+    try:
+        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if idx < len(responses) and responses[idx][0] in buf:
+        os.write(master_fd, responses[idx][1].encode("utf-8"))
+        idx += 1
+
+os.close(master_fd)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    raise SystemExit(f"interactive update.sh failed with rc={rc}:\n{buf}")
+if "https://203-0-113-42.nip.io/health pinned to 203.0.113.42" not in buf:
+    raise SystemExit(f"missing expected dry-run output:\n{buf}")
+PY
+
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fq '# Keep this comment' "$MINI/.env"
+grep -Fq 'EXISTING_SETTING=keep-me' "$MINI/.env"
+grep -Fq 'OCR_PUBLIC_IP=203.0.113.42' "$MINI/.env"
+grep -Fq 'OCR_HOST=203-0-113-42.nip.io' "$MINI/.env"
+grep -Fq "OCR_SSH_KEY=$TMP/key" "$MINI/.env"
+
+# Re-running interactive configuration when one key is removed preserves the rest and keeps mode 600
+grep -v '^OCR_HOST=' "$MINI/.env" > "$MINI/.env.tmp"
+mv "$MINI/.env.tmp" "$MINI/.env"
+chmod 600 "$MINI/.env"
+
+python3 - "$BIN:$PATH" "$TMP/empty_home" "$MINI/deploy/update.sh" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+path_env, home_dir, script_path = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+env = dict(os.environ, PATH=path_env, HOME=home_dir)
+for k in list(env):
+    if k.startswith("OCR_"):
+        env.pop(k)
+
+proc = subprocess.Popen(
+    [script_path, "--dry-run"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+responses = [
+    ("OCR_HOST", "custom.example.test\n"),
+    ("Save these values", "y\n"),
+]
+idx = 0
+buf = ""
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 10.0)
+    if not rlist:
+        proc.kill()
+        raise SystemExit(f"timed out waiting for second interactive prompt; output so far:\n{buf}")
+    try:
+        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if idx < len(responses) and responses[idx][0] in buf:
+        os.write(master_fd, responses[idx][1].encode("utf-8"))
+        idx += 1
+
+os.close(master_fd)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    raise SystemExit(f"second interactive update.sh failed with rc={rc}:\n{buf}")
+PY
+
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fq '# Keep this comment' "$MINI/.env"
+grep -Fq 'EXISTING_SETTING=keep-me' "$MINI/.env"
+grep -Fq 'OCR_PUBLIC_IP=203.0.113.42' "$MINI/.env"
+grep -Fq 'OCR_HOST=custom.example.test' "$MINI/.env"
+grep -Fq "OCR_SSH_KEY=$TMP/key" "$MINI/.env"
+[ "$(grep -c '^OCR_HOST=' "$MINI/.env")" = "1" ]
+
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal, SSH jump routing, version guard, env/.env/file precedence, non-interactive failure, and interactive mode-600 persistence passed\n'
