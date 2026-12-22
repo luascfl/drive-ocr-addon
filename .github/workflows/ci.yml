@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -88,6 +89,17 @@ jobs:
 
       - name: Run Bun web test suite
         run: bun test web/searchable-pdf.test.mjs
+
+  addon-tests:
+    name: Add-on tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run Apps Script add-on test suite
+        run: node addon/test_addon.js
 
   deploy-tests:
     name: Deploy contract tests
