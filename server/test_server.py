@@ -1526,10 +1526,10 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
         self.logs.clear()
 
-    def _request(self, method, path, headers=None, timeout=10.0):
+    def _request(self, method, path, headers=None, timeout=10.0, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
             raw = resp.read()
             return resp.status, dict(resp.getheaders()), json.loads(raw or b"{}")
@@ -1891,6 +1891,136 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         self.assertEqual(statuses, [200] * 9)
         self.assertLessEqual(peak, 3)
         self.assertTrue(all(t == 7.5 for t in seen_timeouts))
+
+    def test_get_job_404_releases_jobs_lock_before_writing_response(self):
+        ana = tok("ana_404")
+        bia = tok("bia_404")
+        bia_key = S.identify(bia)
+        now = time.time()
+        with S.JOBS_LOCK:
+            S.JOBS["other_user_job"] = {
+                "id": "other_user_job",
+                "status": "queued",
+                "created": now,
+                "action": "replace",
+                "_user": bia_key,
+            }
+
+        orig_send = S.Handler._send
+        try:
+            for path in ("/jobs/missing_job_01", "/jobs/other_user_job"):
+                with self.subTest(path=path):
+                    stalled = threading.Event()
+                    release = threading.Event()
+                    lock_held = [None]
+
+                    def stalled_send(handler, code, body=b"", ctype="application/json", extra=None,
+                                     _stalled=stalled, _release=release, _lock_held=lock_held):
+                        if code == 404:
+                            acquired = S.JOBS_LOCK.acquire(blocking=False)
+                            _lock_held[0] = not acquired
+                            if acquired:
+                                S.JOBS_LOCK.release()
+                            _stalled.set()
+                            _release.wait(timeout=5.0)
+                        return orig_send(handler, code, body, ctype, extra)
+
+                    S.Handler._send = stalled_send
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        fut = pool.submit(
+                            self._request,
+                            "GET",
+                            path,
+                            {"Authorization": "Bearer " + ana},
+                        )
+                        self.assertTrue(stalled.wait(timeout=5.0))
+                        t0 = time.monotonic()
+                        h_status, _, h_body = self._request("GET", "/health", timeout=2.0)
+                        health_elapsed = time.monotonic() - t0
+                        release.set()
+                        status, _, body = fut.result(timeout=5.0)
+
+                    self.assertFalse(lock_held[0])
+                    self.assertEqual(h_status, 200)
+                    self.assertTrue(h_body.get("ok"))
+                    self.assertLess(health_elapsed, 0.25)
+                    self.assertEqual(status, 404)
+                    self.assertEqual(body, {"error": "unknown or expired job"})
+        finally:
+            S.Handler._send = orig_send
+            with S.JOBS_LOCK:
+                S.JOBS.clear()
+
+    def test_post_job_429_releases_jobs_lock_before_writing_response(self):
+        ana = tok("ana_429")
+        ana_key = S.identify(ana)
+        now = time.time()
+        orig_send = S.Handler._send
+        orig_langs = S.INSTALLED_LANGS
+        orig_active_max = S.USER_ACTIVE_MAX
+        orig_daily_max = S.USER_DAILY_MAX
+        stalled = threading.Event()
+        release = threading.Event()
+        lock_held = [None]
+
+        def stalled_send(handler, code, body=b"", ctype="application/json", extra=None):
+            if code == 429:
+                acquired = S.JOBS_LOCK.acquire(blocking=False)
+                lock_held[0] = not acquired
+                if acquired:
+                    S.JOBS_LOCK.release()
+                stalled.set()
+                release.wait(timeout=5.0)
+            return orig_send(handler, code, body, ctype, extra)
+
+        try:
+            S.INSTALLED_LANGS = ("por", "eng")
+            S.USER_ACTIVE_MAX = 1
+            S.USER_DAILY_MAX = 30
+            with S.JOBS_LOCK:
+                S.JOBS["active_job_429"] = {
+                    "id": "active_job_429",
+                    "status": "queued",
+                    "created": now,
+                    "action": "replace",
+                    "_user": ana_key,
+                }
+                S.USER_JOBS[ana_key] = [now - 90000, now]
+            S.Handler._send = stalled_send
+
+            payload = json.dumps({"fileId": "ARQUIVO_429_STALL"}).encode()
+            headers = {
+                "Authorization": "Bearer " + ana,
+                "Content-Type": "application/json",
+                "Content-Length": str(len(payload)),
+            }
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self._request, "POST", "/jobs", headers, 10.0, payload)
+                self.assertTrue(stalled.wait(timeout=5.0))
+                t0 = time.monotonic()
+                h_status, _, h_body = self._request("GET", "/health", timeout=2.0)
+                health_elapsed = time.monotonic() - t0
+                release.set()
+                status, resp_headers, body = fut.result(timeout=5.0)
+
+            self.assertFalse(lock_held[0])
+            self.assertEqual(h_status, 200)
+            self.assertTrue(h_body.get("ok"))
+            self.assertLess(health_elapsed, 0.25)
+            self.assertEqual(status, 429)
+            self.assertEqual(resp_headers.get("Retry-After"), "60")
+            self.assertEqual(body, {"error": "active_limit", "error_details": {"active": 1, "max_active": 1}})
+            with S.JOBS_LOCK:
+                self.assertEqual(S.USER_JOBS.get(ana_key), [now])
+                self.assertEqual(list(S.JOBS.keys()), ["active_job_429"])
+        finally:
+            S.Handler._send = orig_send
+            S.INSTALLED_LANGS = orig_langs
+            S.USER_ACTIVE_MAX = orig_active_max
+            S.USER_DAILY_MAX = orig_daily_max
+            with S.JOBS_LOCK:
+                S.JOBS.clear()
+                S.USER_JOBS.clear()
 
 
 class StreamingIO(unittest.TestCase):
