@@ -178,6 +178,20 @@ function blockingActionFor_(entry) {
   return null;
 }
 
+function conflictingActiveAction_(activeEntry, targetAction) {
+  if (!activeEntry) return null;
+  var blocking = blockingActionFor_(activeEntry);
+  if (blocking) return blocking;
+  if (targetAction === 'flatten' && activeEntry.flatten) return 'flatten';
+  return null;
+}
+
+function formatActiveConflictNotice_(conflictAction, title) {
+  var label = OCR_ACTION_LABELS[conflictAction] || 'OCR';
+  var name = String(title || 'this PDF').replace(/[\s\u0000-\u001f]+/g, ' ').trim() || 'this PDF';
+  return label + ' is already running for ' + name + '. Wait for it to finish before retrying.';
+}
+
 function latestJobByFile_(jobs) {
   var latest = {};
   (jobs || []).forEach(function (j) {
@@ -894,6 +908,15 @@ function reconcilePendingQueue_(allItems, options) {
 function appendJobs_(newJobs) {
   if (!newJobs || !newJobs.length) return;
   var jobs = loadJobs_();
+  var newFileIds = {};
+  newJobs.forEach(function (j) {
+    if (j && j.fileId) newFileIds[j.fileId] = true;
+  });
+  jobs.forEach(function (j) {
+    if (j && j.fileId && newFileIds[j.fileId] && (j.status === 'error' || j.status === 'expired')) {
+      j.superseded = true;
+    }
+  });
   saveJobs_(jobs.concat(newJobs));
 }
 
@@ -1636,7 +1659,7 @@ function onOcrDriveRefresh(e) {
 /** Requests file access for the next queued PDF, starting any queued PDFs that already gained access. */
 function onOcrContinue(e) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var rec = reconcilePendingQueue_(allItems);
+  var rec = reconcilePendingQueue_(allItems, { recoveryOnly: !allItems.length });
   if (!rec.hadPending) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText('No pending permission requests.'))
@@ -1649,6 +1672,10 @@ function onOcrContinue(e) {
       .build();
   }
   if (rec.remainingQueue.length) {
+    if (!allItems.length && rec.remainingEntries.length && rec.remainingEntries[0].source !== 'recovery') {
+      rec.remainingEntries[0].source = 'recovery';
+      savePending_(rec.remainingEntries, rec.pendingAction, rec.pendingLang, rec.batchNotice);
+    }
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(rec.remainingQueue[0]).build();
   }
   var messages = [];
@@ -1673,6 +1700,29 @@ function onOcrCancelQueue(e) {
     .build();
 }
 
+function recoveryActionForError_(job) {
+  var code = job && job.error;
+  if (code === 'already_searchable' || code === 'overlay_unavailable') return 'flatten';
+  if (code === 'no_parents') return 'replace';
+  if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
+    return String(job.action || 'replace');
+  }
+  if (code === 'drive_not_found') return 'grant';
+  if (code === 'drive_auth') return 'reauthorize';
+  return null;
+}
+
+function canRecoverRecentJob_(job, latestJobs, activeFiles, targetAction) {
+  if (!job || job.superseded || !targetAction) return false;
+  if (!job.fileId) return targetAction === 'reauthorize';
+  if (latestJobs && latestJobs[job.fileId] !== job) return false;
+  var checkAction = (targetAction === 'grant' || targetAction === 'reauthorize')
+    ? String(job.action || 'replace')
+    : targetAction;
+  if (conflictingActiveAction_(activeFiles && activeFiles[job.fileId], checkAction)) return false;
+  return true;
+}
+
 function buildRecoveryButton_(job) {
   var code = job.error;
   var title = String(job.title || 'PDF');
@@ -1684,6 +1734,13 @@ function buildRecoveryButton_(job) {
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
         .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
+  }
+  if (code === 'no_parents') {
+    if (!job.fileId) return null;
+    return CardService.newTextButton().setText('Start OCR ' + shortTitle)
+      .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
+        .setParameters({ fileId: String(job.fileId), title: title, action: 'replace', origAction: origAction }));
   }
   if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
     if (!job.fileId) return null;
@@ -1780,11 +1837,13 @@ function formatRecentJobHtml_(job) {
   return lines.join('<br>');
 }
 
-function buildStatusCard_(notice) {
-  var sync = syncActiveJobs_(loadJobs_());
+function buildStatusCard_(notice, preSynced) {
+  var sync = preSynced || syncActiveJobs_(loadJobs_());
   var jobs = sync.jobs;
   var liveStates = sync.liveStates;
   var banner = sync.banner;
+  var latestJobs = latestJobByFile_(jobs);
+  var activeFiles = activeFileActions_(jobs);
 
   var activeJobs = [];
   var recentJobs = [];
@@ -1831,8 +1890,11 @@ function buildStatusCard_(notice) {
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
-          var recoverBtn = buildRecoveryButton_(j);
-          if (recoverBtn) recentSection.addWidget(recoverBtn);
+          var targetAction = recoveryActionForError_(j);
+          if (canRecoverRecentJob_(j, latestJobs, activeFiles, targetAction)) {
+            var recoverBtn = buildRecoveryButton_(j);
+            if (recoverBtn) recentSection.addWidget(recoverBtn);
+          }
         } else if (j.result_id && j.status === 'done') {
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + formatButtonFileName_(j.title))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
@@ -1842,9 +1904,11 @@ function buildStatusCard_(notice) {
           var expOrigAction = String(j.action || 'replace');
           recentSection.addWidget(CardService.newTextButton().setText('Open ' + expShortTitle)
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.fileId) + '/view')));
-          recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
-            .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-              .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
+          if (canRecoverRecentJob_(j, latestJobs, activeFiles, expOrigAction)) {
+            recentSection.addWidget(CardService.newTextButton().setText('Retry ' + expShortTitle)
+              .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
+                .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
+          }
         }
       });
       card.addSection(recentSection);
@@ -1886,6 +1950,22 @@ function onOcrRecover(e) {
   }
   if (!fileId) {
     return notify_('Select the PDF in Drive to run this action.');
+  }
+  var jobs = loadJobs_();
+  var activeFiles = activeFileActions_(jobs);
+  var conflict = conflictingActiveAction_(activeFiles[fileId], action);
+  if (conflict) {
+    var sync = syncActiveJobs_(jobs);
+    jobs = sync.jobs;
+    activeFiles = activeFileActions_(jobs);
+    conflict = conflictingActiveAction_(activeFiles[fileId], action);
+    if (conflict) {
+      var conflictNotice = formatActiveConflictNotice_(conflict, title);
+      return CardService.newActionResponseBuilder()
+        .setNotification(CardService.newNotification().setText(conflictNotice.slice(0, 140)))
+        .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_(conflictNotice, sync)))
+        .build();
+    }
   }
   try {
     var msg = startJob_({ id: fileId, title: title }, action);
