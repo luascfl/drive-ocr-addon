@@ -124,8 +124,8 @@ jobs:
       - name: Check Apps Script manifest JSON
         run: python3 -m json.tool addon/appsscript.json > /dev/null
 
-      - name: Check web JavaScript module syntax
+      - name: Check JavaScript syntax
         run: |
-          for file in web/*.mjs; do
+          for file in web/*.mjs addon/test_addon.js; do
             node --check "$file"
           done
