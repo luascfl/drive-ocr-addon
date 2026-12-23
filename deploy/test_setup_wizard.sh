@@ -23,18 +23,19 @@ mkdir -p "$BIN" "$MINI/deploy" "$MINI/addon" "$MINI/server" "$CAPTURE" \
 cp "$ROOT/deploy/setup.sh" "$MINI/deploy/setup.sh"
 cp "$ROOT/deploy/init-self-host.sh" "$MINI/deploy/init-self-host.sh"
 cp "$ROOT/deploy/push-addon.sh" "$MINI/deploy/push-addon.sh"
-chmod +x "$MINI/deploy/setup.sh" "$MINI/deploy/init-self-host.sh" "$MINI/deploy/push-addon.sh"
+cp "$ROOT/deploy/update.sh" "$MINI/deploy/update.sh"
+chmod +x "$MINI/deploy/setup.sh" "$MINI/deploy/init-self-host.sh" "$MINI/deploy/push-addon.sh" "$MINI/deploy/update.sh"
 
 printf '0.1.22\n' > "$MINI/VERSION"
 printf '#!/usr/bin/env python3\nVERSION = "0.1.22"\n' > "$MINI/server/ocr_server.py"
 printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.22';\n" > "$MINI/addon/Code.gs"
 printf '{"timeZone":"America/Bahia","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
-printf '.clasp.json\n' > "$MINI/.gitignore"
+printf '.env\n.clasp.json\n' > "$MINI/.gitignore"
 
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh .gitignore
+git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh deploy/update.sh .gitignore
 git -C "$MINI" commit -q -m "initial"
 
 cat > "$BIN/clasp" <<'EOF'
@@ -237,6 +238,8 @@ DRY_OUT="$(
   bash "$MINI/deploy/init-self-host.sh" --non-interactive --dry-run
 )"
 grep -Fq 'Dry run complete.' <<< "$DRY_OUT"
+grep -Fq "Local deploy env: write $MINI/.env (OCR_HOST, OCR_PUBLIC_IP, CLASP_SCRIPT_ID; mode 600)" <<< "$DRY_OUT"
+[ ! -e "$MINI/.env" ]
 [ ! -e "$WIZARD_HOST_FILE" ]
 [ ! -e "$WIZARD_IP_FILE" ]
 [ ! -e "$WIZARD_CLASP" ]
@@ -281,6 +284,47 @@ grep -Fxq 'Environment=OCR_MAX_PAGES=75' "$SYSTEMD_DIR/ocr_wizard.service"
 WIZARD_TOKEN1="$(grep '^OCR_TOKEN=' "$WIZARD_ETC" | cut -d= -f2-)"
 [ "${#WIZARD_TOKEN1}" -eq 40 ]
 grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$WIZARD_ETC"
+[ -f "$MINI/.env" ]
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fxq 'OCR_HOST=203-0-113-20.nip.io' "$MINI/.env"
+grep -Fxq 'OCR_PUBLIC_IP=203.0.113.20' "$MINI/.env"
+grep -Fxq 'CLASP_SCRIPT_ID=SCRIPT_FRESH_123' "$MINI/.env"
+! grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"
+
+# Verify non-interactive handoff to push-addon.sh and update.sh using .env only
+# (no OCR_HOST_FILE / OCR_IP_FILE exported, and clean HOME without ~/.cache).
+CLEAN_HOME="$TMP/clean_home"
+mkdir -p "$CLEAN_HOME"
+FAKE_KEY="$TMP/fake_id_ed25519"
+printf 'fake-key\n' > "$FAKE_KEY"
+chmod 600 "$FAKE_KEY"
+
+mv "$WIZARD_CLASP" "$TMP/wizard.clasp.json.bak"
+PUSH_HANDOFF_OUT="$(
+  env -i PATH="$PATH" HOME="$CLEAN_HOME" \
+    bash "$MINI/deploy/push-addon.sh" --dry-run </dev/null
+)"
+mv "$TMP/wizard.clasp.json.bak" "$WIZARD_CLASP"
+grep -Fq 'Dry run: add-on release 0.1.22 staged for https://203-0-113-20.nip.io (scriptId: SCRIPT_FRESH_123).' <<< "$PUSH_HANDOFF_OUT"
+
+UPDATE_HANDOFF_OUT="$(
+  env -i PATH="$PATH" HOME="$CLEAN_HOME" OCR_SSH_KEY="$FAKE_KEY" \
+    bash "$MINI/deploy/update.sh" --dry-run </dev/null
+)"
+grep -Fq 'Would check https://203-0-113-20.nip.io/health pinned to 203.0.113.20' <<< "$UPDATE_HANDOFF_OUT"
+
+# Seed unrelated comment/entry in .env and conflicting legacy cache values to verify
+# .env precedence and preservation of unrelated entries on re-run.
+cat > "$MINI/.env" <<'EOF'
+# Operator local notes
+OCR_HOST=203-0-113-20.nip.io
+OCR_PUBLIC_IP=203.0.113.20
+CLASP_SCRIPT_ID=SCRIPT_FRESH_123
+OCR_SSH_KEY=~/.ssh/custom_key
+EOF
+chmod 600 "$MINI/.env"
+printf 'stale.cache.example\n' > "$WIZARD_HOST_FILE"
+printf '198.51.100.99\n' > "$WIZARD_IP_FILE"
 
 # 7. Idempotent interactive re-run: detects existing values, updates host only, preserves OCR_TOKEN
 # Inputs:
@@ -320,5 +364,92 @@ WIZARD_TOKEN2="$(grep '^OCR_TOKEN=' "$WIZARD_ETC" | cut -d= -f2-)"
 grep -Fq '"scriptId": "SCRIPT_FRESH_123"' "$WIZARD_CLASP"
 grep -Fq "var OCR_URL = 'https://ocr.custom.example.com';" "$CAPTURE/Code.gs"
 grep -Fxq 'Environment=OCR_MAX_PAGES=75' "$SYSTEMD_DIR/ocr_wizard.service"
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fxq '# Operator local notes' "$MINI/.env"
+grep -Fxq 'OCR_HOST=ocr.custom.example.com' "$MINI/.env"
+grep -Fxq 'OCR_PUBLIC_IP=203.0.113.20' "$MINI/.env"
+grep -Fxq 'CLASP_SCRIPT_ID=SCRIPT_FRESH_123' "$MINI/.env"
+grep -Fxq 'OCR_SSH_KEY=~/.ssh/custom_key' "$MINI/.env"
+[ "$(grep -c '^OCR_HOST=' "$MINI/.env")" -eq 1 ]
+[ "$(grep -c '^OCR_PUBLIC_IP=' "$MINI/.env")" -eq 1 ]
+[ "$(grep -c '^CLASP_SCRIPT_ID=' "$MINI/.env")" -eq 1 ]
+! grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"
 
-printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, fresh wizard, and idempotent re-run passed\n'
+# 8. Interactive PTY bootstrap OAuth flow: pressing Enter at Step 4 selects
+# placeholder.apps.googleusercontent.com and prints the bootstrap reminder in Next Steps.
+BOOT_ETC="$TMP/boot_etc/env"
+BOOT_ENV="$TMP/boot.env"
+BOOT_HOST_FILE="$CACHE_DIR/boot_host"
+BOOT_IP_FILE="$CACHE_DIR/boot_ip"
+BOOT_CLASP="$TMP/boot.clasp.json"
+
+# Inputs:
+#   Public IP: (blank -> omitted from .env)
+#   Host: boot.example.com
+#   Max pages: (Enter -> default 60)
+#   Scan server logs?: n
+#   OCR_ALLOWED_AUD: (Enter -> default placeholder.apps.googleusercontent.com)
+#   CLASP_SCRIPT_ID: (blank -> skip add-on)
+#   Apply settings?: y
+BOOT_OUT="$(run_pty 20 "\nboot.example.com\n\nn\n\n\ny" -- \
+  env \
+    PATH="$BIN:$PATH" \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_ENV_FILE="$BOOT_ETC" \
+    DEPLOY_ENV_FILE="$BOOT_ENV" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server_boot.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr_boot.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_boot.conf" \
+    OCR_HOST_FILE="$BOOT_HOST_FILE" \
+    OCR_IP_FILE="$BOOT_IP_FILE" \
+    CLASP_CONFIG_FILE="$BOOT_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh")"
+
+grep -Fq 'placeholder.apps.googleusercontent.com' <<< "$BOOT_OUT"
+grep -Fq 'Bootstrap OAuth reminder:' <<< "$BOOT_OUT"
+grep -Fq 'auth_rejected' <<< "$BOOT_OUT"
+grep -Fxq 'OCR_ALLOWED_AUD=placeholder.apps.googleusercontent.com' "$BOOT_ETC"
+[ "$(stat -c '%a' "$BOOT_ENV")" = "600" ]
+grep -Fxq 'OCR_HOST=boot.example.com' "$BOOT_ENV"
+! grep -Eq '^(export[[:space:]]+)?(OCR_PUBLIC_IP|CLASP_SCRIPT_ID|OCR_TOKEN|OCR_ALLOWED_AUD)=' "$BOOT_ENV"
+BOOT_TOKEN1="$(grep '^OCR_TOKEN=' "$BOOT_ETC" | cut -d= -f2-)"
+
+# Re-run bootstrap wizard with log discovery: discovered real AUD overrides placeholder
+# as default while preserving OCR_TOKEN and .env.
+# Inputs:
+#   Public IP: (Enter -> blank)
+#   Host: (Enter -> keep boot.example.com from .env)
+#   Max pages: (Enter -> keep 60)
+#   Scan server logs?: y  (discovers old-111.apps.googleusercontent.com)
+#   OCR_ALLOWED_AUD: (Enter -> accepts discovered old-111.apps.googleusercontent.com)
+#   Apply settings?: y
+BOOT_RERUN_OUT="$(run_pty 20 "\n\n\ny\n\ny" -- \
+  env \
+    PATH="$BIN:$PATH" \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_LOG_CMD="cat '$TMP/sample.log'" \
+    OCR_ENV_FILE="$BOOT_ETC" \
+    DEPLOY_ENV_FILE="$BOOT_ENV" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server_boot.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr_boot.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_boot.conf" \
+    OCR_HOST_FILE="$BOOT_HOST_FILE" \
+    OCR_IP_FILE="$BOOT_IP_FILE" \
+    CLASP_CONFIG_FILE="$BOOT_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --skip-addon)"
+
+grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$BOOT_ETC"
+[ "$(grep '^OCR_TOKEN=' "$BOOT_ETC" | cut -d= -f2-)" = "$BOOT_TOKEN1" ]
+! grep -Fq 'Bootstrap OAuth reminder:' <<< "$BOOT_RERUN_OUT"
+
+printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, and idempotent re-run passed\n'
