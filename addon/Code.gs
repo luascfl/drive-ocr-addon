@@ -130,7 +130,8 @@ var I18N = {
       },
       created_elsewhere: {
         title: 'Created in another folder',
-        detail: 'Google Drive saved the copy in a different folder. Check My Drive for the file.'
+        detail: 'Google Drive saved the copy in a different folder. Check My Drive for the file.',
+        detail_with_link: 'Google Drive saved the copy in a different folder. Open it directly below.'
       },
       internal: {
         title: 'Internal error',
@@ -386,7 +387,8 @@ var I18N = {
       },
       created_elsewhere: {
         title: 'Criado em outra pasta',
-        detail: 'O Google Drive salvou a c\u00f3pia em uma pasta diferente. Verifique o Meu Drive.'
+        detail: 'O Google Drive salvou a c\u00f3pia em uma pasta diferente. Verifique o Meu Drive.',
+        detail_with_link: 'O Google Drive salvou a c\u00f3pia em uma pasta diferente. Abra o arquivo diretamente abaixo.'
       },
       internal: {
         title: 'Erro interno',
@@ -900,12 +902,14 @@ function formatQuotaError_(body) {
   return t_('quota_generic');
 }
 
-function formatJobError_(code, details) {
+function formatJobError_(code, details, hasResultId) {
   var d = details || {};
   var errors = msg_().errors || {};
   var entry = errors[code];
   var title = entry ? entry.title : String(code || t_('error_fallback_title'));
-  var detail = entry ? entry.detail : t_('error_fallback_detail');
+  var detail = (hasResultId && entry && entry.detail_with_link)
+    ? entry.detail_with_link
+    : (entry ? entry.detail : t_('error_fallback_detail'));
   if (code === 'too_many_pages' && d.pages !== undefined && d.max_pages !== undefined) {
     detail = t_('error_too_many_pages_detail', { pages: d.pages, max_pages: d.max_pages });
   } else if (code === 'too_large' && d.size_mb !== undefined && d.max_mb !== undefined) {
@@ -2208,6 +2212,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     actionsSection.addWidget(CardService.newTextParagraph().setText(replaceNoticeText));
   }
   var primaryJobCount = startInPrimary ? toStart : (promoteFlatten ? toFlatten : 0);
+  var atCapacity = activeJobCount >= maxActiveJobs;
   if (primaryJobCount > 0 && (primaryJobCount + activeJobCount) > maxActiveJobs) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(
       escapeHtml_(formatConcurrencyNotice_(primaryJobCount, activeJobCount, maxActiveJobs))
@@ -2216,7 +2221,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (startInPrimary) {
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_start_ocr_count', { count: toStart }))
-      .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
+      .setTextButtonStyle(atCapacity ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
     hasActions = true;
   }
@@ -2226,7 +2231,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     }
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_flatten_count', { count: toFlatten }))
-      .setTextButtonStyle(startInPrimary ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setTextButtonStyle((startInPrimary || atCapacity) ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     hasActions = true;
   }
@@ -2351,9 +2356,10 @@ function runAction_(e, action) {
     if (action === 'flatten') return !!(entry.flatten || blockingActionFor_(entry));
     return (action === 'replace' || action === 'revert') && !!blockingActionFor_(entry);
   });
+  var initialSync = null;
   if (needsSync) {
-    var sync = syncActiveJobs_(jobs);
-    jobs = sync.jobs;
+    initialSync = syncActiveJobs_(jobs);
+    jobs = initialSync.jobs;
     activeFiles = activeFileActions_(jobs);
   }
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
@@ -2410,6 +2416,33 @@ function runAction_(e, action) {
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
       .build();
   }
+  var activeLimitSync = null;
+  if (needAccessEntries.length && !capacityLimited) {
+    var currentJobs = createdJobs.length ? loadJobs_() : jobs;
+    var activeCount = countActiveJobs_(currentJobs);
+    if (activeCount > 0) {
+      var maxActiveJobs = getMaxActiveJobs_();
+      if (activeCount >= maxActiveJobs) {
+        if (initialSync && !createdJobs.length) {
+          activeLimitSync = initialSync;
+        } else {
+          var syncOpts = createdJobs.length ? buildFreshStatusOpts_(createdJobs) : undefined;
+          activeLimitSync = syncActiveJobs_(currentJobs, syncOpts);
+        }
+        currentJobs = activeLimitSync.jobs;
+        activeCount = countActiveJobs_(currentJobs);
+        if (activeCount >= maxActiveJobs) {
+          capacityLimited = true;
+          counts.activeLimit = true;
+          counts.failed += needAccessEntries.length;
+          counts.lastError = formatQuotaError_({
+            error_code: 'active_limit',
+            error_details: { active: activeCount, max_active: maxActiveJobs }
+          });
+        }
+      }
+    }
+  }
   if (needAccessEntries.length && !capacityLimited) {
     counts.queued = needAccessEntries.length;
     var batchNotice = (counts.started > 0 || counts.failed > 0)
@@ -2426,7 +2459,7 @@ function runAction_(e, action) {
   var summary = formatBatchSummary_(action, counts);
   if (counts.started > 0) {
     var statusNotice = counts.failed > 0 ? formatBatchFailureNotice_(counts) : null;
-    var freshOpts = buildFreshStatusOpts_(createdJobs);
+    var freshOpts = activeLimitSync || buildFreshStatusOpts_(createdJobs);
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice, freshOpts)))
@@ -2437,7 +2470,7 @@ function runAction_(e, action) {
     if (counts.activeLimit) {
       return CardService.newActionResponseBuilder()
         .setNotification(CardService.newNotification().setText(summary))
-        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice)))
+        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice, activeLimitSync)))
         .build();
     }
     return CardService.newActionResponseBuilder()
@@ -2635,7 +2668,7 @@ function formatRecentJobHtml_(job) {
     lines.push(escapeHtml_(doneLabel) + timeSuffix);
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
   } else if (job.status === 'error') {
-    var errInfo = formatJobError_(job.error, job.error_details);
+    var errInfo = formatJobError_(job.error, job.error_details, !!job.result_id);
     lines.push(t_('status_failed_prefix', { title: escapeHtml_(errInfo.title) }) + timeSuffix);
     lines.push(escapeHtml_(errInfo.detail));
   } else if (job.status === 'expired') {
@@ -2700,6 +2733,10 @@ function buildStatusCard_(notice, opts) {
       recentJobs.forEach(function (j) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
+          if (j.error === 'created_elsewhere' && j.result_id) {
+            recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.title) }))
+              .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.result_id) + '/view')));
+          }
           var targetAction = recoveryActionForError_(j);
           if (canRecoverRecentJob_(j, latestJobs, activeFiles, targetAction)) {
             var recoverBtn = buildRecoveryButton_(j);
