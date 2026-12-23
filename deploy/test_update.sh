@@ -147,7 +147,10 @@ grep -Fq 'Dry run: local release 0.1.3 is consistent.' <<< "$OUTPUT"
 
 OUTPUT="$(run --check)"
 grep -Fq 'Server is idle (currently 0.1.2); no changes (--check).' <<< "$OUTPUT"
-! grep -qE '^(scp|ssh) ' "$TMP/log"  # check makes no SSH or SCP call
+if grep -qE '^(scp|ssh) ' "$TMP/log"; then
+  echo 'check should make no SSH or SCP call' >&2
+  exit 1
+fi
 
 # 2. Normal deploy with mktemp staging and SHA-256 verification
 : > "$TMP/log"
@@ -279,7 +282,10 @@ if run >/dev/null 2>&1; then
   echo 'busy server should have refused deployment' >&2
   exit 1
 fi
-! grep -qE '^(scp|ssh) ' "$TMP/log"  # refusal happens before SCP or SSH
+if grep -qE '^(scp|ssh) ' "$TMP/log"; then
+  echo 'busy refusal should happen before SCP or SSH' >&2
+  exit 1
+fi
 
 # 5b. Optional SSH target host and ProxyJump keep curl pinned to public IP while routing SSH/SCP via jump
 : > "$TMP/log"
@@ -293,7 +299,10 @@ grep -Fq 'ProxyCommand=ssh ' "$TMP/log"
 grep -Fq ' -W %h:%p ubuntu@100.88.159.110' "$TMP/log"
 grep -Fq 'test@10.0.1.252' "$TMP/log"
 grep -Fq 'scp ' "$TMP/log"
-! grep -Fq 'test@127.0.0.1' "$TMP/log"
+if grep -Fq 'test@127.0.0.1' "$TMP/log"; then
+  echo 'SSH/SCP should not target public IP when OCR_SSH_HOST is set' >&2
+  exit 1
+fi
 
 # 5c. Post-restart health check retries transient 502 errors while the server binds its port
 : > "$TMP/log"

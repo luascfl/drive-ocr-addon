@@ -32,10 +32,18 @@ git config core.hooksPath .githooks
 
 ## Static lint and syntax checks (CI parity)
 
-Run the exact same strict checks enforced by `.githooks/pre-commit`, `.github/workflows/lint.yml`, and `.github/workflows/ci.yml`:
+Required tools in `PATH`: `ruff` (for `.githooks/pre-commit`), `python3`, `bash`, `shellcheck`, and `node`.
+
+Run the exact same strict checks enforced by `.githooks/pre-commit` and `.github/workflows/lint.yml` (runs `ruff check .` plus `./scripts/check_static.sh`):
 
 ```bash
 ./.githooks/pre-commit
+```
+
+Or run the shared static checks invoked by `.githooks/pre-commit`, `.github/workflows/lint.yml`, and the `syntax-checks` job in `.github/workflows/ci.yml` directly (does not require `ruff`):
+
+```bash
+./scripts/check_static.sh
 ```
 
 Or run each check individually:
@@ -43,14 +51,18 @@ Or run each check individually:
 ```bash
 ruff check .
 python3 -m py_compile server/*.py scripts/*.py
-for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+python3 scripts/bump_version.py --check
 python3 -m json.tool addon/appsscript.json > /dev/null
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+shellcheck -S style deploy/*.sh scripts/*.sh .githooks/pre-commit
 for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
+node -e "const fs = require('node:fs'); const vm = require('node:vm'); new vm.Script(fs.readFileSync('addon/Code.gs', 'utf8'), { filename: 'addon/Code.gs' });"
 ```
 
 Notes:
 - Ruff rules are configured strictly in `pyproject.toml`. Do not disable or ignore rules to silence violations.
-- `addon/Code.gs` is intentionally excluded from `node --check` because Node rejects the `.gs` extension.
+- `shellcheck` runs in strict mode (`-S style`); do not add global rule exclusions or ignore non-zero exit codes.
+- `addon/Code.gs` is syntax-checked using Node.js `node:vm` (`new vm.Script(..., { filename: 'addon/Code.gs' })`) because `node --check` rejects the `.gs` extension.
 
 ## Local verification (CI parity)
 

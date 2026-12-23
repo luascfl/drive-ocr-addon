@@ -112,25 +112,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Check Python syntax
-        run: python3 -m py_compile server/*.py scripts/*.py
-
-      - name: Verify synchronized version and bump script tests
+      - name: Ensure shellcheck is installed
         run: |
-          python3 scripts/bump_version.py --check
-          python3 -m unittest scripts.test_bump_version -v
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq shellcheck
+          fi
 
-      - name: Check shell script syntax
-        run: bash -n deploy/*.sh scripts/*.sh
+      - name: Run shared static checks
+        run: ./scripts/check_static.sh
 
-      - name: Check Apps Script manifest JSON
-        run: python3 -m json.tool addon/appsscript.json > /dev/null
-
-      - name: Check JavaScript syntax
-        run: |
-          for file in web/*.mjs addon/test_addon.js; do
-            node --check "$file"
-          done
+      - name: Run version bump script tests
+        run: python3 -m unittest scripts.test_bump_version -v
 
   addon-tests:
     name: Add-on tests
