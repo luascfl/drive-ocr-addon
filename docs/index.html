@@ -14,6 +14,7 @@
     --code-fg: #202124;
     --link-fg: #1a56db;
     --border: #dadce0;
+    --control-border: #767676;
     --btn-active-bg: #1a56db;
     --btn-active-fg: #ffffff;
   }
@@ -26,6 +27,7 @@
       --code-fg: #e8eaed;
       --link-fg: #8ab4f8;
       --border: #3c4043;
+      --control-border: #8e918f;
       --btn-active-bg: #8ab4f8;
       --btn-active-fg: #121212;
     }
@@ -42,7 +44,7 @@
     font-size: .9rem;
     padding: .3rem .75rem;
     border-radius: 999px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     background-color: var(--bg);
     color: var(--fg);
     cursor: pointer;
@@ -58,8 +60,8 @@
 </head>
 <body>
 <nav class="lang-switch" aria-label="Language">
-  <button type="button" data-lang-btn="en" aria-pressed="true">English</button>
-  <button type="button" data-lang-btn="pt-BR" aria-pressed="false">Português (Brasil)</button>
+  <button type="button" data-lang-btn="en" lang="en" aria-pressed="true">English</button>
+  <button type="button" data-lang-btn="pt-BR" lang="pt-BR" aria-pressed="false">Português (Brasil)</button>
 </nav>
 
 <main data-lang-block="en">
