@@ -80,4 +80,5 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       ref: ${{ needs.bump.outputs.target_sha }}
+      verified: true
     secrets: inherit
