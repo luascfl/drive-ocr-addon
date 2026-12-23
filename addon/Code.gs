@@ -562,18 +562,27 @@ var I18N = {
   }
 };
 
+var uiLangCache_ = null;
+
+function resetUiLangCache_() {
+  uiLangCache_ = null;
+}
+
 function normalizeUiLang_(lang) {
   return lang === 'pt-BR' ? 'pt-BR' : DEFAULT_UI_LANG;
 }
 
 function getUiLang_() {
+  if (uiLangCache_ !== null) return uiLangCache_;
   var saved = PropertiesService.getUserProperties().getProperty(PROP_UI_LANG);
-  return normalizeUiLang_(saved);
+  uiLangCache_ = normalizeUiLang_(saved);
+  return uiLangCache_;
 }
 
 function setUiLang_(lang) {
   var normalized = normalizeUiLang_(lang);
   PropertiesService.getUserProperties().setProperty(PROP_UI_LANG, normalized);
+  uiLangCache_ = normalized;
   return normalized;
 }
 

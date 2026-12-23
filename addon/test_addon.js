@@ -22,6 +22,7 @@ function createHarness(options) {
     fetchCalls,
     tokenCalls: 0,
     propGets: 0,
+    propGetKeys: [],
     propSets: 0,
     propSetKeys: [],
   };
@@ -197,6 +198,7 @@ function createHarness(options) {
       return {
         getProperty(k) {
           stats.propGets++;
+          stats.propGetKeys.push(k);
           return Object.prototype.hasOwnProperty.call(propsStore, k) ? propsStore[k] : null;
         },
         setProperty(k, v) {
@@ -5323,6 +5325,117 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   ];
   h.ctx.onOcrFlatten({ drive: { selectedItems: both } });
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
+});
+
+test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLangChange, explicit lang overrides, and resetUiLangCache_', () => {
+  function countUiLangGets(h) {
+    return h.stats.propGetKeys.filter((k) => k === 'OCR_UI_LANG').length;
+  }
+  function makePdfs(n) {
+    return Array.from({ length: n }, (_, i) => pdfItem('f' + i, 'Scan_' + i + '.pdf', true));
+  }
+  function makeFailedJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-err-' + i,
+      fileId: 'f' + i,
+      title: 'Scan_' + i + '.pdf',
+      action: 'replace',
+      status: 'error',
+      error: 'already_searchable',
+      finishedAt: now - 60000,
+    }));
+  }
+  function makeStatusJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-done-' + i,
+      fileId: 'f' + i,
+      title: 'Doc_' + i + '.pdf',
+      action: 'replace',
+      status: 'done',
+      pages: 4,
+      run_s: 12,
+      result_id: 'f' + i,
+      finishedAt: now - 60000,
+    }));
+  }
+
+  // Homepage (0 jobs): at most 1 OCR_UI_LANG read
+  const hHome = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const homeCard = hHome.ctx.buildHomepageCard_();
+  assert.equal(homeCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hHome), 1);
+
+  // Drive card (1, 5, 10 ready PDFs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hDrive = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+    const card = hDrive.ctx.buildDriveCard_(makePdfs(count));
+    assert.equal(card.header.title, 'OCR for Drive');
+    assert.equal(countUiLangGets(hDrive), 1, `expected 1 OCR_UI_LANG read for ${count} ready PDFs`);
+  }
+
+  // Drive card (10 failed jobs): at most 1 OCR_UI_LANG read
+  const now = 1700000000000;
+  const hDriveFailed = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify(makeFailedJobs(10, now)),
+    },
+  });
+  const failedCard = hDriveFailed.ctx.buildDriveCard_(makePdfs(10));
+  assert.equal(failedCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hDriveFailed), 1);
+
+  // Status card (1, 5, 10 jobs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hStatus = createHarness({
+      nowMs: now,
+      initialProps: {
+        OCR_UI_LANG: 'pt-BR',
+        OCR_JOBS: JSON.stringify(makeStatusJobs(count, now)),
+      },
+    });
+    const statusCard = hStatus.ctx.buildStatusCard_();
+    assert.equal(statusCard.header.title, 'Status do OCR');
+    assert.equal(countUiLangGets(hStatus), 1, `expected 1 OCR_UI_LANG read for ${count} status jobs`);
+  }
+
+  // onUiLangChange updates OCR_UI_LANG and cache in place: 0 OCR_UI_LANG reads after setUiLang_()
+  const hSwitch = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const toPt = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(toPt.navigation.card.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  const toEn = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['en'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'en');
+  assert.equal(toEn.navigation.card.header.title, 'OCR for Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  // Explicit lang overrides bypass getUiLang_() with 0 OCR_UI_LANG reads
+  const hExplicit = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hExplicit.ctx.msg_('pt-BR').app_title, 'OCR para Drive');
+  assert.equal(hExplicit.ctx.t_('app_title', null, 'pt-BR'), 'OCR para Drive');
+  assert.equal(hExplicit.ctx.plural_(2, 'activity_active_one', 'activity_active_other', null, 'pt-BR'), '2 tarefas ativas');
+  assert.equal(hExplicit.ctx.getLangName_('por', 'pt-BR'), 'Português');
+  assert.equal(hExplicit.ctx.getActionLabel_('flatten', 'pt-BR'), 'Achatamento');
+  assert.equal(hExplicit.ctx.getActionLowerLabel_('flatten', 'pt-BR'), 'achatamento');
+  assert.equal(countUiLangGets(hExplicit), 0);
+
+  // resetUiLangCache_() clears cached value so direct propsStore mutation is re-read
+  const hReset = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.propsStore.OCR_UI_LANG = 'pt-BR';
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.ctx.resetUiLangCache_();
+  assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(countUiLangGets(hReset), 2);
 });
 
 let passed = 0;
