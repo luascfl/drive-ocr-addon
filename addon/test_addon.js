@@ -19,6 +19,7 @@ function createHarness(options) {
     driveGetCalls: 0,
     fetchAllCalls: 0,
     fetchAllBatchSizes: [],
+    fetchAllRequests: [],
     fetchCalls,
     tokenCalls: 0,
     propGets: 0,
@@ -244,6 +245,12 @@ function createHarness(options) {
       const list = reqs || [];
       stats.fetchAllCalls++;
       stats.fetchAllBatchSizes.push(list.length);
+      list.forEach((req) => { stats.fetchAllRequests.push(req); });
+      if (opts.onFetchAll) {
+        const res = opts.onFetchAll(list);
+        if (res instanceof Error) throw res;
+        return res;
+      }
       return list.map((req) => {
         if (opts.onDriveFetch) {
           const res = opts.onDriveFetch(req);
@@ -2748,9 +2755,10 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
 
   // User grants access to sel_1 -> onHomepage verifies and auto-starts sel_1 while preserving sel_2 without querying sel_2
   const homeAfterFirst = h.ctx.onHomepage();
-  const driveLookupsAfterFirst = h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  const driveLookupsAfterFirst = h.stats.fetchAllRequests.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
   assert.equal(driveLookupsAfterFirst.length, 1, 'should only query Drive v3 for promoted sel_1');
   assert.ok(driveLookupsAfterFirst[0].url.includes('/sel_1?'));
+  assert.equal(h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length, 0);
   const postBatches1 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
   assert.equal(postBatches1.length, 1);
   assert.equal(JSON.parse(postBatches1[0].params.payload).items[0].fileId, 'sel_1');
@@ -2806,9 +2814,10 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
   assert.deepEqual(deniedCont1.requestedFileScopes, ['den_1']);
 
   const homeDenied = hDenied.ctx.onHomepage();
-  const driveLookupsDenied = hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  const driveLookupsDenied = hDenied.stats.fetchAllRequests.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
   assert.equal(driveLookupsDenied.length, 1, 'should only query Drive v3 for promoted den_1');
   assert.ok(driveLookupsDenied[0].url.includes('/den_1?'));
+  assert.equal(hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length, 0);
   assert.ok(
     homeDenied[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && /not granted yet/i.test(w.text)),
     'expected denied-grant retry guidance on homepage'
@@ -2835,7 +2844,8 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
     drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
   });
   const reselDriveCalls = hResel.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
-  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger Drive v3 lookup');
+  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger serial Drive v3 lookup');
+  assert.equal(hResel.stats.fetchAllCalls, 0, 'reselected promoted PDF should not trigger batched Drive v3 lookup');
   assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].id, 'sel_r1');
 });
 
@@ -3801,15 +3811,19 @@ test('pending handlers preserve already-accepted jobs and clear OCR_PENDING on H
 });
 test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-starts onDriveItemsSelected and onHomepage', () => {
   const { ctx, stats, propsStore } = createHarness({
-    onFetch(url, params) {
+    onDriveFetch(req) {
+      const url = req.url || '';
       if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_1')) {
-        assert.match(params.headers.Authorization, /^Bearer \S+/);
+        assert.match(req.headers.Authorization, /^Bearer \S+/);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ id: 'REC_1', name: 'Recovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }) };
       }
       if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_2')) {
-        assert.match(params.headers.Authorization, /^Bearer \S+/);
+        assert.match(req.headers.Authorization, /^Bearer \S+/);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ id: 'REC_2', name: 'HomeRecovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }) };
       }
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ md5Checksum: 'other', appProperties: {} }) };
+    },
+    onFetch(url, params) {
       if (url.endsWith('/jobs/batch')) {
         const body = JSON.parse(params.payload);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({
@@ -3827,8 +3841,9 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
   assert.deepEqual(prompt.requestedFileScopes, ['REC_1']);
 
   const card = ctx.onDriveItemsSelected({ drive: { selectedItems: makeItems(1) } });
-  const driveCalls = stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
+  const driveCalls = stats.fetchAllRequests.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
   assert.equal(driveCalls.length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
   assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(propsStore.OCR_PENDING, undefined);
   assert.ok(allParagraphTexts(card).some((t) => t.includes('OCR started: Recovered.pdf')));
@@ -3839,6 +3854,7 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
   });
   const homeCards = ctx.onHomepage();
   assert.equal(homeCards.length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
   assert.equal(propsStore.OCR_PENDING, undefined);
   assert.ok(allParagraphTexts(homeCards[0]).some((t) => t.includes('Flatten started: HomeRecovered.pdf')));
 });
@@ -5323,6 +5339,189 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   ];
   h.ctx.onOcrFlatten({ drive: { selectedItems: both } });
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
+});
+
+test('Batched recovery verification uses 1 fetchAll wave for direct PDFs and 2 waves for shortcuts with 0 serial Drive GETs', () => {
+  for (const count of [1, 5, 10]) {
+    const driveFiles = {};
+    const entries = [];
+    for (let i = 1; i <= count; i++) {
+      const id = `dir_${i}`;
+      entries.push({ id, title: `Direct_${i}.pdf`, source: 'recovery' });
+      driveFiles[id] = { id, name: `Direct_${i}.pdf`, mimeType: 'application/pdf', md5Checksum: `m${i}`, appProperties: {} };
+    }
+    const h = createHarness({
+      driveFiles,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: entries.map((e) => e.id), entries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+      },
+    });
+    h.ctx.onHomepage();
+    const serialDriveGets = h.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/'));
+    assert.equal(serialDriveGets.length, 0, `expected 0 serial Drive GETs for ${count} direct recovery PDFs`);
+    assert.equal(h.stats.fetchAllCalls, 1, `expected 1 fetchAll wave for ${count} direct recovery PDFs`);
+    assert.deepEqual(h.stats.fetchAllBatchSizes, [count]);
+    const batchCalls = h.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+    assert.equal(batchCalls.length, 1);
+    assert.deepEqual(
+      JSON.parse(batchCalls[0].params.payload).items.map((it) => it.fileId),
+      entries.map((e) => e.id)
+    );
+    assert.equal(h.propsStore.OCR_PENDING, undefined);
+  }
+
+  for (const count of [1, 5, 10]) {
+    const driveFiles = {};
+    const entries = [];
+    const expectedTargetIds = [];
+    for (let i = 1; i <= count; i++) {
+      const scId = `sc_${i}`;
+      const tgtId = `tgt_${i}`;
+      entries.push({ id: scId, title: `Shortcut_${i}.pdf`, source: 'recovery' });
+      expectedTargetIds.push(tgtId);
+      driveFiles[scId] = {
+        id: scId,
+        name: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        shortcutDetails: { targetId: tgtId, targetMimeType: 'application/pdf' },
+      };
+      driveFiles[tgtId] = {
+        id: tgtId,
+        name: `Target_${i}.pdf`,
+        mimeType: 'application/pdf',
+        md5Checksum: `t${i}`,
+        appProperties: {},
+      };
+    }
+    const h = createHarness({
+      driveFiles,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: entries.map((e) => e.id), entries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+      },
+    });
+    h.ctx.onHomepage();
+    const serialDriveGets = h.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/'));
+    assert.equal(serialDriveGets.length, 0, `expected 0 serial Drive GETs for ${count} shortcut recovery entries`);
+    assert.equal(h.stats.fetchAllCalls, 2, `expected 2 fetchAll waves for ${count} shortcut recovery entries`);
+    assert.deepEqual(h.stats.fetchAllBatchSizes, [count, count]);
+    const batchCalls = h.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+    assert.equal(batchCalls.length, 1);
+    assert.deepEqual(
+      JSON.parse(batchCalls[0].params.payload).items.map((it) => it.fileId),
+      expectedTargetIds
+    );
+    assert.equal(h.propsStore.OCR_PENDING, undefined);
+  }
+});
+
+test('Batched recovery handles mixed queue, 401 short-circuit before Wave 2, 403/404 retention, non-PDF skipping, and fetchAll exceptions', () => {
+  // 1. Mixed queue: direct PDF, PDF shortcut, 403 denied, 404 denied, non-PDF doc, non-PDF shortcut
+  const mixedEntries = [
+    { id: 'rec_pdf', title: 'Direct.pdf', source: 'recovery' },
+    { id: 'rec_sc_pdf', title: 'Shortcut.pdf', source: 'recovery' },
+    { id: 'rec_403', title: 'Forbidden.pdf', source: 'recovery' },
+    { id: 'rec_404', title: 'Missing.pdf', source: 'recovery' },
+    { id: 'rec_doc', title: 'Notes.docx', source: 'recovery' },
+    { id: 'rec_sc_doc', title: 'DocShortcut', source: 'recovery' },
+  ];
+  const hMixed = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: mixedEntries.map((e) => e.id), entries: mixedEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.includes('/rec_pdf?')) return [200, { id: 'rec_pdf', name: 'Direct.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+      if (url.includes('/rec_sc_pdf?')) return [200, { id: 'rec_sc_pdf', name: 'Shortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'tgt_pdf', targetMimeType: 'application/pdf' } }];
+      if (url.includes('/tgt_pdf?')) return [200, { id: 'tgt_pdf', name: 'Resolved.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }];
+      if (url.includes('/rec_403?')) return [403, {}];
+      if (url.includes('/rec_404?')) return [404, {}];
+      if (url.includes('/rec_doc?')) return [200, { id: 'rec_doc', name: 'Notes.docx', mimeType: 'application/vnd.google-apps.document' }];
+      if (url.includes('/rec_sc_doc?')) return [200, { id: 'rec_sc_doc', name: 'DocShortcut', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'tgt_doc', targetMimeType: 'application/vnd.google-apps.document' } }];
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+  });
+  const mixedCards = hMixed.ctx.onHomepage();
+  assert.equal(hMixed.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
+  assert.equal(hMixed.stats.fetchAllCalls, 2);
+  assert.deepEqual(hMixed.stats.fetchAllBatchSizes, [6, 1], 'Wave 2 should only query the 1 PDF shortcut target');
+  const mixedBatch = hMixed.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(mixedBatch.length, 1);
+  assert.deepEqual(
+    JSON.parse(mixedBatch[0].params.payload).items.map((it) => it.fileId),
+    ['rec_pdf', 'tgt_pdf']
+  );
+  const remainingMixed = JSON.parse(hMixed.propsStore.OCR_PENDING);
+  assert.deepEqual(remainingMixed.ids, ['rec_403', 'rec_404']);
+  const mixedTexts = allParagraphTexts(mixedCards[0]);
+  assert.ok(mixedTexts.some((t) => t.includes('OCR started: Direct.pdf')));
+  assert.ok(mixedTexts.some((t) => t.includes('OCR started: Resolved.pdf')));
+  assert.ok(mixedTexts.some((t) => /Forbidden\.pdf.*not granted yet/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /Missing\.pdf.*not granted yet/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /Notes\.docx.*not a PDF/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /DocShortcut.*not a PDF/i.test(t)));
+
+  // 2. Wave 1 HTTP 401 aborts before Wave 2 and renders re-authorization card
+  const authEntries = [
+    { id: 'sc_before_401', title: 'Shortcut.pdf', source: 'recovery' },
+    { id: 'expired_401', title: 'Expired.pdf', source: 'recovery' },
+  ];
+  const h401 = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: authEntries.map((e) => e.id), entries: authEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.includes('/sc_before_401?')) {
+        return [200, { id: 'sc_before_401', name: 'Shortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'never_fetched', targetMimeType: 'application/pdf' } }];
+      }
+      if (url.includes('/expired_401?')) return [401, {}];
+      throw new Error('Wave 2 should not run after Wave 1 401: ' + url);
+    },
+  });
+  const authCards = h401.ctx.onHomepage();
+  assert.equal(h401.stats.fetchAllCalls, 1, 'must abort before Wave 2 when any Wave 1 response returns 401');
+  assert.equal(h401.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 0);
+  assert.equal(h401.propsStore.OCR_PENDING, undefined);
+  assert.equal(authCards[0].header.title, 'Re-authorization required');
+
+  // 3. UrlFetchApp.fetchAll() exception fallback retains entries and records clean failure notice
+  const errEntries = [
+    { id: 'err_1', title: 'Err1.pdf', source: 'recovery' },
+    { id: 'err_2', title: 'Err2.pdf', source: 'recovery' },
+  ];
+  const hThrow = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: errEntries.map((e) => e.id), entries: errEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetchAll() {
+      throw new Error('DNS timeout');
+    },
+  });
+  const errCards = hThrow.ctx.onHomepage();
+  assert.equal(hThrow.stats.fetchAllCalls, 1);
+  assert.equal(hThrow.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 0);
+  assert.deepEqual(JSON.parse(hThrow.propsStore.OCR_PENDING).ids, ['err_1', 'err_2']);
+  assert.ok(allParagraphTexts(errCards[0]).some((t) => t.includes('DNS timeout')));
+
+  // 4. fetchRecoveryItem_ single-entry wrapper preserves compatibility and isOurResult checks
+  const hWrap = createHarness({
+    driveFiles: {
+      our_sc: { id: 'our_sc', name: 'OurSc.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'our_tgt', targetMimeType: 'application/pdf' } },
+      our_tgt: { id: 'our_tgt', name: 'OurTarget.pdf', mimeType: 'application/pdf', md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc123' } },
+    },
+  });
+  const nullLookup = hWrap.ctx.fetchRecoveryItem_(null, 'tok');
+  assert.equal(nullLookup.status, 'denied');
+  assert.equal(nullLookup.code, 404);
+  assert.equal(hWrap.stats.fetchAllCalls, 0);
+
+  const scLookup = hWrap.ctx.fetchRecoveryItem_({ id: 'our_sc', title: 'OurSc.pdf' }, 'tok');
+  assert.equal(scLookup.status, 'ok');
+  assert.equal(scLookup.item.id, 'our_tgt');
+  assert.equal(scLookup.item.title, 'OurTarget.pdf');
+  assert.equal(scLookup.isOurResult, true);
+  assert.equal(hWrap.stats.fetchAllCalls, 2);
+  assert.equal(hWrap.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
 });
 
 let passed = 0;
