@@ -1548,7 +1548,8 @@ function reconcilePendingQueue_(allItems, options) {
     remainingEntries: [],
     remainingQueue: [],
     counts: { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' },
-    authFailed: false
+    authFailed: false,
+    resolvedSelection: null
   };
   if (!pending || !pending.entries.length) return result;
   if (opts.recoveryOnly && !pending.entries.some(function (entry) { return entry.source === 'recovery'; })) {
@@ -1563,6 +1564,7 @@ function reconcilePendingQueue_(allItems, options) {
     result.authFailed = true;
     return result;
   }
+  result.resolvedSelection = resolved;
   var items = resolved.items;
   var itemsById = {};
   items.forEach(function (it) {
@@ -2018,7 +2020,7 @@ function startJobsBatch_(items, action, lang) {
   return out;
 }
 
-function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner) {
+function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner, resolvedSelection) {
   allItems = allItems || [];
   startedMessages = startedMessages || [];
   startedIds = startedIds || {};
@@ -2030,7 +2032,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   pendingAction = pendingAction || 'replace';
 
   var truncated = allItems.length > MAX_SELECTION;
-  var resolved = resolveSelectedItems_(allItems);
+  var resolved = (resolvedSelection && typeof resolvedSelection === 'object') ? resolvedSelection : resolveSelectedItems_(allItems);
   var items = resolved.items;
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
@@ -2295,10 +2297,10 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 }
 
 /** Shared card renderer that preserves any active pending permission queue unless an explicit queue is passed. */
-function renderCurrentCard_(items, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults) {
+function renderCurrentCard_(items, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, resolvedSelection) {
   items = items || [];
   if (items.length) {
-    return buildDriveCard_(items, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults);
+    return buildDriveCard_(items, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, null, resolvedSelection);
   }
   var queue = remainingQueue;
   if (queue == null) {
@@ -2319,7 +2321,7 @@ function onDriveItemsSelected(e) {
   var messages = [];
   if (rec.batchNotice) messages.push(rec.batchNotice);
   rec.startedMessages.forEach(function (m) { messages.push(m); });
-  return buildDriveCard_(allItems, messages, rec.startedIds, rec.remainingQueue, rec.pendingAction, rec.prefetchedOurResults);
+  return buildDriveCard_(allItems, messages, rec.startedIds, rec.remainingQueue, rec.pendingAction, rec.prefetchedOurResults, null, rec.resolvedSelection);
 }
 
 function notify_(text) {
@@ -2443,7 +2445,7 @@ function runAction_(e, action) {
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().updateCard(
-        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice)
+        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice, resolved)
       ))
       .build();
   }
@@ -2490,7 +2492,7 @@ function onOcrContinue(e) {
   return CardService.newActionResponseBuilder()
     .setNotification(CardService.newNotification().setText(formatBatchSummary_(rec.pendingAction, rec.counts)))
     .setNavigation(CardService.newNavigation().updateCard(
-      renderCurrentCard_(allItems, messages, rec.startedIds, [], rec.pendingAction, rec.prefetchedOurResults)
+      renderCurrentCard_(allItems, messages, rec.startedIds, [], rec.pendingAction, rec.prefetchedOurResults, rec.resolvedSelection)
     ))
     .build();
 }
