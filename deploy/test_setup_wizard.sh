@@ -20,6 +20,7 @@ USR_BIN="$TMP/usr/local/bin"
 mkdir -p "$BIN" "$MINI/deploy" "$MINI/addon" "$MINI/server" "$CAPTURE" \
          "$ETC_DIR" "$CACHE_DIR" "$SYSTEMD_DIR" "$JOURNALD_DIR" "$USR_BIN"
 
+cp "$ROOT/deploy/i18n.sh" "$MINI/deploy/i18n.sh"
 cp "$ROOT/deploy/setup.sh" "$MINI/deploy/setup.sh"
 cp "$ROOT/deploy/init-self-host.sh" "$MINI/deploy/init-self-host.sh"
 cp "$ROOT/deploy/push-addon.sh" "$MINI/deploy/push-addon.sh"
@@ -34,7 +35,7 @@ printf '.clasp.json\n' > "$MINI/.gitignore"
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh .gitignore
+git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/i18n.sh deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh .gitignore
 git -C "$MINI" commit -q -m "initial"
 
 cat > "$BIN/clasp" <<'EOF'
@@ -321,4 +322,159 @@ grep -Fq '"scriptId": "SCRIPT_FRESH_123"' "$WIZARD_CLASP"
 grep -Fq "var OCR_URL = 'https://ocr.custom.example.com';" "$CAPTURE/Code.gs"
 grep -Fxq 'Environment=OCR_MAX_PAGES=75' "$SYSTEMD_DIR/ocr_wizard.service"
 
-printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, fresh wizard, and idempotent re-run passed\n'
+# 8. i18n: --help defaults to en, --lang pt-BR --help prints pt-BR, invalid --lang exits 2
+HELP_EN="$(env -u OCR_UI_LANG -u LC_ALL LANG=C bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Interactive, idempotent setup wizard for self-hosting OCR for Drive.' <<< "$HELP_EN"
+grep -Fq -- '--lang LANG' <<< "$HELP_EN"
+
+HELP_PT="$(env -u OCR_UI_LANG -u LC_ALL LANG=C bash "$MINI/deploy/init-self-host.sh" --lang pt-BR --help)"
+grep -Fq 'Assistente interativo e idempotente para configurar o OCR for Drive' <<< "$HELP_PT"
+grep -Fq -- '--lang LANG' <<< "$HELP_PT"
+
+# Locale normalization & strict precedence: --lang > OCR_UI_LANG > LC_ALL > LANG > en
+for variant in pt pt-br pt_BR pt_BR.UTF-8 PT-BR; do
+  OUT_VAR="$(env -u OCR_UI_LANG -u LC_ALL LANG=C bash "$MINI/deploy/init-self-host.sh" --lang "$variant" --help)"
+  grep -Fq 'Assistente interativo' <<< "$OUT_VAR"
+done
+for variant in en en-us en_US en_US.UTF-8; do
+  OUT_VAR="$(env -u OCR_UI_LANG -u LC_ALL LANG=pt_BR.UTF-8 bash "$MINI/deploy/init-self-host.sh" --lang "$variant" --help)"
+  grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_VAR"
+done
+
+# Environment precedence checks
+OUT_OCR_UI="$(env OCR_UI_LANG=pt-BR LC_ALL=C LANG=C bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Assistente interativo' <<< "$OUT_OCR_UI"
+
+OUT_LANG_PT="$(env -u OCR_UI_LANG -u LC_ALL LANG=pt_BR.UTF-8 bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Assistente interativo' <<< "$OUT_LANG_PT"
+
+OUT_LC_ALL_C="$(env -u OCR_UI_LANG LC_ALL=C LANG=pt_BR.UTF-8 bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_LC_ALL_C"
+
+OUT_FLAG_OVERRIDES_ENV="$(env OCR_UI_LANG=pt-BR LANG=pt_BR.UTF-8 bash "$MINI/deploy/init-self-host.sh" --lang en --help)"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_FLAG_OVERRIDES_ENV"
+
+# Invalid --lang must exit with status 2 and print clear error
+BAD_LANG_RC=0
+BAD_LANG_ERR="$(bash "$MINI/deploy/init-self-host.sh" --lang fr --help 2>&1)" || BAD_LANG_RC=$?
+[ "$BAD_LANG_RC" -eq 2 ]
+grep -Fq "Unsupported language: 'fr'" <<< "$BAD_LANG_ERR"
+
+BAD_SETUP_RC=0
+BAD_SETUP_ERR="$(setup_env bash "$MINI/deploy/setup.sh" --lang es 2>&1)" || BAD_SETUP_RC=$?
+[ "$BAD_SETUP_RC" -eq 2 ]
+grep -Fq "Unsupported language: 'es'" <<< "$BAD_SETUP_ERR"
+
+# 9. Interactive PTY deploy/setup.sh in pt-BR (via OCR_UI_LANG=pt-BR and via LANG=pt_BR.UTF-8)
+SETUP_PT_OUT="$(run_pty 15 "bad aud!\n444-ddd.apps.googleusercontent.com" -- \
+  env \
+    OCR_UI_LANG=pt-BR \
+    LC_ALL=C \
+    LANG=C \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_ENV_FILE="$ETC_DIR/env" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention.conf" \
+    bash "$MINI/deploy/setup.sh")"
+grep -Fq 'OCR_ALLOWED_AUD não está definido.' <<< "$SETUP_PT_OUT"
+grep -Fq 'OCR_ALLOWED_AUD inválido.' <<< "$SETUP_PT_OUT"
+grep -Fxq 'OCR_ALLOWED_AUD=444-ddd.apps.googleusercontent.com' "$ETC_DIR/env"
+
+SETUP_LANG_OUT="$(run_pty 15 "" -- \
+  env \
+    -u OCR_UI_LANG \
+    -u LC_ALL \
+    LANG=pt_BR.UTF-8 \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_ENV_FILE="$ETC_DIR/env" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention.conf" \
+    bash "$MINI/deploy/setup.sh")"
+grep -Fq 'OCR_ALLOWED_AUD não está definido.' <<< "$SETUP_LANG_OUT"
+
+# 10. Interactive PTY deploy/init-self-host.sh in pt-BR with s/sim, não cancel, and OCR_UI_LANG propagation
+PT_ETC="$TMP/pt_etc/env"
+PT_HOST_FILE="$CACHE_DIR/pt_ocr_host"
+PT_IP_FILE="$CACHE_DIR/pt_ocr_ip"
+PT_CLASP="$TMP/pt_clasp.json"
+
+# 10a. Cancel flow using 'não' on [S/n] prompt
+PT_CANCEL_OUT="$(run_pty 20 "203.0.113.50\n\n60\nnao\n555-eee.apps.googleusercontent.com\n\nnão" -- \
+  env \
+    -u OCR_UI_LANG \
+    -u LC_ALL \
+    LANG=C \
+    PATH="$BIN:$PATH" \
+    OCR_ENV_FILE="$PT_ETC" \
+    OCR_HOST_FILE="$PT_HOST_FILE" \
+    OCR_IP_FILE="$PT_IP_FILE" \
+    CLASP_CONFIG_FILE="$PT_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --lang pt-BR)"
+grep -Fq 'Assistente de Configuração Própria' <<< "$PT_CANCEL_OUT"
+grep -Fq '[s/N]:' <<< "$PT_CANCEL_OUT"
+grep -Fq '[S/n]:' <<< "$PT_CANCEL_OUT"
+grep -Fq 'Configuração cancelada. Nenhum arquivo foi modificado.' <<< "$PT_CANCEL_OUT"
+[ ! -e "$PT_HOST_FILE" ]
+[ ! -e "$PT_ETC" ]
+
+# 10b. Full pt-BR flow using 's' (scan logs) and 'sim' (apply), verifying OCR_UI_LANG propagation to child scripts
+PT_CHILD_LANG_LOG="$TMP/child_lang.log"
+cat > "$TMP/wrap_setup.sh" <<EOF
+#!/usr/bin/env bash
+printf 'setup:%s\n' "\${OCR_UI_LANG:-}" >> "$PT_CHILD_LANG_LOG"
+exec bash "$MINI/deploy/setup.sh" "\$@"
+EOF
+cat > "$TMP/wrap_push.sh" <<EOF
+#!/usr/bin/env bash
+printf 'push:%s\n' "\${OCR_UI_LANG:-}" >> "$PT_CHILD_LANG_LOG"
+exec bash "$MINI/deploy/push-addon.sh" "\$@"
+EOF
+chmod +x "$TMP/wrap_setup.sh" "$TMP/wrap_push.sh"
+
+PT_FULL_OUT="$(run_pty 20 "not-an-ip\n203.0.113.60\n\n65\ns\n\nSCRIPT_PT_123\nsim" -- \
+  env \
+    -u OCR_UI_LANG \
+    -u LC_ALL \
+    LANG=C \
+    PATH="$BIN:$PATH" \
+    CAPTURE_DIR="$CAPTURE" \
+    SETUP_SCRIPT="$TMP/wrap_setup.sh" \
+    PUSH_ADDON_SCRIPT="$TMP/wrap_push.sh" \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_LOG_CMD="cat '$TMP/sample.log'" \
+    OCR_ENV_FILE="$PT_ETC" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server_pt.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr_pt.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_pt.conf" \
+    OCR_HOST_FILE="$PT_HOST_FILE" \
+    OCR_IP_FILE="$PT_IP_FILE" \
+    CLASP_CONFIG_FILE="$PT_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --lang pt-BR)"
+
+grep -Fq "Endereço IPv4 inválido: 'not-an-ip'" <<< "$PT_FULL_OUT"
+grep -Fq 'Valor(es) candidato(s) de OCR_ALLOWED_AUD descoberto(s):' <<< "$PT_FULL_OUT"
+grep -Fq '=== Plano de Configuração ===' <<< "$PT_FULL_OUT"
+grep -Fq '=== Próximos Passos ===' <<< "$PT_FULL_OUT"
+grep -Fxq 'setup:pt-BR' "$PT_CHILD_LANG_LOG"
+grep -Fxq 'push:pt-BR' "$PT_CHILD_LANG_LOG"
+[ "$(cat "$PT_HOST_FILE")" = "203-0-113-60.nip.io" ]
+grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$PT_ETC"
+
+printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, fresh wizard, idempotent re-run, and en/pt-BR i18n passed\n'

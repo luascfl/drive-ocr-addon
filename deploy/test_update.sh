@@ -118,6 +118,7 @@ chmod +x "$BIN"/* "$REMOTE_BIN"/*
 # A local miniature release, so testing never uses the real cached host, key or source tree.
 MINI="$TMP/release"
 mkdir -p "$MINI/server" "$MINI/addon" "$MINI/deploy"
+cp "$ROOT/deploy/i18n.sh" "$MINI/deploy/i18n.sh"
 cp "$ROOT/deploy/update.sh" "$MINI/deploy/update.sh"
 printf '0.1.3\n' > "$MINI/VERSION"
 printf 'VERSION = "0.1.3"\n' > "$MINI/server/ocr_server.py"
@@ -138,7 +139,7 @@ run() {
   "$MINI/deploy/update.sh" "$@"
 }
 
-bash -n "$ROOT/deploy/update.sh" "$ROOT/deploy/setup.sh"
+bash -n "$ROOT/deploy/i18n.sh" "$ROOT/deploy/update.sh" "$ROOT/deploy/setup.sh"
 
 # 1. Dry run and --check
 OUTPUT="$(run --dry-run)"
@@ -521,4 +522,76 @@ grep -Fq 'OCR_HOST=custom.example.test' "$MINI/.env"
 grep -Fq "OCR_SSH_KEY=$TMP/key" "$MINI/.env"
 [ "$(grep -c '^OCR_HOST=' "$MINI/.env")" = "1" ]
 
-printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal, SSH jump routing, version guard, env/.env/file precedence, non-interactive failure, and interactive mode-600 persistence passed\n'
+# 11. Invalid --lang exits with status 2
+BAD_LANG_RC=0
+BAD_LANG_ERR="$("$MINI/deploy/update.sh" --lang invalid --dry-run 2>&1)" || BAD_LANG_RC=$?
+[ "$BAD_LANG_RC" -eq 2 ]
+grep -Fq "Unsupported language: 'invalid'" <<< "$BAD_LANG_ERR"
+
+# 12. Interactive pt-BR prompt via LANG=pt_BR.UTF-8 displays localized prompts and accepts 's'
+rm -f "$MINI/.env"
+python3 - "$BIN:$PATH" "$TMP/empty_home" "$MINI/deploy/update.sh" "$TMP/key" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+path_env, home_dir, script_path, key_path = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+env = dict(os.environ, PATH=path_env, HOME=home_dir, LANG="pt_BR.UTF-8")
+env.pop("LC_ALL", None)
+for k in list(env):
+    if k.startswith("OCR_"):
+        env.pop(k)
+
+proc = subprocess.Popen(
+    [script_path, "--dry-run"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+responses = [
+    ("IP público do servidor (OCR_PUBLIC_IP):", "203.0.113.77\n"),
+    ("Hostname HTTPS público (OCR_HOST)", "\n"),
+    ("Caminho da chave privada SSH (OCR_SSH_KEY)", f"{key_path}\n"),
+    ("Salvar estes valores em", "s\n"),
+]
+idx = 0
+buf = ""
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 10.0)
+    if not rlist:
+        proc.kill()
+        raise SystemExit(f"timed out waiting for pt-BR prompt; output so far:\n{buf}")
+    try:
+        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if idx < len(responses) and responses[idx][0] in buf:
+        os.write(master_fd, responses[idx][1].encode("utf-8"))
+        idx += 1
+
+os.close(master_fd)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    raise SystemExit(f"interactive pt-BR update.sh failed with rc={rc}:\n{buf}")
+if "[S/n]:" not in buf:
+    raise SystemExit(f"expected [S/n] prompt in pt-BR:\n{buf}")
+if "Configuração de deploy salva em" not in buf:
+    raise SystemExit(f"expected pt-BR save confirmation:\n{buf}")
+PY
+
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fq 'OCR_PUBLIC_IP=203.0.113.77' "$MINI/.env"
+grep -Fq 'OCR_HOST=203-0-113-77.nip.io' "$MINI/.env"
+grep -Fq "OCR_SSH_KEY=$TMP/key" "$MINI/.env"
+
+printf 'update.sh contract: dry run, check, deploy, mktemp staging, cleanup fallback, SHA-256 guard, clean-tree guard, --allow-dirty, busy refusal, SSH jump routing, version guard, env/.env/file precedence, non-interactive failure, interactive mode-600 persistence, and pt-BR i18n passed\n'
