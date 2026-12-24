@@ -4839,7 +4839,7 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st2["status"], "done", st2)
         self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
 
-        # Batch submission with explicit pt-BR and unknown locale fallback
+        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None
         c3, b3 = call(
             self.base,
             "POST",
@@ -4847,18 +4847,59 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
             {
                 "items": [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt_BR"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
+                    {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
                 ]
             },
             token=ana,
         )
         self.assertEqual(c3, 200)
-        st3_a = self._wait_job(b3["results"][0]["jobId"], ana)
-        st3_b = self._wait_job(b3["results"][1]["jobId"], ana)
-        self.assertEqual(st3_a["status"], "done", st3_a)
-        self.assertEqual(st3_b["status"], "done", st3_b)
-        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-2:]]
-        self.assertCountEqual(recent_names, ["Relatorio (achatado).pdf", "Relatorio (flatten).pdf"])
+        for item in b3["results"]:
+            st = self._wait_job(item["jobId"], ana)
+            self.assertEqual(st["status"], "done", st)
+        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-6:]]
+        self.assertCountEqual(
+            recent_names,
+            [
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (flatten).pdf",
+                "Relatorio (flatten).pdf",
+            ],
+        )
+
+        # Single /jobs with normalized variants and explicit None
+        for ui_lang, expected_name in (
+            ("pt", "Relatorio (achatado).pdf"),
+            ("pt-br", "Relatorio (achatado).pdf"),
+            ("pt_BR", "Relatorio (achatado).pdf"),
+            ("fr", "Relatorio (flatten).pdf"),
+            (None, "Relatorio (flatten).pdf"),
+        ):
+            c_var, b_var = call(
+                self.base,
+                "POST",
+                "/jobs",
+                {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": ui_lang},
+                token=ana,
+            )
+            self.assertEqual(c_var, 202)
+            st_var = self._wait_job(b_var["jobId"], ana)
+            self.assertEqual(st_var["status"], "done", st_var)
+            self.assertEqual(FakeGoogle.uploads[-1][1]["name"], expected_name)
+
+
+class UiLangNormalizationTests(unittest.TestCase):
+    def test_normalize_ui_lang_variants_and_fallbacks(self):
+        for variant in ("pt", "PT", "  pt  ", "pt-br", "PT-BR", "pt-BR", "pt_BR", "pt_br", " pt_BR "):
+            self.assertEqual(S._normalize_ui_lang(variant), "pt-BR", repr(variant))
+        for fallback in ("en", "en-US", "fr", "pt-PT", "", "   ", None, 123, ["pt-BR"]):
+            self.assertEqual(S._normalize_ui_lang(fallback), "en", repr(fallback))
 
 
 class LazyPageInspectionTests(unittest.TestCase):

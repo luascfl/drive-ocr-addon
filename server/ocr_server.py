@@ -1813,7 +1813,12 @@ def _public_state_locked(job, queued_positions=None):
 
 
 def _normalize_ui_lang(raw):
-    return raw if isinstance(raw, str) and raw in FLATTEN_SUFFIXES else DEFAULT_UI_LANG
+    if not isinstance(raw, str):
+        return DEFAULT_UI_LANG
+    tag = raw.strip().replace("_", "-").lower()
+    if tag in ("pt", "pt-br"):
+        return "pt-BR"
+    return DEFAULT_UI_LANG
 
 
 def _validate_job_params(payload, *, missing_error):
