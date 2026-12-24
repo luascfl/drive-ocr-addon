@@ -5325,6 +5325,133 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
 });
 
+test('isOurResultMeta_ validates OCR ownership metadata across match, mismatch, missing fields, and null input', () => {
+  const { ctx } = createHarness();
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    true
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_edited',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: '',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: '' },
+    }),
+    false
+  );
+  assert.equal(ctx.isOurResultMeta_({ md5Checksum: 'md5_match' }), false);
+  assert.equal(ctx.isOurResultMeta_({}), false);
+  assert.equal(ctx.isOurResultMeta_(null), false);
+  assert.equal(ctx.isOurResultMeta_(undefined), false);
+});
+
+test('resolveOurResults_ handles dual prefetch precedence, shouldFetch=false, startedIds, syncUnreachable, and sparse items', () => {
+  const fetchedIds = [];
+  const { ctx, stats } = createHarness({
+    forbidSerialDriveGet: true,
+    onDriveFetch(req) {
+      const m = req.url.match(/\/drive\/v3\/files\/([^?]+)/);
+      const id = m ? decodeURIComponent(m[1]) : '';
+      fetchedIds.push(id);
+      if (id === 'pdf_fetch_true' || id === 'pdf_active_replace') {
+        return [200, { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } }];
+      }
+      return [200, { md5Checksum: 'm0', appProperties: {} }];
+    },
+  });
+
+  const basePrefetch = { pdf_shared: false, pdf_base_only: true };
+  const overridePrefetch = { pdf_shared: true, pdf_override_only: false };
+  const items = [
+    null,
+    undefined,
+    { id: 'pdf_shared', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_started', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_no_perm', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+    { id: 'doc_1', mimeType: 'application/vnd.google-apps.document', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_replace', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_revert', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ];
+  const activeFiles = {
+    pdf_active_replace: { replace: true },
+    pdf_active_revert: { revert: true },
+  };
+
+  // 1. shouldFetch: false (flatten) merges prefetched maps in order without calling UrlFetchApp.fetchAll or mutating inputs.
+  const flatRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, null, overridePrefetch],
+    shouldFetch: false,
+  });
+  assert.equal(stats.fetchAllCalls, 0);
+  assert.deepEqual(Object.assign({}, flatRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+  });
+  flatRes.pdf_mutated = true;
+  assert.equal(Object.prototype.hasOwnProperty.call(basePrefetch, 'pdf_mutated'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(overridePrefetch, 'pdf_mutated'), false);
+  assert.equal(basePrefetch.pdf_shared, false);
+
+  // 2. syncUnreachable: false excludes startedIds, active replace, active revert, non-PDF, unpermitted, and prefetched IDs.
+  fetchedIds.length = 0;
+  const normalRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: false,
+  });
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true']);
+  assert.deepEqual(Object.assign({}, normalRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+  });
+
+  // 3. syncUnreachable: true fetches active replace alongside eligible PDFs, while still excluding active revert and startedIds.
+  fetchedIds.length = 0;
+  const unreachableRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: true,
+  });
+  assert.equal(stats.fetchAllCalls, 2);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true', 'pdf_active_replace']);
+  assert.deepEqual(Object.assign({}, unreachableRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+    pdf_active_replace: true,
+  });
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
