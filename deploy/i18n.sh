@@ -49,7 +49,6 @@ i18n_normalize_locale() {
 i18n_init() {
   local explicit="${1:-}"
   local resolved=""
-  local rc=0
 
   if [ -n "$explicit" ]; then
     if resolved="$(i18n_normalize_locale "$explicit")"; then
@@ -67,7 +66,6 @@ i18n_init() {
       if resolved="$(i18n_normalize_locale "$candidate")"; then
         I18N_LANG="$resolved"
       else
-        rc=$?
         # Empty, C/POSIX, or unsupported environment locales fall back to 'en'.
         I18N_LANG="en"
       fi
@@ -115,7 +113,7 @@ Options:
 
 Environment overrides:
   OCR_PUBLIC_IP, OCR_HOST, OCR_ALLOWED_AUD, OCR_MAX_PAGES, CLASP_SCRIPT_ID
-  OCR_UI_LANG, OCR_ENV_FILE, OCR_HOST_FILE, OCR_IP_FILE, CLASP_CONFIG_FILE, CLASP_BIN
+  OCR_UI_LANG, OCR_ENV_FILE, DEPLOY_ENV_FILE, OCR_HOST_FILE, OCR_IP_FILE, CLASP_CONFIG_FILE, CLASP_BIN
   SETUP_SKIP_SYSTEMD=1, SETUP_SKIP_CADDY=1"
       ;;
     pt-BR:init_usage)
@@ -135,7 +133,7 @@ Opções:
 
 Variáveis de ambiente:
   OCR_PUBLIC_IP, OCR_HOST, OCR_ALLOWED_AUD, OCR_MAX_PAGES, CLASP_SCRIPT_ID
-  OCR_UI_LANG, OCR_ENV_FILE, OCR_HOST_FILE, OCR_IP_FILE, CLASP_CONFIG_FILE, CLASP_BIN
+  OCR_UI_LANG, OCR_ENV_FILE, DEPLOY_ENV_FILE, OCR_HOST_FILE, OCR_IP_FILE, CLASP_CONFIG_FILE, CLASP_BIN
   SETUP_SKIP_SYSTEMD=1, SETUP_SKIP_CADDY=1"
       ;;
 
@@ -175,11 +173,11 @@ Variáveis de ambiente:
     en:init_env_not_found) _I18N_TMPL='   - %s: not found yet (deploy/setup.sh will generate OCR_TOKEN)' ;;
     pt-BR:init_env_not_found) _I18N_TMPL='   - %s: ainda não encontrado (deploy/setup.sh irá gerar OCR_TOKEN)' ;;
 
-    en:init_detected_host) _I18N_TMPL='   - Cached host (%s): %s' ;;
-    pt-BR:init_detected_host) _I18N_TMPL='   - Host em cache (%s): %s' ;;
+    en:init_detected_host) _I18N_TMPL='   - Host (%s): %s' ;;
+    pt-BR:init_detected_host) _I18N_TMPL='   - Host (%s): %s' ;;
 
-    en:init_detected_ip) _I18N_TMPL='   - Cached IP (%s): %s' ;;
-    pt-BR:init_detected_ip) _I18N_TMPL='   - IP em cache (%s): %s' ;;
+    en:init_detected_ip) _I18N_TMPL='   - Public IP (%s): %s' ;;
+    pt-BR:init_detected_ip) _I18N_TMPL='   - IP público (%s): %s' ;;
 
     en:init_detected_script_id) _I18N_TMPL='   - Apps Script ID (%s): %s' ;;
     pt-BR:init_detected_script_id) _I18N_TMPL='   - ID do Apps Script (%s): %s' ;;
@@ -187,8 +185,8 @@ Variáveis de ambiente:
     en:init_step3) _I18N_TMPL='3. Server and host configuration' ;;
     pt-BR:init_step3) _I18N_TMPL='3. Configuração do servidor e host' ;;
 
-    en:init_ip_hint) _I18N_TMPL='   Leave Public IP blank if you do not need ~/.cache/ocr_micro_ip for deploy/update.sh.' ;;
-    pt-BR:init_ip_hint) _I18N_TMPL='   Deixe o IP público em branco se você não precisar de ~/.cache/ocr_micro_ip para deploy/update.sh.' ;;
+    en:init_ip_hint) _I18N_TMPL='   Leave Public IP blank if you do not need OCR_PUBLIC_IP in .env for deploy/update.sh.' ;;
+    pt-BR:init_ip_hint) _I18N_TMPL='   Deixe o IP público em branco se você não precisar de OCR_PUBLIC_IP no .env para deploy/update.sh.' ;;
 
     en:init_prompt_ip) _I18N_TMPL='Server public IPv4 (optional)' ;;
     pt-BR:init_prompt_ip) _I18N_TMPL='IPv4 público do servidor (opcional)' ;;
@@ -216,6 +214,17 @@ Variáveis de ambiente:
 
     en:init_aud_desc) _I18N_TMPL="   This is the 'aud' claim of OAuth tokens issued by your Apps Script add-on's Google Cloud project." ;;
     pt-BR:init_aud_desc) _I18N_TMPL="   Esta é a claim 'aud' dos tokens OAuth emitidos pelo projeto Google Cloud do seu complemento Apps Script." ;;
+
+    en:init_aud_bootstrap_hint)
+      _I18N_TMPL="   First-time setup: if you have not discovered your client ID yet, press Enter to use
+   '%s' for initial server bootstrap, then authorize the add-on and
+   re-run this wizard with the real 'aud' from auth_rejected logs (OCR_TOKEN is preserved)."
+      ;;
+    pt-BR:init_aud_bootstrap_hint)
+      _I18N_TMPL="   Primeira configuração: se você ainda não descobriu o ID do cliente, pressione Enter para usar
+   '%s' na inicialização do servidor; depois autorize o complemento e
+   execute este assistente novamente com o 'aud' real dos logs auth_rejected (OCR_TOKEN é preservado)."
+      ;;
 
     en:init_prompt_scan_logs) _I18N_TMPL="Scan server logs for 'auth_rejected' entries to discover OCR_ALLOWED_AUD?" ;;
     pt-BR:init_prompt_scan_logs) _I18N_TMPL="Procurar entradas 'auth_rejected' nos logs do servidor para descobrir OCR_ALLOWED_AUD?" ;;
@@ -274,6 +283,9 @@ Variáveis de ambiente:
     en:init_plan_server_skip) _I18N_TMPL='  Server setup:     skipped (--skip-server)' ;;
     pt-BR:init_plan_server_skip) _I18N_TMPL='  Servidor:         ignorado (--skip-server)' ;;
 
+    en:init_plan_deploy_env) _I18N_TMPL='  Local deploy env: write %s (%s; mode 600)' ;;
+    pt-BR:init_plan_deploy_env) _I18N_TMPL='  Env de deploy:    gravar %s (%s; modo 600)' ;;
+
     en:init_plan_cache_host) _I18N_TMPL='  Local cache:      write %s' ;;
     pt-BR:init_plan_cache_host) _I18N_TMPL='  Cache local:      gravar %s' ;;
 
@@ -304,6 +316,9 @@ Variáveis de ambiente:
     en:init_wrote_file) _I18N_TMPL='Wrote %s' ;;
     pt-BR:init_wrote_file) _I18N_TMPL='Gravado %s' ;;
 
+    en:init_wrote_env) _I18N_TMPL='Wrote %s (mode 600)' ;;
+    pt-BR:init_wrote_env) _I18N_TMPL='Gravado %s (modo 600)' ;;
+
     en:init_running_setup) _I18N_TMPL='=== Running server setup ===' ;;
     pt-BR:init_running_setup) _I18N_TMPL='=== Executando configuração do servidor ===' ;;
 
@@ -333,6 +348,23 @@ Variáveis de ambiente:
 
     en:init_next_4) _I18N_TMPL='4. Full guide and troubleshooting: docs/SETUP.md' ;;
     pt-BR:init_next_4) _I18N_TMPL='4. Guia completo e solução de problemas: docs/SETUP.md' ;;
+
+    en:init_next_4_bootstrap)
+      _I18N_TMPL="4. Bootstrap OAuth reminder: OCR_ALLOWED_AUD is set to '%s'.
+   After authorizing and testing the add-on, extract your real 'aud' from auth_rejected logs:
+     sudo journalctl -u ocr -n 200 --no-pager | ./deploy/init-self-host.sh --extract-aud -
+   Then re-run the wizard to save the real OCR_ALLOWED_AUD (OCR_TOKEN is preserved):
+     ./deploy/init-self-host.sh --skip-addon
+5. Full guide and troubleshooting: docs/SETUP.md"
+      ;;
+    pt-BR:init_next_4_bootstrap)
+      _I18N_TMPL="4. Lembrete de bootstrap OAuth: OCR_ALLOWED_AUD está definido como '%s'.
+   Após autorizar e testar o complemento, extraia o 'aud' real dos logs auth_rejected:
+     sudo journalctl -u ocr -n 200 --no-pager | ./deploy/init-self-host.sh --extract-aud -
+   Depois execute o assistente novamente para salvar o OCR_ALLOWED_AUD real (OCR_TOKEN é preservado):
+     ./deploy/init-self-host.sh --skip-addon
+5. Guia completo e solução de problemas: docs/SETUP.md"
+      ;;
 
     # --- deploy/setup.sh ---
     en:setup_aud_intro)

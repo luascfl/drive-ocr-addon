@@ -36,7 +36,10 @@ while [ "$#" -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --lang)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
       CLI_LANG="$2"
       shift
       ;;

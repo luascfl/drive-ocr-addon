@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Interactive, idempotent self-hosting setup wizard for OCR for Drive.
 # Guides operators through prerequisites, server configuration (deploy/setup.sh),
-# local deploy cache (~/.cache/ocr_host, ~/.cache/ocr_micro_ip), OCR_ALLOWED_AUD
-# discovery from auth_rejected logs, and Apps Script push (deploy/push-addon.sh).
+# local deploy config (.env, plus legacy ~/.cache/ocr_host and ~/.cache/ocr_micro_ip),
+# OCR_ALLOWED_AUD discovery from auth_rejected logs, and Apps Script push (deploy/push-addon.sh).
 #
-# Safe to re-run: detects existing values in /etc/ocr/env, ~/.cache/ocr_host,
+# Safe to re-run: detects existing values in .env, /etc/ocr/env, ~/.cache/ocr_host,
 # ~/.cache/ocr_micro_ip, and .clasp.json, offers them as defaults, and preserves
 # an existing OCR_TOKEN without rotation.
 #
@@ -17,6 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 i18n_init ""
 
 OCR_ENV_FILE="${OCR_ENV_FILE:-/etc/ocr/env}"
+DEPLOY_ENV_FILE="${DEPLOY_ENV_FILE:-$ROOT/.env}"
 OCR_SYSTEMD_UNIT="${OCR_SYSTEMD_UNIT:-/etc/systemd/system/ocr.service}"
 OCR_HOST_FILE="${OCR_HOST_FILE:-$HOME/.cache/ocr_host}"
 OCR_IP_FILE="${OCR_IP_FILE:-$HOME/.cache/ocr_micro_ip}"
@@ -25,6 +26,7 @@ SETUP_SCRIPT="${SETUP_SCRIPT:-$ROOT/deploy/setup.sh}"
 PUSH_ADDON_SCRIPT="${PUSH_ADDON_SCRIPT:-$ROOT/deploy/push-addon.sh}"
 CLASP_BIN="${CLASP_BIN:-clasp}"
 OCR_LOG_CMD="${OCR_LOG_CMD:-}"
+BOOTSTRAP_ALLOWED_AUD="placeholder.apps.googleusercontent.com"
 
 NON_INTERACTIVE=0
 DRY_RUN=0
@@ -47,7 +49,10 @@ while [ "$#" -gt 0 ]; do
     --skip-addon) SKIP_ADDON=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --lang)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
       CLI_LANG="$2"
       shift
       ;;
@@ -74,6 +79,98 @@ if [ "$SHOW_HELP" = 1 ]; then
 fi
 
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' "$(i18n_msg init_err_missing_cmd python3)" >&2; exit 2; }
+
+load_dotenv() {
+  local env_file="$1"
+  [ -f "$env_file" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in export\ *) line="${line#export }" ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    if [ -z "${!key:-}" ]; then
+      printf -v "$key" '%s' "$val"
+    fi
+  done < "$env_file"
+}
+
+save_dotenv_values() {
+  local env_file="$1"
+  shift
+  python3 - "$env_file" "$@" <<'PY'
+import os
+import pathlib
+import re
+import sys
+import tempfile
+
+env_path = pathlib.Path(sys.argv[1])
+args = sys.argv[2:]
+if len(args) % 2 != 0:
+    raise SystemExit("internal error: save_dotenv_values expects KEY VALUE pairs")
+
+updates = {}
+order = []
+for idx in range(0, len(args), 2):
+    key, value = args[idx], args[idx + 1]
+    if key not in updates:
+        order.append(key)
+    updates[key] = value
+
+
+def format_val(value: str) -> str:
+    if value == "" or any(ch.isspace() or ch in '#"\'$' for ch in value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+seen = set()
+key_re = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
+new_lines = []
+for line in lines:
+    match = key_re.match(line)
+    if match and match.group(2) in updates:
+        prefix, key = match.group(1), match.group(2)
+        if key not in seen:
+            new_lines.append(f"{prefix}{key}={format_val(updates[key])}")
+            seen.add(key)
+        continue
+    new_lines.append(line)
+
+for key in order:
+    if key not in seen:
+        new_lines.append(f"{key}={format_val(updates[key])}")
+
+env_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if new_lines:
+            fh.write("\n".join(new_lines) + "\n")
+    os.replace(tmp_name, env_path)
+    os.chmod(env_path, 0o600)
+except Exception:
+    if os.path.exists(tmp_name):
+        os.unlink(tmp_name)
+    raise
+PY
+}
 
 extract_aud_from_stream() {
   python3 -c '
@@ -224,18 +321,41 @@ elif [ -e "$OCR_ENV_FILE" ]; then
   EXISTING_ENV_UNREADABLE=1
 fi
 
+DOTENV_HOST=""
+DOTENV_IP=""
+DOTENV_SCRIPT_ID=""
+if [ -r "$DEPLOY_ENV_FILE" ]; then
+  DOTENV_HOST="$( (OCR_HOST=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_HOST:-}") )"
+  DOTENV_IP="$( (OCR_PUBLIC_IP=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_PUBLIC_IP:-}") )"
+  DOTENV_SCRIPT_ID="$( (CLASP_SCRIPT_ID=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${CLASP_SCRIPT_ID:-}") )"
+fi
+
 EXISTING_HOST=""
-if [ -r "$OCR_HOST_FILE" ]; then
+EXISTING_HOST_SOURCE=""
+if [ -n "$DOTENV_HOST" ]; then
+  EXISTING_HOST="$DOTENV_HOST"
+  EXISTING_HOST_SOURCE="$DEPLOY_ENV_FILE"
+elif [ -r "$OCR_HOST_FILE" ]; then
   EXISTING_HOST="$(tr -d '[:space:]' < "$OCR_HOST_FILE")"
+  [ -n "$EXISTING_HOST" ] && EXISTING_HOST_SOURCE="$OCR_HOST_FILE"
 fi
 
 EXISTING_IP=""
-if [ -r "$OCR_IP_FILE" ]; then
+EXISTING_IP_SOURCE=""
+if [ -n "$DOTENV_IP" ]; then
+  EXISTING_IP="$DOTENV_IP"
+  EXISTING_IP_SOURCE="$DEPLOY_ENV_FILE"
+elif [ -r "$OCR_IP_FILE" ]; then
   EXISTING_IP="$(tr -d '[:space:]' < "$OCR_IP_FILE")"
+  [ -n "$EXISTING_IP" ] && EXISTING_IP_SOURCE="$OCR_IP_FILE"
 fi
 
 EXISTING_SCRIPT_ID=""
-if [ -r "$CLASP_CONFIG_FILE" ]; then
+EXISTING_SCRIPT_ID_SOURCE=""
+if [ -n "$DOTENV_SCRIPT_ID" ]; then
+  EXISTING_SCRIPT_ID="$DOTENV_SCRIPT_ID"
+  EXISTING_SCRIPT_ID_SOURCE="$DEPLOY_ENV_FILE"
+elif [ -r "$CLASP_CONFIG_FILE" ]; then
   EXISTING_SCRIPT_ID="$(python3 -c 'import json, sys
 try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -243,6 +363,7 @@ try:
 except Exception:
     print("")
 ' "$CLASP_CONFIG_FILE")"
+  [ -n "$EXISTING_SCRIPT_ID" ] && EXISTING_SCRIPT_ID_SOURCE="$CLASP_CONFIG_FILE"
 fi
 
 EXISTING_MAX_PAGES=""
@@ -259,9 +380,9 @@ else
   printf '%s\n' "$(i18n_msg init_env_not_found "$OCR_ENV_FILE")"
 fi
 [ -n "$EXISTING_AUD" ] && echo "   - OCR_ALLOWED_AUD: $EXISTING_AUD"
-[ -n "$EXISTING_HOST" ] && printf '%s\n' "$(i18n_msg init_detected_host "$OCR_HOST_FILE" "$EXISTING_HOST")"
-[ -n "$EXISTING_IP" ] && printf '%s\n' "$(i18n_msg init_detected_ip "$OCR_IP_FILE" "$EXISTING_IP")"
-[ -n "$EXISTING_SCRIPT_ID" ] && printf '%s\n' "$(i18n_msg init_detected_script_id "$CLASP_CONFIG_FILE" "$EXISTING_SCRIPT_ID")"
+[ -n "$EXISTING_HOST" ] && printf '%s\n' "$(i18n_msg init_detected_host "$EXISTING_HOST_SOURCE" "$EXISTING_HOST")"
+[ -n "$EXISTING_IP" ] && printf '%s\n' "$(i18n_msg init_detected_ip "$EXISTING_IP_SOURCE" "$EXISTING_IP")"
+[ -n "$EXISTING_SCRIPT_ID" ] && printf '%s\n' "$(i18n_msg init_detected_script_id "$EXISTING_SCRIPT_ID_SOURCE" "$EXISTING_SCRIPT_ID")"
 echo
 
 # 3. Collect and validate inputs
@@ -308,6 +429,7 @@ if [ "$NON_INTERACTIVE" = 0 ]; then
 
   printf '%s\n' "$(i18n_msg init_step4)"
   printf '%s\n' "$(i18n_msg init_aud_desc)"
+  printf '%s\n' "$(i18n_msg init_aud_bootstrap_hint "$BOOTSTRAP_ALLOWED_AUD")"
   if [ "$SKIP_SERVER" = 0 ]; then
     if prompt_yes_no "$(i18n_msg init_prompt_scan_logs)" "n"; then
       DISCOVERED_AUDS=""
@@ -332,7 +454,7 @@ if [ "$NON_INTERACTIVE" = 0 ]; then
           [ -n "$cand" ] && echo "     - $cand"
         done <<< "$DISCOVERED_AUDS"
         FIRST_AUD="$(printf '%s\n' "$DISCOVERED_AUDS" | head -n 1)"
-        if [ -z "$ALLOWED_AUD" ]; then
+        if [ -z "$ALLOWED_AUD" ] || [ "$ALLOWED_AUD" = "$BOOTSTRAP_ALLOWED_AUD" ]; then
           ALLOWED_AUD="$FIRST_AUD"
         fi
       else
@@ -340,8 +462,9 @@ if [ "$NON_INTERACTIVE" = 0 ]; then
       fi
     fi
 
+    DEFAULT_AUD="${ALLOWED_AUD:-$BOOTSTRAP_ALLOWED_AUD}"
     while :; do
-      ALLOWED_AUD="$(prompt_line "$(i18n_msg init_prompt_aud)" "$ALLOWED_AUD")" || exit 1
+      ALLOWED_AUD="$(prompt_line "$(i18n_msg init_prompt_aud)" "$DEFAULT_AUD")" || exit 1
       if validate_allowed_aud "$ALLOWED_AUD"; then
         break
       fi
@@ -406,6 +529,10 @@ if [ "$SKIP_SERVER" = 0 ]; then
 else
   printf '%s\n' "$(i18n_msg init_plan_server_skip)"
 fi
+DEPLOY_ENV_KEYS="OCR_HOST"
+[ -n "$PUBLIC_IP" ] && DEPLOY_ENV_KEYS="$DEPLOY_ENV_KEYS, OCR_PUBLIC_IP"
+[ "$SKIP_ADDON" = 0 ] && [ -n "$SCRIPT_ID" ] && DEPLOY_ENV_KEYS="$DEPLOY_ENV_KEYS, CLASP_SCRIPT_ID"
+printf '%s\n' "$(i18n_msg init_plan_deploy_env "$DEPLOY_ENV_FILE" "$DEPLOY_ENV_KEYS")"
 printf '%s\n' "$(i18n_msg init_plan_cache_host "$OCR_HOST_FILE")"
 [ -n "$PUBLIC_IP" ] && printf '%s\n' "$(i18n_msg init_plan_cache_ip "$OCR_IP_FILE")"
 if [ "$SKIP_ADDON" = 0 ] && [ -n "$SCRIPT_ID" ]; then
@@ -433,7 +560,17 @@ if [ "$NON_INTERACTIVE" = 0 ]; then
   echo
 fi
 
-# 5. Write local deploy cache and .clasp.json idempotently
+# 5. Write local deploy .env, legacy cache files, and .clasp.json idempotently
+DEPLOY_ENV_PAIRS=(OCR_HOST "$HOST")
+if [ -n "$PUBLIC_IP" ]; then
+  DEPLOY_ENV_PAIRS+=(OCR_PUBLIC_IP "$PUBLIC_IP")
+fi
+if [ "$SKIP_ADDON" = 0 ] && [ -n "$SCRIPT_ID" ]; then
+  DEPLOY_ENV_PAIRS+=(CLASP_SCRIPT_ID "$SCRIPT_ID")
+fi
+save_dotenv_values "$DEPLOY_ENV_FILE" "${DEPLOY_ENV_PAIRS[@]}"
+printf '%s\n' "$(i18n_msg init_wrote_env "$DEPLOY_ENV_FILE")"
+
 mkdir -p "$(dirname "$OCR_HOST_FILE")"
 printf '%s\n' "$HOST" > "$OCR_HOST_FILE"
 printf '%s\n' "$(i18n_msg init_wrote_file "$OCR_HOST_FILE")"
@@ -509,6 +646,7 @@ if [ "$SKIP_ADDON" = 0 ] && [ -n "$SCRIPT_ID" ]; then
     PUSH_ARGS=()
     [ "$ALLOW_DIRTY" = 1 ] && PUSH_ARGS+=(--allow-dirty)
     OCR_UI_LANG="$I18N_LANG" \
+    OCR_ENV_FILE="$DEPLOY_ENV_FILE" \
     OCR_HOST="$HOST" \
     OCR_HOST_FILE="$OCR_HOST_FILE" \
     CLASP_SCRIPT_ID="$SCRIPT_ID" \
@@ -529,4 +667,8 @@ printf '%s\n' "$(i18n_msg init_next_1)"
 echo "     curl -fsS https://$HOST/health"
 printf '%s\n' "$(i18n_msg init_next_2)"
 printf '%s\n' "$(i18n_msg init_next_3)"
-printf '%s\n' "$(i18n_msg init_next_4)"
+if [ "$ALLOWED_AUD" = "$BOOTSTRAP_ALLOWED_AUD" ]; then
+  printf '%s\n' "$(i18n_msg init_next_4_bootstrap "$BOOTSTRAP_ALLOWED_AUD")"
+else
+  printf '%s\n' "$(i18n_msg init_next_4)"
+fi

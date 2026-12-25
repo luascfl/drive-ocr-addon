@@ -65,7 +65,10 @@ grep -Fq 'Apps Script push complete: version 0.1.6, URL https://ocr.example.nip.
 EXPECTED_FILES=$'.clasp.json\nCode.gs\nappsscript.json'
 [ "$(cat "$CAPTURE/files")" = "$EXPECTED_FILES" ]
 grep -Fq "var OCR_URL = 'https://ocr.example.nip.io';" "$CAPTURE/Code.gs"
-! grep -Fq '__OCR_URL__' "$CAPTURE/Code.gs"
+if grep -Fq '__OCR_URL__' "$CAPTURE/Code.gs"; then
+  echo 'staged Code.gs still contains __OCR_URL__ placeholder' >&2
+  exit 1
+fi
 grep -Fq "var OCR_URL = '__OCR_URL__';" "$MINI/addon/Code.gs"  # source file untouched
 grep -Fq '"scriptId": "SCRIPT_ID_123"' "$CAPTURE/.clasp.json"
 grep -Fq '"rootDir": "."' "$CAPTURE/.clasp.json"

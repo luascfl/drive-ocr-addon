@@ -45,7 +45,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "--wait needs a number of seconds" >&2; exit 2; }
       WAIT_SECONDS="$2"; shift ;;
     --lang)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
       CLI_LANG="$2"
       shift
       ;;
@@ -356,6 +359,9 @@ done
 [ -n "$STATUS" ] || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
 [ "$REMOTE_VERSION" = "$VERSION" ] || { echo "deployed server reports version '$REMOTE_VERSION', expected '$VERSION'" >&2; exit 1; }
-[ "$BUSY" = false ] && [ "$QUEUED" = 0 ] || { echo "unexpected post-deploy health: $STATUS" >&2; exit 1; }
+if [ "$BUSY" != false ] || [ "$QUEUED" != 0 ]; then
+  echo "unexpected post-deploy health: $STATUS" >&2
+  exit 1
+fi
 echo "Server update complete: $REMOTE_VERSION, idle."
 print_addon_step
