@@ -2,6 +2,14 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.31] - 2026-12-25
+
+### Changed
+- Fix shellcheck SC2030/SC2031 and SC2251 failures in deploy scripts (#82)
+- Add shared deploy i18n helper for en and pt-BR (#78)
+- perf(addon): batch recovery Drive v3 verification in up to two parallel waves (#72)
+- Rewrite add-on copy, limit notices, and pt-BR templates (#70)
+
 ## [0.1.30] - 2026-12-25
 
 ### Changed
