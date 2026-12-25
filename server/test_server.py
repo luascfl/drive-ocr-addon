@@ -4839,39 +4839,49 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st2["status"], "done", st2)
         self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
 
-        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None
-        c3, b3 = call(
-            self.base,
-            "POST",
-            "/jobs/batch",
-            {
-                "items": [
+        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None.
+        # Keep each batch within QUEUE_MAX (default 5) so queuing cannot race with the worker.
+        batch_cases = (
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                ],
+            ),
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt_BR"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
-                ]
-            },
-            token=ana,
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (flatten).pdf",
+                    "Relatorio (flatten).pdf",
+                ],
+            ),
         )
-        self.assertEqual(c3, 200)
-        for item in b3["results"]:
-            st = self._wait_job(item["jobId"], ana)
-            self.assertEqual(st["status"], "done", st)
-        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-6:]]
-        self.assertCountEqual(
-            recent_names,
-            [
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (flatten).pdf",
-                "Relatorio (flatten).pdf",
-            ],
-        )
+        for items, expected_names in batch_cases:
+            c3, b3 = call(
+                self.base,
+                "POST",
+                "/jobs/batch",
+                {"items": items},
+                token=ana,
+            )
+            self.assertEqual(c3, 200)
+            for item in b3["results"]:
+                self.assertEqual(item["http"], 202, item)
+                st = self._wait_job(item["jobId"], ana)
+                self.assertEqual(st["status"], "done", st)
+            recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-len(items):]]
+            self.assertCountEqual(recent_names, expected_names)
 
         # Single /jobs with normalized variants and explicit None
         for ui_lang, expected_name in (
