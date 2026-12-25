@@ -46,35 +46,56 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Bump patch version
+      - name: Bump, verify, commit, and push version
+        id: commit
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            python3 scripts/bump_version.py
-          else
-            python3 scripts/bump_version.py --if-unchanged-since "$BEFORE_SHA"
-          fi
-
-      - name: Verify and commit bumped version
-        id: commit
-        run: |
-          if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then
-            echo "No version bump needed."
-            echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          python3 scripts/bump_version.py --check
-          python3 -m py_compile server/ocr_server.py scripts/bump_version.py
-          bash deploy/test_update.sh
-          NEXT_VERSION="$(tr -d '\r\n' < VERSION)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md
-          git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"
-          git push origin HEAD:main
-          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          MAX_ATTEMPTS=5
+          RETRY_DELAY_SECONDS="${RETRY_DELAY_SECONDS:-2}"
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            git fetch origin main
+            git reset --hard FETCH_HEAD
+
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              python3 scripts/bump_version.py
+            else
+              python3 scripts/bump_version.py --if-unchanged-since "$BEFORE_SHA"
+            fi
+
+            if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then
+              echo "No version bump needed."
+              echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            python3 scripts/bump_version.py --check
+            python3 -m py_compile server/ocr_server.py scripts/bump_version.py
+            bash deploy/test_update.sh
+
+            NEXT_VERSION="$(tr -d '\r\n' < VERSION)"
+            git add VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md
+            git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"
+
+            if git push origin HEAD:main; then
+              echo "Pushed version bump ${NEXT_VERSION} on attempt ${attempt}/${MAX_ATTEMPTS}."
+              echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Push attempt ${attempt}/${MAX_ATTEMPTS} failed; retrying in ${RETRY_DELAY_SECONDS}s..." >&2
+              sleep "$RETRY_DELAY_SECONDS"
+            fi
+          done
+
+          echo "Failed to push bumped version after ${MAX_ATTEMPTS} attempts." >&2
+          exit 1
 
   deploy:
     needs: bump
