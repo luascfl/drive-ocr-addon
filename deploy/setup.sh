@@ -14,6 +14,35 @@
 #   SETUP_SKIP_CADDY=1    do not install or configure Caddy (you bring your own HTTPS proxy)
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/i18n.sh
+. "$HERE/i18n.sh"
+i18n_init ""
+
+CLI_LANG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
+      CLI_LANG="$2"
+      shift
+      ;;
+    --lang=*)
+      CLI_LANG="${1#--lang=}"
+      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      ;;
+    *)
+      printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+i18n_init "$CLI_LANG" || exit $?
+
 OCR_ENV_FILE="${OCR_ENV_FILE:-/etc/ocr/env}"
 OCR_BIN_DEST="${OCR_BIN_DEST:-/usr/local/bin/ocr_server.py}"
 OCR_SYSTEMD_UNIT="${OCR_SYSTEMD_UNIT:-/etc/systemd/system/ocr.service}"
@@ -34,13 +63,7 @@ if [ -z "${OCR_ALLOWED_AUD:-}" ]; then
     if [ -r "$OCR_ENV_FILE" ]; then
       EXISTING_AUD="$(grep -s '^OCR_ALLOWED_AUD=' "$OCR_ENV_FILE" | head -n 1 | cut -d= -f2- || true)"
     fi
-    cat <<'EOF'
-OCR_ALLOWED_AUD is not set.
-Enter the OAuth 2.0 client ID (the "aud" claim) of your Apps Script add-on's Google Cloud project.
-You can provide multiple client IDs separated by commas.
-Tip: If you do not have it yet, check server logs for "auth_rejected" after authorizing the add-on,
-or run ./deploy/init-self-host.sh to discover it from logs.
-EOF
+    printf '%s\n' "$(i18n_msg setup_aud_intro)"
     while :; do
       if [ -n "$EXISTING_AUD" ]; then
         printf 'OCR_ALLOWED_AUD [%s]: ' "$EXISTING_AUD"
@@ -49,7 +72,7 @@ EOF
       fi
       if ! IFS= read -r INPUT_AUD; then
         echo >&2
-        echo "Aborted: OCR_ALLOWED_AUD is required." >&2
+        printf '%s\n' "$(i18n_msg setup_aud_aborted)" >&2
         exit 1
       fi
       INPUT_AUD="$(printf '%s' "$INPUT_AUD" | tr -d '[:space:]')"
@@ -61,7 +84,7 @@ EOF
       if validate_allowed_aud "$OCR_ALLOWED_AUD"; then
         break
       fi
-      echo "Invalid OCR_ALLOWED_AUD. Use a non-empty OAuth client ID (letters, digits, '.', '_', '-', comma-separated for multiple)." >&2
+      printf '%s\n' "$(i18n_msg setup_aud_invalid)" >&2
     done
   else
     : "${OCR_ALLOWED_AUD:?set OCR_ALLOWED_AUD to the OAuth client id of the add-on (the aud of its tokens)}"
@@ -73,7 +96,6 @@ if ! validate_allowed_aud "$OCR_ALLOWED_AUD"; then
   exit 1
 fi
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_SRC="$HERE/../server/ocr_server.py"
 [ -f "$SERVER_SRC" ] || { echo "missing $SERVER_SRC" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive

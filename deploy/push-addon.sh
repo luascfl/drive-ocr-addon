@@ -15,31 +15,49 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=deploy/dotenv-helpers.sh
 source "$ROOT/deploy/dotenv-helpers.sh"
+# shellcheck source=deploy/i18n.sh
+. "$ROOT/deploy/i18n.sh"
+i18n_init ""
 VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
 MANIFEST_SRC="$ROOT/addon/appsscript.json"
 ENV_FILE="${OCR_ENV_FILE:-$ROOT/.env}"
 DRY_RUN=0
 ALLOW_DIRTY=0
+SHOW_HELP=0
+CLI_LANG=""
 
 usage() {
-  cat <<'EOF'
-usage: ./deploy/push-addon.sh [--dry-run] [--allow-dirty]
-
-  --dry-run       validate release files and stage contents without calling clasp
-  --allow-dirty   allow pushing from a dirty git working tree (prints a warning)
-EOF
+  printf '%s\n' "$(i18n_msg push_usage)"
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --help|-h) usage; exit 0 ;;
-    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
+      CLI_LANG="$2"
+      shift
+      ;;
+    --lang=*)
+      CLI_LANG="${1#--lang=}"
+      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      ;;
+    --help|-h) SHOW_HELP=1 ;;
+    *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+i18n_init "$CLI_LANG" || exit $?
+if [ "$SHOW_HELP" = 1 ]; then
+  usage
+  exit 0
+fi
 
 command -v python3 >/dev/null || { echo "missing required command: python3" >&2; exit 2; }
 [ -f "$VERSION_FILE" ] || { echo "missing $VERSION_FILE" >&2; exit 2; }
@@ -47,6 +65,7 @@ command -v python3 >/dev/null || { echo "missing required command: python3" >&2;
 [ -f "$MANIFEST_SRC" ] || { echo "missing $MANIFEST_SRC" >&2; exit 2; }
 
 load_dotenv "$ENV_FILE"
+i18n_init "$CLI_LANG" || exit $?
 CLASP_BIN="${CLASP_BIN:-clasp}"
 
 HOST=""
@@ -73,25 +92,22 @@ PROMPTED_PAIRS=()
 if [ -z "$HOST" ] || [ -z "$SCRIPT_ID" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$HOST" ]; then
-      read -r -p "Public HTTPS hostname (OCR_HOST): " HOST
+      read -r -p "$(i18n_msg push_prompt_host)" HOST
       HOST="${HOST#"${HOST%%[![:space:]]*}"}"
       HOST="${HOST%"${HOST##*[![:space:]]}"}"
       [ -n "$HOST" ] && PROMPTED_PAIRS+=(OCR_HOST "$HOST")
     fi
     if [ -z "$SCRIPT_ID" ]; then
-      read -r -p "Apps Script project ID (CLASP_SCRIPT_ID): " SCRIPT_ID
+      read -r -p "$(i18n_msg push_prompt_script_id)" SCRIPT_ID
       SCRIPT_ID="${SCRIPT_ID#"${SCRIPT_ID%%[![:space:]]*}"}"
       SCRIPT_ID="${SCRIPT_ID%"${SCRIPT_ID##*[![:space:]]}"}"
       [ -n "$SCRIPT_ID" ] && PROMPTED_PAIRS+=(CLASP_SCRIPT_ID "$SCRIPT_ID")
     fi
     if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then
-      read -r -p "Save these values to $ENV_FILE (mode 600)? [Y/n]: " SAVE_REPLY
-      case "${SAVE_REPLY:-y}" in
-        y|Y|yes|YES)
-          save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
-          echo "Saved add-on configuration to $ENV_FILE (mode 600)."
-          ;;
-      esac
+      if prompt_yes_no "$(i18n_msg save_env_prompt "$ENV_FILE")" "y"; then
+        save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
+        printf '%s\n' "$(i18n_msg push_saved_env "$ENV_FILE")"
+      fi
     fi
   else
     MISSING_VARS=()

@@ -11,6 +11,7 @@ MINI="$TMP/repo"
 CAPTURE="$TMP/captured"
 mkdir -p "$BIN" "$MINI/deploy" "$MINI/addon" "$CAPTURE"
 
+cp "$ROOT/deploy/i18n.sh" "$MINI/deploy/i18n.sh"
 cp "$ROOT/deploy/push-addon.sh" "$MINI/deploy/push-addon.sh"
 cp "$ROOT/deploy/dotenv-helpers.sh" "$MINI/deploy/dotenv-helpers.sh"
 chmod +x "$MINI/deploy/push-addon.sh"
@@ -50,7 +51,7 @@ grep -Fq 'Dry run: add-on release 0.1.6 staged for https://ocr.example.nip.io' <
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/push-addon.sh deploy/dotenv-helpers.sh
+git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/i18n.sh deploy/push-addon.sh deploy/dotenv-helpers.sh
 git -C "$MINI" commit -q -m "initial"
 
 # Ignore .env and .clasp.json like the real repo
@@ -221,4 +222,73 @@ grep -Fq 'KEEP_KEY=keep-value' "$MINI/.env"
 grep -Fq 'OCR_HOST=interactive-addon.example.test' "$MINI/.env"
 grep -Fq 'CLASP_SCRIPT_ID=INTERACTIVE_SCRIPT_ID_1' "$MINI/.env"
 
-printf 'push-addon.sh contract: dry run, clean staging, URL substitution, dirty guard, --allow-dirty, version guard, env/.env/file precedence, non-interactive failure, and interactive mode-600 persistence passed\n'
+# 9. Invalid --lang exits with status 2
+BAD_LANG_RC=0
+BAD_LANG_ERR="$(bash "$MINI/deploy/push-addon.sh" --lang invalid --dry-run 2>&1)" || BAD_LANG_RC=$?
+[ "$BAD_LANG_RC" -eq 2 ]
+grep -Fq "Unsupported language: 'invalid'" <<< "$BAD_LANG_ERR"
+
+# 10. Interactive pt-BR prompt (OCR_UI_LANG=pt-BR) displays localized prompts and accepts 'sim'
+rm -f "$MINI/.env"
+python3 - "$BIN:$PATH" "$TMP/empty_home" "$MINI/deploy/push-addon.sh" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+path_env, home_dir, script_path = sys.argv[1:]
+master_fd, slave_fd = pty.openpty()
+env = dict(os.environ, PATH=path_env, HOME=home_dir, OCR_UI_LANG="pt-BR", LC_ALL="C", LANG="C")
+for k in list(env):
+    if (k.startswith("OCR_") and k != "OCR_UI_LANG") or k.startswith("CLASP_"):
+        env.pop(k)
+
+proc = subprocess.Popen(
+    ["bash", script_path, "--dry-run"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+responses = [
+    ("Hostname HTTPS público (OCR_HOST):", "pt-addon.example.test\n"),
+    ("ID do projeto Apps Script (CLASP_SCRIPT_ID):", "PT_SCRIPT_ID_2\n"),
+    ("Salvar estes valores em", "sim\n"),
+]
+idx = 0
+buf = ""
+while True:
+    rlist, _, _ = select.select([master_fd], [], [], 10.0)
+    if not rlist:
+        proc.kill()
+        raise SystemExit(f"timed out waiting for pt-BR prompt; output so far:\n{buf}")
+    try:
+        chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if idx < len(responses) and responses[idx][0] in buf:
+        os.write(master_fd, responses[idx][1].encode("utf-8"))
+        idx += 1
+
+os.close(master_fd)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    raise SystemExit(f"interactive pt-BR push-addon.sh failed with rc={rc}:\n{buf}")
+if "[S/n]:" not in buf:
+    raise SystemExit(f"expected [S/n] prompt in pt-BR:\n{buf}")
+if "Configuração do complemento salva em" not in buf:
+    raise SystemExit(f"expected pt-BR save confirmation:\n{buf}")
+PY
+
+[ "$(stat -c '%a' "$MINI/.env")" = "600" ]
+grep -Fq 'OCR_HOST=pt-addon.example.test' "$MINI/.env"
+grep -Fq 'CLASP_SCRIPT_ID=PT_SCRIPT_ID_2' "$MINI/.env"
+
+printf 'push-addon.sh contract: dry run, clean staging, URL substitution, dirty guard, --allow-dirty, version guard, env/.env/file precedence, non-interactive failure, interactive mode-600 persistence, and pt-BR i18n passed\n'

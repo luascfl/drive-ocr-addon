@@ -4,7 +4,7 @@
 # Usage: reader_copy.sh evince|qpdfview FILE.pdf [CAPTURE.png]
 # Requires: Xvfb, xdotool, xclip, the reader and (for the capture) ImageMagick `import`.
 set -euo pipefail
-reader=${1:?leitor: evince|qpdfview}; pdf=${2:?pdf}; shot=${3:-}
+reader=${1:?reader: evince|qpdfview}; pdf=${2:?pdf}; shot=${3:-}
 display=:99
 Xvfb "$display" -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
 xpid=$!
