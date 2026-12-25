@@ -22,6 +22,7 @@ function createHarness(options) {
     fetchCalls,
     tokenCalls: 0,
     propGets: 0,
+    propGetKeys: [],
     propSets: 0,
     propSetKeys: [],
   };
@@ -197,6 +198,7 @@ function createHarness(options) {
       return {
         getProperty(k) {
           stats.propGets++;
+          stats.propGetKeys.push(k);
           return Object.prototype.hasOwnProperty.call(propsStore, k) ? propsStore[k] : null;
         },
         setProperty(k, v) {
@@ -358,6 +360,7 @@ function createHarness(options) {
     Error,
     encodeURIComponent,
   };
+  if ('Intl' in opts) sandbox.Intl = opts.Intl;
   vm.createContext(sandbox);
   const codeSource = opts.ocrUrl ? CODE_SOURCE.replace('__OCR_URL__', opts.ocrUrl) : CODE_SOURCE;
   vm.runInContext(codeSource, sandbox, { filename: 'Code.gs' });
@@ -4957,6 +4960,133 @@ test('I18N catalog maintains strict key and placeholder parity between en and pt
   assertParity(en, pt, '');
 });
 
+test('normalizeUiLang_ normalizes pt, pt-br, and pt_BR variants and falls back cleanly', () => {
+  const h = createHarness();
+  for (const variant of ['pt', 'PT', '  pt  ', 'pt-br', 'PT-BR', 'pt-BR', 'pt_BR', 'pt_br', ' pt_BR ']) {
+    assert.equal(h.ctx.normalizeUiLang_(variant), 'pt-BR', `expected ${JSON.stringify(variant)} -> pt-BR`);
+  }
+  for (const fallback of ['en', 'en-US', 'fr', 'pt-PT', '', '   ', null, undefined, 123, {}]) {
+    assert.equal(h.ctx.normalizeUiLang_(fallback), 'en', `expected ${JSON.stringify(fallback)} -> en`);
+  }
+
+  // Persisted variant values in UserProperties resolve to pt-BR
+  for (const stored of ['pt', 'pt-br', 'pt_BR']) {
+    const hv = createHarness({ initialProps: { OCR_UI_LANG: stored } });
+    assert.equal(hv.ctx.getUiLang_(), 'pt-BR');
+  }
+  assert.equal(h.ctx.setUiLang_('pt_BR'), 'pt-BR');
+  assert.equal(h.propsStore.OCR_UI_LANG, 'pt-BR');
+});
+
+test('formatJobError_ formats numeric details with Intl.NumberFormat and falls back cleanly', () => {
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const enPages = hEn.ctx.formatJobError_('too_many_pages', { pages: 1200, max_pages: 500 });
+  assert.equal(enPages.detail, '1,200 pages exceeds the 500-page limit. Split the PDF and try again.');
+  const enLarge = hEn.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(enLarge.detail, '12.5 MB exceeds the 25 MB limit. Compress or split the PDF and try again.');
+  const enPage = hEn.ctx.formatJobError_('page_too_large', { page: 1234 });
+  assert.equal(enPage.detail, 'Page 1,234 exceeds the maximum allowed dimensions. Resize or split the PDF and try again.');
+
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt_BR' } });
+  const ptPages = hPt.ctx.formatJobError_('too_many_pages', { pages: 1200, max_pages: 500 });
+  assert.equal(ptPages.detail, '1.200 p\u00e1ginas excedem o limite de 500 p\u00e1ginas. Divida o PDF e tente novamente.');
+  const ptLarge = hPt.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(ptLarge.detail, '12,5 MB excedem o limite de 25 MB. Comprima ou divida o PDF e tente novamente.');
+  const ptPage = hPt.ctx.formatJobError_('page_too_large', { page: 1234 });
+  assert.equal(ptPage.detail, 'A p\u00e1gina 1.234 excede as dimens\u00f5es m\u00e1ximas permitidas. Redimensione ou divida o PDF e tente novamente.');
+
+  // Non-numeric / non-finite details bypass Intl.NumberFormat cleanly
+  assert.equal(hPt.ctx.formatNumber_(NaN), 'NaN');
+  assert.equal(hPt.ctx.formatNumber_(Infinity), 'Infinity');
+  assert.equal(hPt.ctx.formatNumber_('abc'), 'abc');
+
+  // Missing Intl.NumberFormat falls back to String(value)
+  const hNoIntl = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' }, Intl: undefined });
+  const fbLarge = hNoIntl.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(fbLarge.detail, '12.5 MB excedem o limite de 25 MB. Comprima ou divida o PDF e tente novamente.');
+});
+
+test('formatBatchSummary_ and Drive selection summary use singular and plural pt-BR forms without parentheticals', () => {
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  assert.equal(hPt.ctx.formatBatchSummary_('replace', { skipped: 1 }), '1 ignorado.');
+  assert.equal(hPt.ctx.formatBatchSummary_('replace', { skipped: 3 }), '3 ignorados.');
+
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hEn.ctx.formatBatchSummary_('replace', { skipped: 1 }), '1 skipped.');
+  assert.equal(hEn.ctx.formatBatchSummary_('replace', { skipped: 3 }), '3 skipped.');
+
+  // Singular Drive selection summary: 1 revertible, 1 started (active), 1 skipped (non-PDF)
+  const hSingular = createHarness({
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-act-1', fileId: 'f-act-1', title: 'Ativo1.pdf', action: 'replace', status: 'queued' },
+      ]),
+    },
+    driveFiles: {
+      'f-rev-1': { id: 'f-rev-1', name: 'Rev1.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+      'f-act-1': { id: 'f-act-1', name: 'Ativo1.pdf', mimeType: 'application/pdf' },
+    },
+    onFetch(url) {
+      if (url.includes('/jobs/batch-status')) {
+        return [200, { jobs: { 'j-act-1': { jobId: 'j-act-1', status: 'processing', pages_done: 1, pages_total: 2 } } }];
+      }
+      return [200, { languages: ['por', 'eng'], maxActiveJobs: 2 }];
+    },
+  });
+  const cardSingular = hSingular.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f-rev-1', 'Rev1.pdf', true),
+        pdfItem('f-act-1', 'Ativo1.pdf', true),
+        docItem('f-doc-1', 'Nota.docx'),
+      ],
+    },
+  });
+  assert.equal(cardSingular.sections[0].widgets[0].text, '1 revers\u00edvel, 1 iniciado, 1 ignorado.');
+
+  // Plural Drive selection summary: 2 revertible, 2 started, 2 skipped
+  const hPlural = createHarness({
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-act-1', fileId: 'f-act-1', title: 'Ativo1.pdf', action: 'replace', status: 'queued' },
+        { jobId: 'j-act-2', fileId: 'f-act-2', title: 'Ativo2.pdf', action: 'replace', status: 'queued' },
+      ]),
+    },
+    driveFiles: {
+      'f-rev-1': { id: 'f-rev-1', name: 'Rev1.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+      'f-rev-2': { id: 'f-rev-2', name: 'Rev2.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: { ocrPrevRev: 'r2', ocrMd5: 'm2' } },
+      'f-act-1': { id: 'f-act-1', name: 'Ativo1.pdf', mimeType: 'application/pdf' },
+      'f-act-2': { id: 'f-act-2', name: 'Ativo2.pdf', mimeType: 'application/pdf' },
+    },
+    onFetch(url) {
+      if (url.includes('/jobs/batch-status')) {
+        return [200, {
+          jobs: {
+            'j-act-1': { jobId: 'j-act-1', status: 'processing', pages_done: 1, pages_total: 2 },
+            'j-act-2': { jobId: 'j-act-2', status: 'processing', pages_done: 1, pages_total: 2 },
+          },
+        }];
+      }
+      return [200, { languages: ['por', 'eng'], maxActiveJobs: 2 }];
+    },
+  });
+  const cardPlural = hPlural.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f-rev-1', 'Rev1.pdf', true),
+        pdfItem('f-rev-2', 'Rev2.pdf', true),
+        pdfItem('f-act-1', 'Ativo1.pdf', true),
+        pdfItem('f-act-2', 'Ativo2.pdf', true),
+        docItem('f-doc-1', 'Nota1.docx'),
+        docItem('f-doc-2', 'Nota2.docx'),
+      ],
+    },
+  });
+  assert.equal(cardPlural.sections[0].widgets[0].text, '2 revers\u00edveis, 2 iniciados, 2 ignorados.');
+});
+
 test('queued job records truncate titles to MAX_TITLE_LEN and preserve timestamp semantics across startJob_, batch, and 404 fallback', () => {
   const longTitle = 'A'.repeat(150) + '.pdf';
   const expectedTitle = longTitle.slice(0, 120);
@@ -5323,6 +5453,117 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   ];
   h.ctx.onOcrFlatten({ drive: { selectedItems: both } });
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
+});
+
+test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLangChange, explicit lang overrides, and resetUiLangCache_', () => {
+  function countUiLangGets(h) {
+    return h.stats.propGetKeys.filter((k) => k === 'OCR_UI_LANG').length;
+  }
+  function makePdfs(n) {
+    return Array.from({ length: n }, (_, i) => pdfItem('f' + i, 'Scan_' + i + '.pdf', true));
+  }
+  function makeFailedJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-err-' + i,
+      fileId: 'f' + i,
+      title: 'Scan_' + i + '.pdf',
+      action: 'replace',
+      status: 'error',
+      error: 'already_searchable',
+      finishedAt: now - 60000,
+    }));
+  }
+  function makeStatusJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-done-' + i,
+      fileId: 'f' + i,
+      title: 'Doc_' + i + '.pdf',
+      action: 'replace',
+      status: 'done',
+      pages: 4,
+      run_s: 12,
+      result_id: 'f' + i,
+      finishedAt: now - 60000,
+    }));
+  }
+
+  // Homepage (0 jobs): at most 1 OCR_UI_LANG read
+  const hHome = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const homeCard = hHome.ctx.buildHomepageCard_();
+  assert.equal(homeCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hHome), 1);
+
+  // Drive card (1, 5, 10 ready PDFs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hDrive = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+    const card = hDrive.ctx.buildDriveCard_(makePdfs(count));
+    assert.equal(card.header.title, 'OCR for Drive');
+    assert.equal(countUiLangGets(hDrive), 1, `expected 1 OCR_UI_LANG read for ${count} ready PDFs`);
+  }
+
+  // Drive card (10 failed jobs): at most 1 OCR_UI_LANG read
+  const now = 1700000000000;
+  const hDriveFailed = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify(makeFailedJobs(10, now)),
+    },
+  });
+  const failedCard = hDriveFailed.ctx.buildDriveCard_(makePdfs(10));
+  assert.equal(failedCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hDriveFailed), 1);
+
+  // Status card (1, 5, 10 jobs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hStatus = createHarness({
+      nowMs: now,
+      initialProps: {
+        OCR_UI_LANG: 'pt-BR',
+        OCR_JOBS: JSON.stringify(makeStatusJobs(count, now)),
+      },
+    });
+    const statusCard = hStatus.ctx.buildStatusCard_();
+    assert.equal(statusCard.header.title, 'Status do OCR');
+    assert.equal(countUiLangGets(hStatus), 1, `expected 1 OCR_UI_LANG read for ${count} status jobs`);
+  }
+
+  // onUiLangChange updates OCR_UI_LANG and cache in place: 0 OCR_UI_LANG reads after setUiLang_()
+  const hSwitch = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const toPt = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(toPt.navigation.card.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  const toEn = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['en'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'en');
+  assert.equal(toEn.navigation.card.header.title, 'OCR for Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  // Explicit lang overrides bypass getUiLang_() with 0 OCR_UI_LANG reads
+  const hExplicit = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hExplicit.ctx.msg_('pt-BR').app_title, 'OCR para Drive');
+  assert.equal(hExplicit.ctx.t_('app_title', null, 'pt-BR'), 'OCR para Drive');
+  assert.equal(hExplicit.ctx.plural_(2, 'activity_active_one', 'activity_active_other', null, 'pt-BR'), '2 tarefas ativas');
+  assert.equal(hExplicit.ctx.getLangName_('por', 'pt-BR'), 'Português');
+  assert.equal(hExplicit.ctx.getActionLabel_('flatten', 'pt-BR'), 'Achatamento');
+  assert.equal(hExplicit.ctx.getActionLowerLabel_('flatten', 'pt-BR'), 'achatamento');
+  assert.equal(countUiLangGets(hExplicit), 0);
+
+  // resetUiLangCache_() clears cached value so direct propsStore mutation is re-read
+  const hReset = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.propsStore.OCR_UI_LANG = 'pt-BR';
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.ctx.resetUiLangCache_();
+  assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(countUiLangGets(hReset), 2);
 });
 
 test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelection in <=2 fetchAll waves for 10 shortcuts', () => {

@@ -1610,7 +1610,7 @@ class JobFlow(_ServerHarnessTestCase):
         with open(bad_pdf, "wb") as f:
             writer.write(f)
 
-        self.assertEqual(S.inspect_replaceable_ocr_pages(bad_pdf, {1}), {1})
+        self.assertTrue(S._ReplaceableOcrInspector(bad_pdf).is_replaceable(1))
         before_text = subprocess.run(["pdftotext", bad_pdf, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("l!1~", before_text)
 
@@ -1653,7 +1653,7 @@ class JobFlow(_ServerHarnessTestCase):
         with open(digital_pdf, "wb") as f:
             writer.write(f)
 
-        self.assertEqual(S.inspect_replaceable_ocr_pages(digital_pdf, {1}), set())
+        self.assertFalse(S._ReplaceableOcrInspector(digital_pdf).is_replaceable(1))
         with open(digital_pdf, "rb") as f:
             data = f.read()
         self.add("ARQUIVO_BORN_DIGITAL", data=data)
@@ -4839,7 +4839,7 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st2["status"], "done", st2)
         self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
 
-        # Batch submission with explicit pt-BR and unknown locale fallback
+        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None
         c3, b3 = call(
             self.base,
             "POST",
@@ -4847,18 +4847,59 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
             {
                 "items": [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
+                    {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt_BR"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
+                    {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
                 ]
             },
             token=ana,
         )
         self.assertEqual(c3, 200)
-        st3_a = self._wait_job(b3["results"][0]["jobId"], ana)
-        st3_b = self._wait_job(b3["results"][1]["jobId"], ana)
-        self.assertEqual(st3_a["status"], "done", st3_a)
-        self.assertEqual(st3_b["status"], "done", st3_b)
-        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-2:]]
-        self.assertCountEqual(recent_names, ["Relatorio (achatado).pdf", "Relatorio (flatten).pdf"])
+        for item in b3["results"]:
+            st = self._wait_job(item["jobId"], ana)
+            self.assertEqual(st["status"], "done", st)
+        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-6:]]
+        self.assertCountEqual(
+            recent_names,
+            [
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (achatado).pdf",
+                "Relatorio (flatten).pdf",
+                "Relatorio (flatten).pdf",
+            ],
+        )
+
+        # Single /jobs with normalized variants and explicit None
+        for ui_lang, expected_name in (
+            ("pt", "Relatorio (achatado).pdf"),
+            ("pt-br", "Relatorio (achatado).pdf"),
+            ("pt_BR", "Relatorio (achatado).pdf"),
+            ("fr", "Relatorio (flatten).pdf"),
+            (None, "Relatorio (flatten).pdf"),
+        ):
+            c_var, b_var = call(
+                self.base,
+                "POST",
+                "/jobs",
+                {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": ui_lang},
+                token=ana,
+            )
+            self.assertEqual(c_var, 202)
+            st_var = self._wait_job(b_var["jobId"], ana)
+            self.assertEqual(st_var["status"], "done", st_var)
+            self.assertEqual(FakeGoogle.uploads[-1][1]["name"], expected_name)
+
+
+class UiLangNormalizationTests(unittest.TestCase):
+    def test_normalize_ui_lang_variants_and_fallbacks(self):
+        for variant in ("pt", "PT", "  pt  ", "pt-br", "PT-BR", "pt-BR", "pt_BR", "pt_br", " pt_BR "):
+            self.assertEqual(S._normalize_ui_lang(variant), "pt-BR", repr(variant))
+        for fallback in ("en", "en-US", "fr", "pt-PT", "", "   ", None, 123, ["pt-BR"]):
+            self.assertEqual(S._normalize_ui_lang(fallback), "en", repr(fallback))
 
 
 class LazyPageInspectionTests(unittest.TestCase):
@@ -4987,7 +5028,7 @@ class LazyPageInspectionTests(unittest.TestCase):
             return orig_analyze(*args, **kwargs)
 
         with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p1):
-            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {1}), set())
+            self.assertFalse(S._ReplaceableOcrInspector(pdf_path).is_replaceable(1))
         self.assertEqual(calls_p1, 2)
 
         calls_p2 = 0
@@ -4998,7 +5039,7 @@ class LazyPageInspectionTests(unittest.TestCase):
             return orig_analyze(*args, **kwargs)
 
         with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p2):
-            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {2}), set())
+            self.assertFalse(S._ReplaceableOcrInspector(pdf_path).is_replaceable(2))
         self.assertEqual(calls_p2, 1)
 
     def test_partial_ocr_only_inspects_suspect_pages_and_opens_reader_once(self):
@@ -5357,6 +5398,124 @@ class DetectRotationTests(unittest.TestCase):
                     S.detect_rotation("/fake/input.pdf", work, 5)
             finally:
                 S.run = orig_run
+
+
+class TestApplySpreadSplits(unittest.TestCase):
+    def test_empty_cuts_returns_input_unchanged(self):
+        orig_rewrite = S.rewrite_pages
+        called = False
+
+        def fail_rewrite(*args, **kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("rewrite_pages should not be called when cuts is empty")
+
+        prep_info = {"rotated": 0, "split": 0}
+        S.rewrite_pages = fail_rewrite
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, {}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+
+        self.assertFalse(called)
+        self.assertEqual((out, pages), ("/fake/in.pdf", 3))
+        self.assertEqual(prep_info["split"], 0)
+
+    def test_successful_split_updates_output_pages_and_prep_info(self):
+        orig_rewrite = S.rewrite_pages
+        orig_page_count = S.page_count
+        seen = {}
+
+        def fake_rewrite(src, dst, cuts):
+            seen["args"] = (src, dst, cuts)
+
+        def fake_page_count(path):
+            seen["counted"] = path
+            return 5
+
+        prep_info = {"rotated": 0, "split": 0}
+        cuts = {1: 0.5, 3: 0.48}
+        S.rewrite_pages = fake_rewrite
+        S.page_count = fake_page_count
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                expected_split = os.path.join(work, "split.pdf")
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, cuts, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.page_count = orig_page_count
+
+        self.assertEqual(seen["args"], ("/fake/in.pdf", expected_split, cuts))
+        self.assertEqual(seen["counted"], expected_split)
+        self.assertEqual((out, pages), (expected_split, 5))
+        self.assertEqual(prep_info["split"], 2)
+
+    def test_page_count_mismatch_logs_prep_error_and_falls_back(self):
+        orig_rewrite = S.rewrite_pages
+        orig_page_count = S.page_count
+        orig_log = S.log
+        logs = []
+
+        S.rewrite_pages = lambda src, dst, cuts: None
+        S.page_count = lambda path: 3  # expected 4 for 3 pages + 1 cut
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.page_count = orig_page_count
+            S.log = orig_log
+
+        self.assertEqual((out, pages), ("/fake/in.pdf", 3))
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [{"ev": "prep_error", "step": "split", "type": "RuntimeError"}])
+
+    def test_rewrite_exception_logs_prep_error_and_falls_back(self):
+        orig_rewrite = S.rewrite_pages
+        orig_log = S.log
+        logs = []
+
+        def boom(src, dst, cuts):
+            raise ValueError("corrupt page tree")
+
+        S.rewrite_pages = boom
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 2, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.log = orig_log
+
+        self.assertEqual((out, pages), ("/fake/in.pdf", 2))
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [{"ev": "prep_error", "step": "split", "type": "ValueError"}])
+
+    def test_timeout_expired_propagates_without_logging_prep_error(self):
+        orig_rewrite = S.rewrite_pages
+        orig_log = S.log
+        logs = []
+
+        def slow_rewrite(src, dst, cuts):
+            raise subprocess.TimeoutExpired(["qpdf"], timeout=1)
+
+        S.rewrite_pages = slow_rewrite
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    S._apply_spread_splits("/fake/in.pdf", work, 2, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.log = orig_log
+
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [])
 
 
 if __name__ == "__main__":
