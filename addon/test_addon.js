@@ -5455,6 +5455,347 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
 });
 
+test('Shortcut resolution HTTP 401 renders re-authorization card across selection, refresh, and language-change entry points in en and pt-BR', () => {
+  const locales = [
+    { uiLang: 'en', expectedTitle: 'Re-authorization required' },
+    { uiLang: 'pt-BR', expectedTitle: 'Reautorização necessária' },
+  ];
+  const waves = ['wave1', 'wave2'];
+
+  for (const loc of locales) {
+    for (const wave of waves) {
+      const h = createHarness({
+        initialProps: { OCR_UI_LANG: loc.uiLang },
+        onDriveFetch(req) {
+          const url = req.url || '';
+          if (url.indexOf('/drive/v3/files/sc_401?') !== -1) {
+            if (wave === 'wave1') return [401, { error: 'unauthorized' }];
+            return [200, {
+              id: 'sc_401',
+              name: 'AuthExpired.pdf',
+              mimeType: 'application/vnd.google-apps.shortcut',
+              shortcutDetails: { targetId: 'pdf_401', targetMimeType: 'application/pdf' },
+            }];
+          }
+          if (url.indexOf('/drive/v3/files/pdf_401?') !== -1) {
+            return [401, { error: 'unauthorized' }];
+          }
+          throw new Error('Unexpected Drive URL: ' + url);
+        },
+      });
+      const selected = [{
+        id: 'sc_401',
+        title: 'AuthExpired.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }];
+
+      // 1. Selection entry point
+      const selCard = h.ctx.onDriveItemsSelected({ drive: { selectedItems: selected } });
+      assert.equal(selCard.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onDriveItemsSelected`);
+
+      // 2. Refresh entry point
+      const refreshRes = h.ctx.onOcrDriveRefresh({ drive: { selectedItems: selected } });
+      assert.equal(refreshRes.navigation.op, 'updateCard');
+      assert.equal(refreshRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onOcrDriveRefresh`);
+
+      // 3. UI language change entry point
+      const uiLangRes = h.ctx.onUiLangChange({
+        drive: { selectedItems: selected },
+        commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: [loc.uiLang] } } } },
+      });
+      assert.equal(uiLangRes.navigation.op, 'updateCard');
+      assert.equal(uiLangRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onUiLangChange`);
+
+      // 4. OCR language empty-reset entry point
+      const ocrLangRes = h.ctx.onOcrLangChange({
+        drive: { selectedItems: selected },
+        commonEventObject: { formInputs: { ocr_langs: { stringInputs: { value: [] } } } },
+      });
+      assert.equal(ocrLangRes.navigation.op, 'updateCard');
+      assert.equal(ocrLangRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onOcrLangChange`);
+    }
+  }
+});
+
+test('Wave 1 and Wave 2 transport errors, HTTP 429, and HTTP 5xx render lookup-error rows and refresh banner without non-PDF skips or false permission prompts in en and pt-BR', () => {
+  const locales = [
+    {
+      uiLang: 'en',
+      rowLabel: 'Temporary Drive error (refresh to retry)',
+      summaryOne: '1 temporary Drive error.',
+      summaryTwo: '2 temporary Drive errors.',
+      bannerOne: /Could not check 1 Drive shortcut due to a temporary Drive error/,
+      bannerTwo: /Could not check 2 Drive shortcuts due to a temporary Drive error/,
+      refreshText: 'Refresh',
+      notPdfLabel: 'Not a PDF (skipped)',
+      needsPermLabel: 'Needs permission',
+    },
+    {
+      uiLang: 'pt-BR',
+      rowLabel: 'Erro temporário no Drive (atualize para tentar novamente)',
+      summaryOne: '1 erro temporário no Drive.',
+      summaryTwo: '2 erros temporários no Drive.',
+      bannerOne: /Não foi possível verificar 1 atalho do Drive devido a um erro temporário no Drive/,
+      bannerTwo: /Não foi possível verificar 2 atalhos do Drive devido a um erro temporário no Drive/,
+      refreshText: 'Atualizar',
+      notPdfLabel: 'Não é um PDF (ignorado)',
+      needsPermLabel: 'Precisa de permissão',
+    },
+  ];
+
+  const failureModes = [
+    { name: 'wave1_throw', failWave1: 'throw' },
+    { name: 'wave1_429', failWave1: [429, { error: 'rate_limited' }] },
+    { name: 'wave1_503', failWave1: [503, { error: 'unavailable' }] },
+    { name: 'wave2_throw', failWave2: 'throw' },
+    { name: 'wave2_429', failWave2: [429, { error: 'rate_limited' }] },
+    { name: 'wave2_500', failWave2: [500, { error: 'internal' }] },
+  ];
+
+  for (const loc of locales) {
+    for (const mode of failureModes) {
+      let submitted = [];
+      const h = createHarness({
+        initialProps: { OCR_UI_LANG: loc.uiLang },
+        onDriveFetch(req) {
+          const url = req.url || '';
+          if (url.indexOf('/drive/v3/files/sc_err_') !== -1) {
+            if (mode.failWave1 === 'throw') throw new Error('Network error');
+            if (Array.isArray(mode.failWave1)) return mode.failWave1;
+            const targetId = url.indexOf('sc_err_1') !== -1 ? 'pdf_err_1' : 'pdf_err_2';
+            return [200, {
+              id: url.indexOf('sc_err_1') !== -1 ? 'sc_err_1' : 'sc_err_2',
+              name: 'Scan.pdf',
+              mimeType: 'application/vnd.google-apps.shortcut',
+              shortcutDetails: { targetId, targetMimeType: 'application/pdf' },
+            }];
+          }
+          if (url.indexOf('/drive/v3/files/pdf_err_') !== -1) {
+            if (mode.failWave2 === 'throw') throw new Error('Timeout');
+            if (Array.isArray(mode.failWave2)) return mode.failWave2;
+          }
+          throw new Error('Unexpected Drive URL: ' + url);
+        },
+        onFetch(url, params) {
+          if (url.endsWith('/jobs/batch')) {
+            submitted = JSON.parse(params.payload).items.slice();
+            return [200, { results: [] }];
+          }
+          if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+          throw new Error('Unexpected URL: ' + url);
+        },
+      });
+
+      const oneShortcut = [{
+        id: 'sc_err_1',
+        title: 'Report.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }];
+
+      const card1 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: oneShortcut } });
+      // Verify no <font> tags emitted
+      const allTexts = card1.sections.flatMap((s) => s.widgets).map((w) => w.text || '').join('\n');
+      assert.equal(/<font/i.test(allTexts), false, `${loc.uiLang} ${mode.name} must not emit <font> tags`);
+
+      // Top refresh banner section is rendered first with Refresh button -> onOcrDriveRefresh
+      const bannerSection = card1.sections[0];
+      assert.match(bannerSection.widgets[0].text, loc.bannerOne, `${loc.uiLang} ${mode.name} banner`);
+      const refreshBtn = bannerSection.widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrDriveRefresh');
+      assert.ok(refreshBtn, `${loc.uiLang} ${mode.name} expected onOcrDriveRefresh button`);
+      assert.equal(refreshBtn.text, loc.refreshText);
+
+      // Summary section shows lookup error summary and row label, never non-PDF or needs permission
+      const summarySection = card1.sections[1];
+      assert.equal(summarySection.widgets[0].text, loc.summaryOne, `${loc.uiLang} ${mode.name} summary`);
+      const row = summarySection.widgets.find((w) => w.type === 'DecoratedText');
+      assert.equal(row.bottomLabel, loc.rowLabel, `${loc.uiLang} ${mode.name} row label`);
+      assert.notEqual(row.bottomLabel, loc.notPdfLabel);
+      assert.notEqual(row.bottomLabel, loc.needsPermLabel);
+
+      // No Start OCR / Flatten / Revert / Grant access buttons
+      const allButtons = card1.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton');
+      assert.equal(allButtons.some((b) => ['onOcrStart', 'onOcrFlatten', 'onOcrRevert', 'onOcrContinue'].includes(b.action && b.action.functionName)), false);
+
+      // Lookup-error items are never submitted or queued for access across replace, flatten, revert
+      for (const fnName of ['onOcrStart', 'onOcrFlatten', 'onOcrRevert']) {
+        const res = h.ctx[fnName]({ drive: { selectedItems: oneShortcut } });
+        assert.equal(submitted.length, 0, `${loc.uiLang} ${mode.name} ${fnName} must not submit`);
+        assert.equal(res.requestedFileScopes, undefined, `${loc.uiLang} ${mode.name} ${fnName} must not requestFileScope`);
+        assert.equal(h.propsStore.OCR_PENDING, undefined, `${loc.uiLang} ${mode.name} ${fnName} must not queue pending`);
+      }
+
+      // Pluralization check with 2 failing shortcuts
+      const twoShortcuts = [
+        oneShortcut[0],
+        {
+          id: 'sc_err_2',
+          title: 'Report2.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          addonHasFileScopePermission: true,
+        },
+      ];
+      const card2 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: twoShortcuts } });
+      assert.match(card2.sections[0].widgets[0].text, loc.bannerTwo, `${loc.uiLang} ${mode.name} plural banner`);
+      assert.equal(card2.sections[1].widgets[0].text, loc.summaryTwo, `${loc.uiLang} ${mode.name} plural summary`);
+    }
+  }
+});
+
+test('Selecting shortcuts with an active pending queue invokes shortcut resolution only once per selection event', () => {
+  const now = 1700000000000;
+  let wave1Calls = 0;
+  let wave2Calls = 0;
+  const h = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({
+        ids: ['sc_once'],
+        entries: [{ id: 'sc_once', title: 'Once.pdf', source: 'selection' }],
+        action: 'replace',
+        lang: 'por+eng',
+        t: now - 1000,
+      }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.indexOf('/drive/v3/files/sc_once?') !== -1) {
+        wave1Calls++;
+        return [200, {
+          id: 'sc_once',
+          name: 'Once.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'pdf_once', targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/pdf_once?') !== -1) {
+        wave2Calls++;
+        return [200, {
+          id: 'pdf_once',
+          name: 'OnceReal.pdf',
+          mimeType: 'application/pdf',
+          md5Checksum: 'm1',
+          appProperties: {},
+        }];
+      }
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, {
+          results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [{
+        id: 'sc_once',
+        title: 'Once.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }],
+    },
+  });
+
+  assert.equal(wave1Calls, 1, 'Wave 1 should run once per selection event');
+  assert.equal(wave2Calls, 1, 'Wave 2 should run once per selection event');
+  assert.equal(h.stats.fetchAllCalls, 2, 'Total Drive fetchAll waves should be 2 (1 Wave 1 + 1 Wave 2)');
+});
+
+test('Granting access to a shortcut whose target PDF is ungranted explains the second permission grant before the button in en and pt-BR', () => {
+  const locales = [
+    {
+      uiLang: 'en',
+      expectedNotice: /Access to the shortcut for TargetDoc\.pdf was granted.*separate access to the target PDF/i,
+      expectedButton: 'Grant access to next PDF (1 left)',
+    },
+    {
+      uiLang: 'pt-BR',
+      expectedNotice: /acesso ao atalho de TargetDoc\.pdf foi concedido.*acesso separado ao PDF de destino/i,
+      expectedButton: 'Conceder acesso ao próximo PDF (1 restantes)',
+    },
+  ];
+
+  for (const loc of locales) {
+    const now = 1700000000000;
+    let wave1Calls = 0;
+    let wave2Calls = 0;
+    const h = createHarness({
+      nowMs: now,
+      initialProps: {
+        OCR_UI_LANG: loc.uiLang,
+        OCR_PENDING: JSON.stringify({
+          ids: ['sc_two_step'],
+          entries: [{ id: 'sc_two_step', title: 'TargetDoc.pdf', source: 'selection' }],
+          action: 'replace',
+          lang: 'por+eng',
+          t: now - 1000,
+        }),
+      },
+      onDriveFetch(req) {
+        const url = req.url || '';
+        if (url.indexOf('/drive/v3/files/sc_two_step?') !== -1) {
+          wave1Calls++;
+          return [200, {
+            id: 'sc_two_step',
+            name: 'TargetDoc.pdf',
+            mimeType: 'application/vnd.google-apps.shortcut',
+            shortcutDetails: { targetId: 'pdf_two_step', targetMimeType: 'application/pdf' },
+          }];
+        }
+        if (url.indexOf('/drive/v3/files/pdf_two_step?') !== -1) {
+          wave2Calls++;
+          return [404, {}];
+        }
+        throw new Error('Unexpected Drive URL: ' + url);
+      },
+      onFetch(url) {
+        if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    const card = h.ctx.onDriveItemsSelected({
+      drive: {
+        selectedItems: [{
+          id: 'sc_two_step',
+          title: 'TargetDoc.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          addonHasFileScopePermission: true,
+        }],
+      },
+    });
+
+    // Resolution ran only once even though pending queue was active and swapped IDs
+    assert.equal(wave1Calls, 1, `${loc.uiLang} wave1Calls`);
+    assert.equal(wave2Calls, 1, `${loc.uiLang} wave2Calls`);
+
+    // PROP_PENDING remains backward compatible and now queues target PDF as recovery
+    const savedPending = JSON.parse(h.propsStore.OCR_PENDING);
+    assert.deepEqual(savedPending.ids, ['pdf_two_step']);
+    assert.equal(savedPending.entries.length, 1);
+    assert.equal(savedPending.entries[0].id, 'pdf_two_step');
+    assert.equal(savedPending.entries[0].title, 'TargetDoc.pdf');
+    assert.equal(savedPending.entries[0].source, 'recovery');
+
+    // Localized explanation appears before the second permission button
+    const flatWidgets = card.sections.flatMap((s) => s.widgets);
+    const noticeIdx = flatWidgets.findIndex((w) => w.type === 'TextParagraph' && loc.expectedNotice.test(w.text));
+    const grantBtnIdx = flatWidgets.findIndex((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
+    assert.ok(noticeIdx !== -1, `${loc.uiLang} expected localized shortcut target notice`);
+    assert.ok(grantBtnIdx !== -1, `${loc.uiLang} expected Grant access to next PDF button`);
+    assert.ok(noticeIdx < grantBtnIdx, `${loc.uiLang} notice should appear before the second permission button`);
+    assert.equal(flatWidgets[grantBtnIdx].text, loc.expectedButton);
+  }
+});
+
 test('buildStatusCard_ renders Open link and direct-open copy for created_elsewhere with result_id, and omits link without result_id', () => {
   for (const [locale, expectedWithLink, expectedFallback] of [
     ['en', /Open it directly below/i, /Check My Drive/i],
