@@ -12,6 +12,7 @@ CAPTURE="$TMP/captured"
 mkdir -p "$BIN" "$MINI/deploy" "$MINI/addon" "$CAPTURE"
 
 cp "$ROOT/deploy/push-addon.sh" "$MINI/deploy/push-addon.sh"
+cp "$ROOT/deploy/dotenv-helpers.sh" "$MINI/deploy/dotenv-helpers.sh"
 chmod +x "$MINI/deploy/push-addon.sh"
 
 printf '0.1.6\n' > "$MINI/VERSION"
@@ -49,7 +50,7 @@ grep -Fq 'Dry run: add-on release 0.1.6 staged for https://ocr.example.nip.io' <
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/push-addon.sh
+git -C "$MINI" add VERSION addon/Code.gs addon/appsscript.json addon/test_addon.js deploy/push-addon.sh deploy/dotenv-helpers.sh
 git -C "$MINI" commit -q -m "initial"
 
 # Ignore .env and .clasp.json like the real repo

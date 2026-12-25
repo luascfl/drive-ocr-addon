@@ -119,6 +119,7 @@ chmod +x "$BIN"/* "$REMOTE_BIN"/*
 MINI="$TMP/release"
 mkdir -p "$MINI/server" "$MINI/addon" "$MINI/deploy"
 cp "$ROOT/deploy/update.sh" "$MINI/deploy/update.sh"
+cp "$ROOT/deploy/dotenv-helpers.sh" "$MINI/deploy/dotenv-helpers.sh"
 printf '0.1.3\n' > "$MINI/VERSION"
 printf 'VERSION = "0.1.3"\n' > "$MINI/server/ocr_server.py"
 printf "var OCR_VERSION = '0.1.3';\n" > "$MINI/addon/Code.gs"
@@ -138,7 +139,7 @@ run() {
   "$MINI/deploy/update.sh" "$@"
 }
 
-bash -n "$ROOT/deploy/update.sh" "$ROOT/deploy/setup.sh"
+bash -n "$ROOT/deploy/update.sh" "$ROOT/deploy/setup.sh" "$ROOT/deploy/dotenv-helpers.sh"
 
 # 1. Dry run and --check
 OUTPUT="$(run --dry-run)"
