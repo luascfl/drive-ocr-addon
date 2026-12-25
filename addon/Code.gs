@@ -1578,50 +1578,165 @@ function resolveSelectedItems_(rawItems) {
   return out;
 }
 
-/** Fetches Drive v3 metadata for a single unselected recovery file using the drive.file OAuth token. */
-function fetchRecoveryItem_(entry, token, _hop) {
-  if (!entry || !entry.id) return { status: 'denied', code: 404 };
-  var hop = _hop || 0;
-  try {
-    var res = UrlFetchApp.fetch(
-      'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(entry.id) +
-        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
-      {
-        method: 'get',
-        headers: { Authorization: 'Bearer ' + (token || ScriptApp.getOAuthToken()) },
-        muteHttpExceptions: true
-      }
-    );
-    var code = res.getResponseCode();
-    if (code === 200) {
-      var f = parseJsonSafe_(res.getContentText());
-      if (hop === 0 && f.mimeType === SHORTCUT && f.shortcutDetails &&
-          f.shortcutDetails.targetId && f.shortcutDetails.targetMimeType === PDF) {
-        return fetchRecoveryItem_(
-          { id: f.shortcutDetails.targetId, title: entry.title },
-          token,
-          1
-        );
-      }
-      var title = String(f.name || entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
-      var p = f.appProperties || {};
-      return {
-        status: 'ok',
-        item: {
-          id: entry.id,
-          title: title,
-          mimeType: f.mimeType || '',
-          addonHasFileScopePermission: true
-        },
-        isOurResult: !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum)
-      };
+/** Fetches Drive v3 metadata for unselected recovery entries in up to two parallel UrlFetchApp.fetchAll waves. */
+function fetchRecoveryItemsBatch_(entries, token) {
+  var list = entries || [];
+  var results = new Array(list.length);
+  if (!list.length) return results;
+
+  var wave1Items = [];
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i];
+    if (!entry || !entry.id) {
+      results[i] = { status: 'denied', code: 404 };
+    } else {
+      wave1Items.push({ idx: i, entry: entry });
     }
-    if (code === 401) return { status: 'auth_error', code: code };
-    if (code === 403 || code === 404) return { status: 'denied', code: code };
-    return { status: 'error', code: code };
-  } catch (err) {
-    return { status: 'error', message: String((err && err.message) || err).slice(0, 140) };
   }
+  if (!wave1Items.length) return results;
+
+  var authToken = token || ScriptApp.getOAuthToken();
+  var wave1Reqs = wave1Items.map(function (item) {
+    return {
+      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(item.entry.id) +
+        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + authToken },
+      muteHttpExceptions: true
+    };
+  });
+
+  var wave1Res;
+  try {
+    wave1Res = UrlFetchApp.fetchAll(wave1Reqs) || [];
+  } catch (err) {
+    var errMsg1 = String((err && err.message) || err).slice(0, 140);
+    for (var e1 = 0; e1 < wave1Items.length; e1++) {
+      results[wave1Items[e1].idx] = { status: 'error', message: errMsg1 };
+    }
+    return results;
+  }
+
+  var wave2Lookups = [];
+  var authFailed = false;
+  for (var w = 0; w < wave1Items.length; w++) {
+    var item1 = wave1Items[w];
+    var res1 = wave1Res[w];
+    if (!res1) {
+      results[item1.idx] = { status: 'error' };
+      continue;
+    }
+    try {
+      var code1 = res1.getResponseCode();
+      if (code1 === 401) {
+        authFailed = true;
+        results[item1.idx] = { status: 'auth_error', code: code1 };
+        continue;
+      }
+      if (code1 === 200) {
+        var f1 = parseJsonSafe_(res1.getContentText());
+        if (f1.mimeType === SHORTCUT && f1.shortcutDetails &&
+            f1.shortcutDetails.targetId && f1.shortcutDetails.targetMimeType === PDF) {
+          wave2Lookups.push({
+            idx: item1.idx,
+            entry: item1.entry,
+            targetId: f1.shortcutDetails.targetId
+          });
+        } else {
+          var title1 = String(f1.name || item1.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
+          var p1 = f1.appProperties || {};
+          results[item1.idx] = {
+            status: 'ok',
+            item: {
+              id: item1.entry.id,
+              title: title1,
+              mimeType: f1.mimeType || '',
+              addonHasFileScopePermission: true
+            },
+            isOurResult: !!(p1.ocrPrevRev && p1.ocrMd5 && p1.ocrMd5 === f1.md5Checksum)
+          };
+        }
+      } else if (code1 === 403 || code1 === 404) {
+        results[item1.idx] = { status: 'denied', code: code1 };
+      } else {
+        results[item1.idx] = { status: 'error', code: code1 };
+      }
+    } catch (err) {
+      results[item1.idx] = { status: 'error', message: String((err && err.message) || err).slice(0, 140) };
+    }
+  }
+
+  if (authFailed) {
+    for (var a = 0; a < wave2Lookups.length; a++) {
+      results[wave2Lookups[a].idx] = { status: 'auth_error', code: 401 };
+    }
+    return results;
+  }
+
+  if (!wave2Lookups.length) return results;
+
+  var wave2Reqs = wave2Lookups.map(function (lookup) {
+    return {
+      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(lookup.targetId) +
+        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + authToken },
+      muteHttpExceptions: true
+    };
+  });
+
+  var wave2Res;
+  try {
+    wave2Res = UrlFetchApp.fetchAll(wave2Reqs) || [];
+  } catch (err) {
+    var errMsg2 = String((err && err.message) || err).slice(0, 140);
+    for (var e2 = 0; e2 < wave2Lookups.length; e2++) {
+      results[wave2Lookups[e2].idx] = { status: 'error', message: errMsg2 };
+    }
+    return results;
+  }
+
+  for (var t = 0; t < wave2Lookups.length; t++) {
+    var lookup2 = wave2Lookups[t];
+    var res2 = wave2Res[t];
+    if (!res2) {
+      results[lookup2.idx] = { status: 'error' };
+      continue;
+    }
+    try {
+      var code2 = res2.getResponseCode();
+      if (code2 === 200) {
+        var f2 = parseJsonSafe_(res2.getContentText());
+        var title2 = String(f2.name || lookup2.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
+        var p2 = f2.appProperties || {};
+        results[lookup2.idx] = {
+          status: 'ok',
+          item: {
+            id: lookup2.targetId,
+            title: title2,
+            mimeType: f2.mimeType || '',
+            addonHasFileScopePermission: true
+          },
+          isOurResult: !!(p2.ocrPrevRev && p2.ocrMd5 && p2.ocrMd5 === f2.md5Checksum)
+        };
+      } else if (code2 === 401) {
+        results[lookup2.idx] = { status: 'auth_error', code: code2 };
+      } else if (code2 === 403 || code2 === 404) {
+        results[lookup2.idx] = { status: 'denied', code: code2 };
+      } else {
+        results[lookup2.idx] = { status: 'error', code: code2 };
+      }
+    } catch (err) {
+      results[lookup2.idx] = { status: 'error', message: String((err && err.message) || err).slice(0, 140) };
+    }
+  }
+
+  return results;
+}
+
+/** Fetches Drive v3 metadata for a single unselected recovery file using the drive.file OAuth token. */
+function fetchRecoveryItem_(entry, token) {
+  return fetchRecoveryItemsBatch_([entry], token)[0];
 }
 
 /**
@@ -1693,15 +1808,27 @@ function reconcilePendingQueue_(allItems, options) {
   result.prefetchedOurResults = ourResults;
 
   var eligible = [];
-  var token = null;
+  var recoveryEntries = [];
+  pending.entries.forEach(function (entry) {
+    if (!itemsById[entry.id] && entry.source === 'recovery') {
+      recoveryEntries.push(entry);
+    }
+  });
+  var recoveryLookupsById = {};
+  if (recoveryEntries.length) {
+    var token = ScriptApp.getOAuthToken();
+    var batchLookups = fetchRecoveryItemsBatch_(recoveryEntries, token);
+    for (var r = 0; r < recoveryEntries.length; r++) {
+      recoveryLookupsById[recoveryEntries[r].id] = batchLookups[r];
+    }
+  }
 
   pending.entries.forEach(function (entry) {
     if (result.authFailed) return;
     var it = itemsById[entry.id];
 
     if (!it && entry.source === 'recovery') {
-      if (!token) token = ScriptApp.getOAuthToken();
-      var lookup = fetchRecoveryItem_(entry, token);
+      var lookup = recoveryLookupsById[entry.id] || { status: 'error' };
       if (lookup.status === 'auth_error') {
         result.authFailed = true;
         return;
@@ -1709,6 +1836,7 @@ function reconcilePendingQueue_(allItems, options) {
       if (lookup.status === 'ok') {
         it = lookup.item;
         ourResults[entry.id] = lookup.isOurResult;
+        if (it && it.id && it.id !== entry.id) ourResults[it.id] = lookup.isOurResult;
         if (it.mimeType !== PDF) {
           result.counts.skipped++;
           result.startedMessages.push(t_('recovery_not_pdf', { title: it.title || t_('file_fallback') }));
