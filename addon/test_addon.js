@@ -5455,6 +5455,199 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
 });
 
+test('buildStatusCard_ renders Open link and direct-open copy for created_elsewhere with result_id, and omits link without result_id', () => {
+  for (const [locale, expectedWithLink, expectedFallback] of [
+    ['en', /Open it directly below/i, /Check My Drive/i],
+    ['pt-BR', /Abra o arquivo diretamente abaixo/i, /Verifique o Meu Drive/i],
+  ]) {
+    const h = createHarness();
+    h.propsStore.OCR_UI_LANG = locale;
+    h.propsStore.OCR_JOBS = JSON.stringify([
+      {
+        jobId: 'j_ce_with_id',
+        fileId: 'SRC_1',
+        title: 'ScanWithId.pdf',
+        action: 'flatten',
+        status: 'error',
+        error: 'created_elsewhere',
+        result_id: 'COPY_FILE_42',
+        finishedAt: Date.now() - 30_000,
+      },
+      {
+        jobId: 'j_ce_no_id',
+        fileId: 'SRC_2',
+        title: 'ScanNoId.pdf',
+        action: 'flatten',
+        status: 'error',
+        error: 'created_elsewhere',
+        finishedAt: Date.now() - 10_000,
+      },
+    ]);
+    const card = h.ctx.buildStatusCard_();
+    const recentSection = card.sections.find((s) => s.widgets.some((w) => w.type === 'TextParagraph' && /ScanWithId\.pdf/.test(w.text)));
+    assert.ok(recentSection, `expected recent jobs section for ${locale}`);
+
+    const withIdParagraph = recentSection.widgets.find((w) => w.type === 'TextParagraph' && /ScanWithId\.pdf/.test(w.text));
+    assert.match(withIdParagraph.text, expectedWithLink, `expected direct-open copy for ${locale}`);
+
+    const noIdParagraph = recentSection.widgets.find((w) => w.type === 'TextParagraph' && /ScanNoId\.pdf/.test(w.text));
+    assert.match(noIdParagraph.text, expectedFallback, `expected fallback copy for ${locale}`);
+
+    const openButtons = recentSection.widgets.filter((w) => w.type === 'TextButton' && w.openLink);
+    assert.equal(openButtons.length, 1, `expected exactly one Open link button for ${locale}`);
+    assert.equal(openButtons[0].openLink.url, 'https://drive.google.com/file/d/COPY_FILE_42/view');
+    assert.match(openButtons[0].text, /ScanWithId/);
+  }
+});
+
+test('buildDriveCard_ demotes primary Start OCR and promoted Flatten buttons to TEXT when activeJobCount >= maxActiveJobs', () => {
+  const now = Date.now();
+  const makeTwoActiveJobs = () => [
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ];
+
+  // 1. Start OCR demoted to TEXT at full capacity (2 of 2)
+  const hStartFull = createHarness();
+  hStartFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hStartFull.propsStore.OCR_JOBS = JSON.stringify(makeTwoActiveJobs());
+  const startFullCard = hStartFull.ctx.buildDriveCard_([
+    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ]);
+  const startFullButtons = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton');
+  const startBtnFull = startFullButtons.find((b) => b.action && b.action.functionName === 'onOcrStart');
+  assert.ok(startBtnFull);
+  assert.equal(startBtnFull.style, 'TEXT');
+  const fullTexts = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
+  assert.match(fullTexts, /Up to 2 PDFs can run at once \(2 already running\)\. Wait for a running job to finish before starting another\./);
+
+  // 2. Promoted Flatten demoted to TEXT at full capacity (2 of 2)
+  const hFlatFull = createHarness({
+    onDriveFetch() {
+      return [200, { id: 'FLAT_1', name: 'Already.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+    },
+  });
+  hFlatFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hFlatFull.propsStore.OCR_JOBS = JSON.stringify([
+    ...makeTwoActiveJobs(),
+    { jobId: 'err_1', fileId: 'FLAT_1', title: 'Already.pdf', action: 'replace', status: 'error', error: 'already_searchable', finishedAt: now - 10_000 },
+  ]);
+  const flatFullCard = hFlatFull.ctx.buildDriveCard_([
+    { id: 'FLAT_1', title: 'Already.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ]);
+  const flatBtnFull = flatFullCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrFlatten');
+  assert.ok(flatBtnFull);
+  assert.equal(flatBtnFull.style, 'TEXT');
+
+  // 3. Under capacity (1 of 2): Start OCR stays FILLED
+  const hUnder = createHarness();
+  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hUnder.propsStore.OCR_JOBS = JSON.stringify([makeTwoActiveJobs()[0]]);
+  const underCard = hUnder.ctx.buildDriveCard_([
+    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ]);
+  const startBtnUnder = underCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrStart');
+  assert.ok(startBtnUnder);
+  assert.equal(startBtnUnder.style, 'FILLED');
+});
+
+test('runAction_ gates requestFileScope when active capacity is full and unblocks after syncActiveJobs_ clears finished jobs', () => {
+  const now = Date.now();
+  const ungrantedItem = { id: 'UNGRANTED_1', title: 'Locked.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false };
+
+  // 1. Active slots still full after syncActiveJobs_: skip requestFileScope, do not save pending, push status card with active-limit notice
+  let statusPollsFull = 0;
+  const hFull = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        statusPollsFull++;
+        return [200, {
+          jobs: {
+            act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
+            act_2: { status: 'queued', action: 'replace', queue_pos: 1 },
+          },
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hFull.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ]);
+  const resFull = hFull.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
+  assert.equal(statusPollsFull, 1, 'should sync once and reuse synced state in buildStatusCard_');
+  assert.equal(resFull.requestedFileScopes, undefined, 'must not trigger requestFileScope when full');
+  assert.equal(hFull.propsStore.OCR_PENDING, undefined, 'must not save pending queue when blocked on capacity');
+  assert.ok(resFull.navigation && resFull.navigation.op === 'pushCard' && resFull.navigation.card, 'should push status card');
+  assert.equal(resFull.navigation.card.header.title, 'OCR status');
+  const noticeText = resFull.navigation.card.sections[0].widgets[0].text;
+  assert.match(noticeText, /Active job limit reached \(2 of 2 running\)/);
+
+  // 2. Local cache looked full (2 of 2), but syncActiveJobs_ sees 1 finished -> proceed to requestFileScope
+  let statusPollsStale = 0;
+  const hStale = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        statusPollsStale++;
+        return [200, {
+          jobs: {
+            act_1: { status: 'done', action: 'replace', result_id: 'OTHER_1', pages: 3, run_s: 4.2 },
+            act_2: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
+          },
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hStale.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hStale.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 15_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ]);
+  const resStale = hStale.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
+  assert.equal(statusPollsStale, 1);
+  assert.deepEqual(resStale.requestedFileScopes, ['UNGRANTED_1']);
+  const savedPending = JSON.parse(hStale.propsStore.OCR_PENDING);
+  assert.deepEqual(savedPending.ids, ['UNGRANTED_1']);
+
+  // 3. Mixed batch (1 eligible + 1 need_access) fills the last slot (1 prior + 1 started = 2): skips requestFileScope and pushes status card with notice
+  let polledIds = null;
+  const hMixed = createHarness({
+    onDriveFetch() {
+      return [200, { id: 'GRANTED_1', name: 'Ready.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        return [200, { results: [{ fileId: 'GRANTED_1', http: 202, jobId: 'new_2' }], queued: 1 }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        polledIds = JSON.parse(params.payload).jobIds;
+        return [200, { jobs: { act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2 } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hMixed.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hMixed.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+  ]);
+  const resMixed = hMixed.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        { id: 'GRANTED_1', title: 'Ready.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+        ungrantedItem,
+      ],
+    },
+  });
+  assert.deepEqual(polledIds, ['act_1'], 'should poll only prior active job and skip newly created job');
+  assert.equal(resMixed.requestedFileScopes, undefined);
+  assert.equal(hMixed.propsStore.OCR_PENDING, undefined);
+  assert.ok(resMixed.navigation && resMixed.navigation.op === 'pushCard' && resMixed.navigation.card);
+  assert.match(resMixed.navigation.card.sections[0].widgets[0].text, /Active job limit reached \(2 of 2 running\)/);
+});
+
 test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLangChange, explicit lang overrides, and resetUiLangCache_', () => {
   function countUiLangGets(h) {
     return h.stats.propGetKeys.filter((k) => k === 'OCR_UI_LANG').length;
@@ -5691,6 +5884,186 @@ test('resolveOurResults_ handles dual prefetch precedence, shouldFetch=false, st
     pdf_fetch_true: true,
     pdf_active_replace: true,
   });
+});
+
+test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelection in <=2 fetchAll waves for 10 shortcuts', () => {
+  function buildShortcutFixture(count) {
+    const items = [];
+    const driveFiles = {};
+    const pendingEntries = [];
+    for (let i = 1; i <= count; i++) {
+      const scId = `sc_${i}`;
+      const pdfId = `pdf_${i}`;
+      items.push({
+        id: scId,
+        title: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      });
+      driveFiles[scId] = {
+        id: scId,
+        name: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        shortcutDetails: { targetId: pdfId, targetMimeType: 'application/pdf' },
+      };
+      driveFiles[pdfId] = {
+        id: pdfId,
+        name: `Target_${i}.pdf`,
+        mimeType: 'application/pdf',
+        md5Checksum: `md5_${i}`,
+        appProperties: {},
+      };
+      pendingEntries.push({ id: scId, title: `Shortcut_${i}.pdf`, source: 'selection' });
+    }
+    return {
+      items,
+      driveFiles,
+      pendingJson: JSON.stringify({
+        entries: pendingEntries,
+        action: 'replace',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    };
+  }
+
+  // 1. onDriveItemsSelected with pending queue and 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f1 = buildShortcutFixture(10);
+  let submitted1 = [];
+  const h1 = createHarness({
+    initialProps: { OCR_PENDING: f1.pendingJson },
+    driveFiles: f1.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted1 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h1.ctx.onDriveItemsSelected({ drive: { selectedItems: f1.items } });
+  assert.equal(h1.stats.fetchAllCalls, 2, 'onDriveItemsSelected must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h1.stats.fetchAllBatchSizes, [10, 10], 'onDriveItemsSelected must issue 20 Drive v3 GETs');
+  assert.equal(submitted1.length, 10);
+  assert.equal(h1.propsStore.OCR_PENDING, undefined);
+
+  // 2. onOcrContinue draining queue with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f2 = buildShortcutFixture(10);
+  let submitted2 = [];
+  const h2 = createHarness({
+    initialProps: { OCR_PENDING: f2.pendingJson },
+    driveFiles: f2.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted2 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const contRes = h2.ctx.onOcrContinue({ drive: { selectedItems: f2.items } });
+  assert.equal(contRes.navigation.op, 'updateCard');
+  assert.equal(h2.stats.fetchAllCalls, 2, 'onOcrContinue must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h2.stats.fetchAllBatchSizes, [10, 10], 'onOcrContinue must issue 20 Drive v3 GETs');
+  assert.equal(submitted2.length, 10);
+  assert.equal(h2.propsStore.OCR_PENDING, undefined);
+
+  // 3. runAction_ on batch start failure with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f3 = buildShortcutFixture(10);
+  const h3 = createHarness({
+    driveFiles: f3.driveFiles,
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [503, { error: 'queue_full' }];
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const failRes = h3.ctx.onOcrStart({ drive: { selectedItems: f3.items } });
+  assert.equal(failRes.navigation.op, 'updateCard');
+  assert.equal(h3.stats.fetchAllCalls, 2, 'runAction_ batch failure must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h3.stats.fetchAllBatchSizes, [10, 10], 'runAction_ batch failure must issue 20 Drive v3 GETs');
+  assert.match(failRes.navigation.card.sections[0].widgets[0].text, /queue is full/i);
+});
+
+test('buildDriveCard_ and renderCurrentCard_ fall back to resolveSelectedItems_ when resolvedSelection is omitted or null, and preserve 401 reauth', () => {
+  const shortcutItem = {
+    id: 'sc_fb',
+    title: 'Fallback.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  };
+  const driveFiles = {
+    sc_fb: {
+      id: 'sc_fb',
+      name: 'Fallback.pdf',
+      mimeType: 'application/vnd.google-apps.shortcut',
+      shortcutDetails: { targetId: 'pdf_fb', targetMimeType: 'application/pdf' },
+    },
+    pdf_fb: {
+      id: 'pdf_fb',
+      name: 'TargetFallback.pdf',
+      mimeType: 'application/pdf',
+      md5Checksum: 'm_fb',
+      appProperties: {},
+    },
+  };
+
+  // Early return from reconcilePendingQueue_ sets resolvedSelection to null
+  const hEarly = createHarness({ driveFiles });
+  const recEmpty = hEarly.ctx.reconcilePendingQueue_([shortcutItem]);
+  assert.equal(recEmpty.resolvedSelection, null);
+  assert.equal(hEarly.stats.fetchAllCalls, 0);
+
+  // buildDriveCard_ without resolvedSelection resolves once (2 waves)
+  hEarly.ctx.buildDriveCard_([shortcutItem]);
+  assert.equal(hEarly.stats.fetchAllCalls, 2);
+  assert.deepEqual(hEarly.stats.fetchAllBatchSizes, [1, 1]);
+
+  // renderCurrentCard_ with explicit null resolvedSelection resolves once (2 waves)
+  const hRender = createHarness({ driveFiles });
+  hRender.ctx.renderCurrentCard_([shortcutItem], [], {}, [], 'replace', null, null);
+  assert.equal(hRender.stats.fetchAllCalls, 2);
+  assert.deepEqual(hRender.stats.fetchAllBatchSizes, [1, 1]);
+
+  // 401 auth failure in resolveSelectedItems_ returns reauth card before buildDriveCard_
+  const pendingJson = JSON.stringify({
+    entries: [{ id: 'sc_fb', title: 'Fallback.pdf', source: 'selection' }],
+    action: 'replace',
+    lang: 'por+eng',
+    t: 1700000000000,
+  });
+  const hAuthSelect = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authSelectCard = hAuthSelect.ctx.onDriveItemsSelected({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(hAuthSelect.stats.fetchAllCalls, 1);
+  assert.equal(authSelectCard.header.title, hAuthSelect.ctx.t_('reauth_title'));
+
+  const hAuthCont = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authContRes = hAuthCont.ctx.onOcrContinue({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authContRes.navigation.op, 'pushCard');
+  assert.equal(authContRes.navigation.card.header.title, hAuthCont.ctx.t_('reauth_title'));
+  assert.equal(hAuthCont.stats.fetchAllCalls, 1);
+
+  const hAuthStart = createHarness({
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authStartRes = hAuthStart.ctx.onOcrStart({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authStartRes.navigation.op, 'pushCard');
+  assert.equal(authStartRes.navigation.card.header.title, hAuthStart.ctx.t_('reauth_title'));
+  assert.equal(hAuthStart.stats.fetchAllCalls, 1);
 });
 
 let passed = 0;

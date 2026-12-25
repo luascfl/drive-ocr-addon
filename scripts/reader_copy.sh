@@ -9,7 +9,13 @@ display=:99
 Xvfb "$display" -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
 xpid=$!
 rpid=
-cleanup() { [ -n "$rpid" ] && kill "$rpid" 2>/dev/null || true; kill "$xpid" 2>/dev/null || true; wait 2>/dev/null || true; }
+cleanup() {
+  if [ -n "$rpid" ]; then
+    kill "$rpid" 2>/dev/null || true
+  fi
+  kill "$xpid" 2>/dev/null || true
+  wait 2>/dev/null || true
+}
 trap cleanup EXIT
 export DISPLAY=$display
 for _ in $(seq 1 20); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.5; done
