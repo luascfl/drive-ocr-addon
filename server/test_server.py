@@ -1610,7 +1610,7 @@ class JobFlow(_ServerHarnessTestCase):
         with open(bad_pdf, "wb") as f:
             writer.write(f)
 
-        self.assertEqual(S.inspect_replaceable_ocr_pages(bad_pdf, {1}), {1})
+        self.assertTrue(S._ReplaceableOcrInspector(bad_pdf).is_replaceable(1))
         before_text = subprocess.run(["pdftotext", bad_pdf, "-"], capture_output=True, text=True, check=True).stdout
         self.assertIn("l!1~", before_text)
 
@@ -1653,7 +1653,7 @@ class JobFlow(_ServerHarnessTestCase):
         with open(digital_pdf, "wb") as f:
             writer.write(f)
 
-        self.assertEqual(S.inspect_replaceable_ocr_pages(digital_pdf, {1}), set())
+        self.assertFalse(S._ReplaceableOcrInspector(digital_pdf).is_replaceable(1))
         with open(digital_pdf, "rb") as f:
             data = f.read()
         self.add("ARQUIVO_BORN_DIGITAL", data=data)
@@ -4987,7 +4987,7 @@ class LazyPageInspectionTests(unittest.TestCase):
             return orig_analyze(*args, **kwargs)
 
         with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p1):
-            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {1}), set())
+            self.assertFalse(S._ReplaceableOcrInspector(pdf_path).is_replaceable(1))
         self.assertEqual(calls_p1, 2)
 
         calls_p2 = 0
@@ -4998,7 +4998,7 @@ class LazyPageInspectionTests(unittest.TestCase):
             return orig_analyze(*args, **kwargs)
 
         with mock.patch.object(S, "_analyze_content_stream", side_effect=count_p2):
-            self.assertEqual(S.inspect_replaceable_ocr_pages(pdf_path, {2}), set())
+            self.assertFalse(S._ReplaceableOcrInspector(pdf_path).is_replaceable(2))
         self.assertEqual(calls_p2, 1)
 
     def test_partial_ocr_only_inspects_suspect_pages_and_opens_reader_once(self):
