@@ -100,14 +100,6 @@ load_dotenv() {
   done < "$env_file"
 }
 
-read_dotenv_var() {
-  local env_file="$1"
-  local var_name="$2"
-  unset "$var_name"
-  load_dotenv "$env_file"
-  printf '%s' "${!var_name:-}"
-}
-
 save_dotenv_values() {
   local env_file="$1"
   shift
@@ -344,13 +336,23 @@ elif [ -e "$OCR_ENV_FILE" ]; then
   EXISTING_ENV_UNREADABLE=1
 fi
 
+read_dotenv_value() {
+  local env_file="$1"
+  local target_key="$2"
+  (
+    unset "$target_key"
+    load_dotenv "$env_file"
+    printf '%s' "${!target_key:-}"
+  )
+}
+
 DOTENV_HOST=""
 DOTENV_IP=""
 DOTENV_SCRIPT_ID=""
 if [ -r "$DEPLOY_ENV_FILE" ]; then
-  DOTENV_HOST="$(read_dotenv_var "$DEPLOY_ENV_FILE" OCR_HOST)"
-  DOTENV_IP="$(read_dotenv_var "$DEPLOY_ENV_FILE" OCR_PUBLIC_IP)"
-  DOTENV_SCRIPT_ID="$(read_dotenv_var "$DEPLOY_ENV_FILE" CLASP_SCRIPT_ID)"
+  DOTENV_HOST="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_HOST)"
+  DOTENV_IP="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_PUBLIC_IP)"
+  DOTENV_SCRIPT_ID="$(read_dotenv_value "$DEPLOY_ENV_FILE" CLASP_SCRIPT_ID)"
 fi
 
 EXISTING_HOST=""
