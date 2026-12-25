@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -49,8 +53,11 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  lint:
+    uses: ./.github/workflows/lint.yml
+
   publish:
-    needs: [verify, ci]
+    needs: [verify, ci, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
