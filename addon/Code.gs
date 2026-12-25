@@ -215,6 +215,7 @@ var I18N = {
     recovery_not_pdf: '{title} is not a PDF and could not be processed.',
     recovery_access_denied: 'Access to {title} was not granted yet. Click Grant access to next PDF to try again.',
     recovery_verify_failed: 'Could not verify access to {title}.',
+    shortcut_target_needs_access: 'Access to the shortcut for {title} was granted, but Google Drive also requires separate access to the target PDF. Click Grant access to next PDF to continue.',
     batchStartedOne: {
       replace: 'Started OCR for {n} PDF.',
       flatten: 'Started searchable copy for {n} PDF.',
@@ -247,6 +248,7 @@ var I18N = {
     err_queue_full: 'The server queue is full. Try again in a minute.',
     err_server_http: 'The OCR server could not process this request. Try again in a moment.',
     row_not_pdf: 'Not a PDF (skipped)',
+    row_shortcut_lookup_error: 'Temporary Drive error (refresh to retry)',
     row_revert_in_progress: 'Revert in progress',
     row_ocr_in_progress: 'OCR in progress',
     row_needs_permission: 'Needs permission',
@@ -274,7 +276,11 @@ var I18N = {
     summary_started_other: '{n} started',
     summary_skipped_one: '{n} skipped',
     summary_skipped_other: '{n} skipped',
+    summary_lookup_error_one: '{n} temporary Drive error',
+    summary_lookup_error_other: '{n} temporary Drive errors',
     summary_none: 'No files selected.',
+    banner_shortcut_lookup_error_one: 'Could not check {n} Drive shortcut due to a temporary Drive error. Refresh to try again.',
+    banner_shortcut_lookup_error_other: 'Could not check {n} Drive shortcuts due to a temporary Drive error. Refresh to try again.',
     replace_notice_one: 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.',
     replace_notice_other: 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.',
     flatten_helper: 'Creates a separate searchable copy without changing the original file. Useful when a PDF already has text or could not be updated in place.',
@@ -282,6 +288,7 @@ var I18N = {
     btn_flatten_count: 'Create searchable copy ({count})',
     btn_revert_count: 'Revert OCR ({count})',
     no_actions_running: 'OCR is running in the background. Open View OCR status below to track progress.',
+    no_actions_lookup_error: 'Refresh to retry checking shortcuts before starting OCR.',
     no_actions_select: 'Select at least one PDF to run OCR.',
     section_advanced: 'Advanced options',
     notice_no_pending: 'No pending permission requests.',
@@ -488,6 +495,7 @@ var I18N = {
     recovery_not_pdf: '{title} n\u00e3o \u00e9 um PDF e n\u00e3o p\u00f4de ser processado.',
     recovery_access_denied: 'O acesso a {title} ainda n\u00e3o foi concedido. Clique em Conceder acesso ao pr\u00f3ximo PDF para tentar novamente.',
     recovery_verify_failed: 'N\u00e3o foi poss\u00edvel verificar o acesso a {title}.',
+    shortcut_target_needs_access: 'O acesso ao atalho de {title} foi concedido, mas o Google Drive tamb\u00e9m exige acesso separado ao PDF de destino. Clique em Conceder acesso ao pr\u00f3ximo PDF para continuar.',
     batchStartedOne: {
       replace: 'OCR iniciado para {n} PDF.',
       flatten: 'C\u00f3pia pesquis\u00e1vel iniciada para {n} PDF.',
@@ -520,6 +528,7 @@ var I18N = {
     err_queue_full: 'A fila do servidor est\u00e1 cheia. Tente novamente em um minuto.',
     err_server_http: 'O servidor de OCR n\u00e3o p\u00f4de processar esta solicita\u00e7\u00e3o. Tente novamente em instantes.',
     row_not_pdf: 'N\u00e3o \u00e9 um PDF (ignorado)',
+    row_shortcut_lookup_error: 'Erro tempor\u00e1rio no Drive (atualize para tentar novamente)',
     row_revert_in_progress: 'Revers\u00e3o em andamento',
     row_ocr_in_progress: 'OCR em andamento',
     row_needs_permission: 'Precisa de permiss\u00e3o',
@@ -547,7 +556,11 @@ var I18N = {
     summary_started_other: '{n} iniciados',
     summary_skipped_one: '{n} ignorado',
     summary_skipped_other: '{n} ignorados',
+    summary_lookup_error_one: '{n} erro tempor\u00e1rio no Drive',
+    summary_lookup_error_other: '{n} erros tempor\u00e1rios no Drive',
     summary_none: 'Nenhum arquivo selecionado.',
+    banner_shortcut_lookup_error_one: 'N\u00e3o foi poss\u00edvel verificar {n} atalho do Drive devido a um erro tempor\u00e1rio no Drive. Atualize para tentar novamente.',
+    banner_shortcut_lookup_error_other: 'N\u00e3o foi poss\u00edvel verificar {n} atalhos do Drive devido a um erro tempor\u00e1rio no Drive. Atualize para tentar novamente.',
     replace_notice_one: 'Iniciar OCR substitui o PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
     replace_notice_other: 'Iniciar OCR substitui cada PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
     flatten_helper: 'Cria uma c\u00f3pia pesquis\u00e1vel separada sem alterar o arquivo original. \u00datil quando o PDF j\u00e1 tem texto ou n\u00e3o p\u00f4de ser atualizado no local.',
@@ -555,6 +568,7 @@ var I18N = {
     btn_flatten_count: 'Criar c\u00f3pia pesquis\u00e1vel ({count})',
     btn_revert_count: 'Reverter OCR ({count})',
     no_actions_running: 'O OCR est\u00e1 em execu\u00e7\u00e3o em segundo plano. Abra Ver status do OCR abaixo para acompanhar o progresso.',
+    no_actions_lookup_error: 'Atualize para tentar verificar os atalhos novamente antes de iniciar o OCR.',
     no_actions_select: 'Selecione pelo menos um PDF para executar o OCR.',
     section_advanced: 'Op\u00e7\u00f5es avan\u00e7adas',
     notice_no_pending: 'Nenhuma solicita\u00e7\u00e3o de permiss\u00e3o pendente.',
@@ -1427,7 +1441,7 @@ function resolveSelectedItems_(rawItems) {
           title: srcItem.title,
           mimeType: SHORTCUT,
           addonHasFileScopePermission: true,
-          _shortcutNonPdf: true
+          _shortcutLookupError: true
         };
         continue;
       }
@@ -1442,7 +1456,7 @@ function resolveSelectedItems_(rawItems) {
           title: srcItem.title,
           mimeType: SHORTCUT,
           addonHasFileScopePermission: true,
-          _shortcutNonPdf: true
+          _shortcutLookupError: true
         };
         continue;
       }
@@ -1484,12 +1498,11 @@ function resolveSelectedItems_(rawItems) {
         var titleFallback = String(lookup.srcItem.title || 'PDF').slice(0, MAX_TITLE_LEN);
         if (!res2) {
           resolvedByIndex[lookup.idx] = {
-            id: lookup.targetId,
-            title: titleFallback,
-            mimeType: PDF,
-            addonHasFileScopePermission: false,
-            _shortcutId: lookup.srcItem.id,
-            _pendingSource: 'recovery'
+            id: lookup.srcItem.id,
+            title: lookup.srcItem.title,
+            mimeType: SHORTCUT,
+            addonHasFileScopePermission: true,
+            _shortcutLookupError: true
           };
           continue;
         }
@@ -1534,7 +1547,7 @@ function resolveSelectedItems_(rawItems) {
             title: lookup.srcItem.title,
             mimeType: SHORTCUT,
             addonHasFileScopePermission: true,
-            _shortcutNonPdf: true
+            _shortcutLookupError: true
           };
         }
       }
@@ -1727,13 +1740,19 @@ function reconcilePendingQueue_(allItems, options) {
     if (decision === 'run') {
       eligible.push(it);
     } else if (decision === 'need_access') {
-      var queuedEntry = (it && it.id && it.id !== entry.id)
+      var replacedShortcut = !!(it && it.id && it.id !== entry.id);
+      var queuedEntry = replacedShortcut
         ? {
           id: it.id,
           title: String(it.title || entry.title || 'PDF').slice(0, MAX_TITLE_LEN),
           source: it._pendingSource || entry.source
         }
         : entry;
+      if (replacedShortcut) {
+        result.startedMessages.push(
+          t_('shortcut_target_needs_access', { title: queuedEntry.title || t_('this_pdf') })
+        );
+      }
       result.remainingEntries.push(queuedEntry);
       result.remainingQueue.push(queuedEntry.id);
     } else {
@@ -1793,6 +1812,7 @@ function actionStartedLabel_(action) {
 
 /** Classifies a selected Drive item into a single canonical state shared by card rendering and action handlers. */
 function classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable) {
+  if (it && it._shortcutLookupError) return 'lookup_error';
   if (it && it.mimeType === SHORTCUT && it.addonHasFileScopePermission !== true) return 'need_access';
   if (!it || it.mimeType !== PDF) return 'not_pdf';
   if (startedIds && startedIds[it.id]) return 'started';
@@ -1812,6 +1832,7 @@ function classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable)
 
 /** Maps a canonical item state and action ('replace', 'flatten', 'revert') to 'run', 'need_access', or 'skip'. */
 function actionEligibility_(state, action, activeEntry) {
+  if (state === 'lookup_error') return 'skip';
   if (action === 'replace') {
     if (state === 'ready') return 'run';
     if (state === 'need_access') return 'need_access';
@@ -2116,6 +2137,9 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 
   var truncated = allItems.length > MAX_SELECTION;
   var resolved = (resolvedSelection && typeof resolvedSelection === 'object') ? resolvedSelection : resolveSelectedItems_(allItems);
+  if (resolved.authFailed) {
+    return buildReauthCard_();
+  }
   var items = resolved.items;
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
@@ -2159,16 +2183,19 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     });
   }
 
-  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0;
+  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, lookupErrorCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
   var runnableStart = 0, runnableFlatten = 0;
   var rows = items.map(function (it) {
     var state = classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable);
-    var activeEntry = state === 'not_pdf' ? null : activeFiles[it.id];
+    var activeEntry = (state === 'not_pdf' || state === 'lookup_error') ? null : activeFiles[it.id];
     var note;
     if (state === 'not_pdf') {
       note = t_('row_not_pdf');
       skippedCount++;
+    } else if (state === 'lookup_error') {
+      note = t_('row_shortcut_lookup_error');
+      lookupErrorCount++;
     } else {
       var blockingAction = blockingActionFor_(activeEntry);
       if (state === 'started') {
@@ -2244,6 +2271,15 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh'))));
   }
 
+  if (lookupErrorCount > 0) {
+    card.addSection(CardService.newCardSection()
+      .addWidget(CardService.newTextParagraph().setText(
+        '<b>' + escapeHtml_(plural_(lookupErrorCount, 'banner_shortcut_lookup_error_one', 'banner_shortcut_lookup_error_other')) + '</b>'
+      ))
+      .addWidget(CardService.newTextButton().setText(t_('btn_refresh'))
+        .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh'))));
+  }
+
   // Section 1: Selection Summary
   var summarySection = CardService.newCardSection()
     .setHeader(t_('section_selected_files', { count: items.length }));
@@ -2262,6 +2298,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (revertibleCount) summaryParts.push(plural_(revertibleCount, 'summary_revertible_one', 'summary_revertible_other'));
   if (startedCount) summaryParts.push(plural_(startedCount, 'summary_started_one', 'summary_started_other'));
   if (skippedCount) summaryParts.push(plural_(skippedCount, 'summary_skipped_one', 'summary_skipped_other'));
+  if (lookupErrorCount) summaryParts.push(plural_(lookupErrorCount, 'summary_lookup_error_one', 'summary_lookup_error_other'));
   summarySection.addWidget(CardService.newTextParagraph().setText(
     summaryParts.length ? summaryParts.join(', ') + '.' : t_('summary_none')
   ));
@@ -2347,7 +2384,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     actionsSection.addWidget(CardService.newTextParagraph().setText(
       startedCount > 0
         ? t_('no_actions_running')
-        : t_('no_actions_select')
+        : (lookupErrorCount > 0 ? t_('no_actions_lookup_error') : t_('no_actions_select'))
     ));
   }
   card.addSection(actionsSection);
