@@ -338,10 +338,12 @@ fi
 
 read_dotenv_value() {
   local env_file="$1"
-  local var_name="$2"
-  unset "$var_name"
-  load_dotenv "$env_file"
-  printf '%s' "${!var_name:-}"
+  local target_key="$2"
+  (
+    unset "$target_key"
+    load_dotenv "$env_file"
+    printf '%s' "${!target_key:-}"
+  )
 }
 
 DOTENV_HOST=""

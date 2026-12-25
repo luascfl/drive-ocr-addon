@@ -291,7 +291,7 @@ grep -Fxq 'OCR_HOST=203-0-113-20.nip.io' "$MINI/.env"
 grep -Fxq 'OCR_PUBLIC_IP=203.0.113.20' "$MINI/.env"
 grep -Fxq 'CLASP_SCRIPT_ID=SCRIPT_FRESH_123' "$MINI/.env"
 if grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"; then
-  echo "Unexpected OCR_TOKEN or OCR_ALLOWED_AUD in $MINI/.env" >&2
+  echo "Unexpected OCR_TOKEN/OCR_ALLOWED_AUD in $MINI/.env" >&2
   exit 1
 fi
 
@@ -378,7 +378,7 @@ grep -Fxq 'OCR_SSH_KEY=~/.ssh/custom_key' "$MINI/.env"
 [ "$(grep -c '^OCR_PUBLIC_IP=' "$MINI/.env")" -eq 1 ]
 [ "$(grep -c '^CLASP_SCRIPT_ID=' "$MINI/.env")" -eq 1 ]
 if grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"; then
-  echo "Unexpected OCR_TOKEN or OCR_ALLOWED_AUD in $MINI/.env after rerun" >&2
+  echo "Unexpected OCR_TOKEN/OCR_ALLOWED_AUD in $MINI/.env after rerun" >&2
   exit 1
 fi
 
@@ -424,7 +424,7 @@ grep -Fxq 'OCR_ALLOWED_AUD=placeholder.apps.googleusercontent.com' "$BOOT_ETC"
 [ "$(stat -c '%a' "$BOOT_ENV")" = "600" ]
 grep -Fxq 'OCR_HOST=boot.example.com' "$BOOT_ENV"
 if grep -Eq '^(export[[:space:]]+)?(OCR_PUBLIC_IP|CLASP_SCRIPT_ID|OCR_TOKEN|OCR_ALLOWED_AUD)=' "$BOOT_ENV"; then
-  echo "Unexpected optional or secret key in $BOOT_ENV" >&2
+  echo "Unexpected keys in $BOOT_ENV" >&2
   exit 1
 fi
 BOOT_TOKEN1="$(grep '^OCR_TOKEN=' "$BOOT_ETC" | cut -d= -f2-)"
