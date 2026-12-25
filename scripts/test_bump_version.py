@@ -316,6 +316,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             r"      - deploy/setup\.sh\n"
             r"      - deploy/update\.sh\n"
             r"      - deploy/push-addon\.sh\n"
+            r"      - deploy/dotenv-helpers\.sh\n"
             r"  workflow_dispatch:$",
         )
 
