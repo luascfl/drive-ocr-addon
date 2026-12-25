@@ -99,7 +99,7 @@ mkdir -p "$(dirname "$OCR_BIN_DEST")" "$(dirname "$OCR_ENV_FILE")" "$(dirname "$
 install -m 755 "$SERVER_SRC" "$OCR_BIN_DEST"
 umask 077
 TOKEN="$(grep -s '^OCR_TOKEN=' "$OCR_ENV_FILE" | head -n 1 | cut -d= -f2- || true)"
-[ -n "$TOKEN" ] || TOKEN="$(head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head -c 40)"
+[ -n "$TOKEN" ] || TOKEN="$(head -c 64 /dev/urandom | base64 | tr -d '/+=\n' | cut -c1-40)"
 printf 'OCR_TOKEN=%s\nOCR_ALLOWED_AUD=%s\n' "$TOKEN" "$OCR_ALLOWED_AUD" > "$OCR_ENV_FILE"
 chmod 600 "$OCR_ENV_FILE"
 umask 022
