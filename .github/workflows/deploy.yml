@@ -47,10 +47,14 @@ jobs:
   ci:
     if: ${{ inputs.verified != true }}
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
 
   lint:
     if: ${{ inputs.verified != true }}
     uses: ./.github/workflows/lint.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
 
   deploy-server:
     name: Deploy OCR server
