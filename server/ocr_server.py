@@ -1652,6 +1652,11 @@ def process_job(job):
             suffix = FLATTEN_SUFFIXES.get(job.get("ui_lang"), FLATTEN_SUFFIXES[DEFAULT_UI_LANG])
             created, size_out = drive_upload(base + suffix, parents, out, token)
             if created.get("parents") != parents:
+                with JOBS_LOCK:
+                    if created.get("id"):
+                        job["result_id"] = created["id"]
+                    job["upload_s"] = round(time.time() - t_up, 2)
+                    job["bytes_out"] = size_out
                 raise JobError("created_elsewhere")
             result_id = created["id"]
         with JOBS_LOCK:
