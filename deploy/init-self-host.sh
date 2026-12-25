@@ -73,10 +73,10 @@ done
 
 command -v python3 >/dev/null 2>&1 || { echo "missing required command: python3" >&2; exit 2; }
 
-load_dotenv() {
-  local env_file="$1"
+read_dotenv_value() {
+  local env_file="$1" target_key="$2"
   [ -f "$env_file" ] || return 0
-  local line key val
+  local line key val result=""
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -86,7 +86,7 @@ load_dotenv() {
     key="${line%%=*}"
     val="${line#*=}"
     key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    [ "$key" = "$target_key" ] || continue
     val="${val#"${val%%[![:space:]]*}"}"
     val="${val%"${val##*[![:space:]]}"}"
     if [[ "$val" =~ ^\"(.*)\"$ ]]; then
@@ -94,10 +94,11 @@ load_dotenv() {
     elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
       val="${BASH_REMATCH[1]}"
     fi
-    if [ -z "${!key:-}" ]; then
-      printf -v "$key" '%s' "$val"
+    if [ -z "$result" ]; then
+      result="$val"
     fi
   done < "$env_file"
+  printf '%s' "$result"
 }
 
 save_dotenv_values() {
@@ -340,9 +341,9 @@ DOTENV_HOST=""
 DOTENV_IP=""
 DOTENV_SCRIPT_ID=""
 if [ -r "$DEPLOY_ENV_FILE" ]; then
-  DOTENV_HOST="$( (OCR_HOST=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_HOST:-}") )"
-  DOTENV_IP="$( (OCR_PUBLIC_IP=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_PUBLIC_IP:-}") )"
-  DOTENV_SCRIPT_ID="$( (CLASP_SCRIPT_ID=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${CLASP_SCRIPT_ID:-}") )"
+  DOTENV_HOST="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_HOST)"
+  DOTENV_IP="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_PUBLIC_IP)"
+  DOTENV_SCRIPT_ID="$(read_dotenv_value "$DEPLOY_ENV_FILE" CLASP_SCRIPT_ID)"
 fi
 
 EXISTING_HOST=""

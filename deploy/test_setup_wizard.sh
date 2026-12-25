@@ -290,7 +290,10 @@ grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$WIZARD_ETC"
 grep -Fxq 'OCR_HOST=203-0-113-20.nip.io' "$MINI/.env"
 grep -Fxq 'OCR_PUBLIC_IP=203.0.113.20' "$MINI/.env"
 grep -Fxq 'CLASP_SCRIPT_ID=SCRIPT_FRESH_123' "$MINI/.env"
-! grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"
+if grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"; then
+  echo 'unexpected server secret written to .env during fresh wizard run' >&2
+  exit 1
+fi
 
 # Verify non-interactive handoff to push-addon.sh and update.sh using .env only
 # (no OCR_HOST_FILE / OCR_IP_FILE exported, and clean HOME without ~/.cache).
@@ -374,7 +377,10 @@ grep -Fxq 'OCR_SSH_KEY=~/.ssh/custom_key' "$MINI/.env"
 [ "$(grep -c '^OCR_HOST=' "$MINI/.env")" -eq 1 ]
 [ "$(grep -c '^OCR_PUBLIC_IP=' "$MINI/.env")" -eq 1 ]
 [ "$(grep -c '^CLASP_SCRIPT_ID=' "$MINI/.env")" -eq 1 ]
-! grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"
+if grep -Eq '^(export[[:space:]]+)?(OCR_TOKEN|OCR_ALLOWED_AUD)=' "$MINI/.env"; then
+  echo 'unexpected server secret written to .env during wizard re-run' >&2
+  exit 1
+fi
 
 # 8. Interactive PTY bootstrap OAuth flow: pressing Enter at Step 4 selects
 # placeholder.apps.googleusercontent.com and prints the bootstrap reminder in Next Steps.
@@ -417,7 +423,10 @@ grep -Fq 'auth_rejected' <<< "$BOOT_OUT"
 grep -Fxq 'OCR_ALLOWED_AUD=placeholder.apps.googleusercontent.com' "$BOOT_ETC"
 [ "$(stat -c '%a' "$BOOT_ENV")" = "600" ]
 grep -Fxq 'OCR_HOST=boot.example.com' "$BOOT_ENV"
-! grep -Eq '^(export[[:space:]]+)?(OCR_PUBLIC_IP|CLASP_SCRIPT_ID|OCR_TOKEN|OCR_ALLOWED_AUD)=' "$BOOT_ENV"
+if grep -Eq '^(export[[:space:]]+)?(OCR_PUBLIC_IP|CLASP_SCRIPT_ID|OCR_TOKEN|OCR_ALLOWED_AUD)=' "$BOOT_ENV"; then
+  echo 'unexpected optional or secret key written to bootstrap .env' >&2
+  exit 1
+fi
 BOOT_TOKEN1="$(grep '^OCR_TOKEN=' "$BOOT_ETC" | cut -d= -f2-)"
 
 # Re-run bootstrap wizard with log discovery: discovered real AUD overrides placeholder
@@ -451,6 +460,9 @@ BOOT_RERUN_OUT="$(run_pty 20 "\n\n\ny\n\ny" -- \
 
 grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$BOOT_ETC"
 [ "$(grep '^OCR_TOKEN=' "$BOOT_ETC" | cut -d= -f2-)" = "$BOOT_TOKEN1" ]
-! grep -Fq 'Bootstrap OAuth reminder:' <<< "$BOOT_RERUN_OUT"
+if grep -Fq 'Bootstrap OAuth reminder:' <<< "$BOOT_RERUN_OUT"; then
+  echo 'unexpected Bootstrap OAuth reminder printed after configuring real AUD' >&2
+  exit 1
+fi
 
 printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, and idempotent re-run passed\n'
