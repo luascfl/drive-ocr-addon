@@ -164,7 +164,7 @@ jobs:
 
           program = unittest.main(
               module=None,
-              argv=["unittest", "scripts.test_accuracy", "-v"],
+              argv=["unittest", "scripts.test_accuracy", "scripts.test_docs_a11y", "-v"],
               exit=False,
           )
           result = program.result
