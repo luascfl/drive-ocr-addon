@@ -44,7 +44,7 @@ def tokenize(text):
     return re.findall(r"\w+|[^\w\s]", text)
 
 def main():
-    ap = argparse.ArgumentParser(description="Calcula CER e WER entre referencia e OCR.")
+    ap = argparse.ArgumentParser(description="Compute CER and WER between reference and OCR text.")
     ap.add_argument("ref", help="File with the reference ground-truth text")
     ap.add_argument("ocr", help="File with the OCR output")
     ap.add_argument("--case-sensitive", action="store_true", help="Do not lowercase")
