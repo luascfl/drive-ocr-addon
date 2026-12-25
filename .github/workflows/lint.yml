@@ -35,5 +35,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Ensure shellcheck is installed
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq shellcheck
+          fi
+
       - name: Run strict lint and syntax checks
         run: ./.githooks/pre-commit

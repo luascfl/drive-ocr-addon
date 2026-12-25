@@ -9,6 +9,7 @@ import hmac
 import http.client
 import itertools
 import json
+import math
 import os
 import posixpath
 import re
@@ -4839,39 +4840,49 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st2["status"], "done", st2)
         self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
 
-        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None
-        c3, b3 = call(
-            self.base,
-            "POST",
-            "/jobs/batch",
-            {
-                "items": [
+        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None.
+        # Keep each batch within QUEUE_MAX (default 5) so queuing cannot race with the worker.
+        batch_cases = (
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                ],
+            ),
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt_BR"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
-                ]
-            },
-            token=ana,
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (flatten).pdf",
+                    "Relatorio (flatten).pdf",
+                ],
+            ),
         )
-        self.assertEqual(c3, 200)
-        for item in b3["results"]:
-            st = self._wait_job(item["jobId"], ana)
-            self.assertEqual(st["status"], "done", st)
-        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-6:]]
-        self.assertCountEqual(
-            recent_names,
-            [
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (flatten).pdf",
-                "Relatorio (flatten).pdf",
-            ],
-        )
+        for items, expected_names in batch_cases:
+            c3, b3 = call(
+                self.base,
+                "POST",
+                "/jobs/batch",
+                {"items": items},
+                token=ana,
+            )
+            self.assertEqual(c3, 200)
+            for item in b3["results"]:
+                self.assertEqual(item["http"], 202, item)
+                st = self._wait_job(item["jobId"], ana)
+                self.assertEqual(st["status"], "done", st)
+            recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-len(items):]]
+            self.assertCountEqual(recent_names, expected_names)
 
         # Single /jobs with normalized variants and explicit None
         for ui_lang, expected_name in (
@@ -5400,6 +5411,75 @@ class DetectRotationTests(unittest.TestCase):
                 S.run = orig_run
 
 
+class CreatedElsewhereTests(unittest.TestCase):
+    """Tests that flatten created_elsewhere preserves created file ID and upload metrics."""
+
+    def _run_created_elsewhere(self, upload_resp):
+        job = {
+            "id": "job_ce_1",
+            "_file_id": "SRC_FILE_1",
+            "_token": "tok_test",
+            "action": "flatten",
+            "lang": "por+eng",
+            "ui_lang": "en",
+            "status": "running",
+            "created": time.time() - 5,
+            "started": time.time() - 2,
+        }
+
+        def fake_download(_file_id, _token, dest):
+            with open(dest, "wb") as fh:
+                fh.write(b"%PDF-1.4\n%%EOF\n")
+            return 16
+
+        def fake_ocr(src, work, _lang, _dpi, _psm, **_kw):
+            out = os.path.join(work, "out.pdf")
+            with open(out, "wb") as fh:
+                fh.write(b"%PDF-1.4\nout\n%%EOF\n")
+            return out, 1, [1], "full", 0
+
+        with (
+            unittest.mock.patch.object(
+                S,
+                "resolve_drive_pdf_target",
+                return_value=("SRC_FILE_1", {"name": "Scan.pdf", "mimeType": "application/pdf", "size": "16", "parents": ["FOLDER_1"]}),
+            ),
+            unittest.mock.patch.object(S, "drive_download", side_effect=fake_download),
+            unittest.mock.patch.object(S, "ocr_pdf", side_effect=fake_ocr),
+            unittest.mock.patch.object(S, "drive_upload", return_value=(upload_resp, 4321)),
+        ):
+            with self.assertRaises(S.JobError) as cm:
+                S.process_job(job)
+        self.assertEqual(cm.exception.code, "created_elsewhere")
+        with S.JOBS_LOCK:
+            job["status"] = "error"
+            job["error"] = cm.exception.code
+            job["finished"] = time.time()
+            pub = S._public_state_locked(job)
+        return job, pub
+
+    def test_created_elsewhere_preserves_result_id_and_upload_metrics(self):
+        job, pub = self._run_created_elsewhere({"id": "CREATED_COPY_123", "parents": ["MY_DRIVE_ROOT"]})
+        self.assertEqual(job.get("result_id"), "CREATED_COPY_123")
+        self.assertEqual(job.get("bytes_out"), 4321)
+        self.assertIsInstance(job.get("upload_s"), float)
+        self.assertEqual(pub["status"], "error")
+        self.assertEqual(pub["error"], "created_elsewhere")
+        self.assertEqual(pub["result_id"], "CREATED_COPY_123")
+        self.assertEqual(pub["bytes_out"], 4321)
+        self.assertIn("upload_s", pub)
+
+    def test_created_elsewhere_without_id_omits_result_id(self):
+        job, pub = self._run_created_elsewhere({"parents": ["MY_DRIVE_ROOT"]})
+        self.assertNotIn("result_id", job)
+        self.assertEqual(job.get("bytes_out"), 4321)
+        self.assertIn("upload_s", job)
+        self.assertEqual(pub["status"], "error")
+        self.assertEqual(pub["error"], "created_elsewhere")
+        self.assertNotIn("result_id", pub)
+        self.assertEqual(pub["bytes_out"], 4321)
+
+
 class TestApplySpreadSplits(unittest.TestCase):
     def test_empty_cuts_returns_input_unchanged(self):
         orig_rewrite = S.rewrite_pages
@@ -5516,6 +5596,184 @@ class TestApplySpreadSplits(unittest.TestCase):
 
         self.assertEqual(prep_info["split"], 0)
         self.assertEqual(logs, [])
+
+
+class TestDecoupledOcrBatching(unittest.TestCase):
+    """Verifies _ocr_pages_to_text_pdfs decouples Tesseract batching from contiguous pdftoppm runs."""
+
+    def _run_batching_scenario(self, page_nums, batch_size=8):
+        calls = []
+        list_contents = []
+        timeouts = []
+        progress = []
+        rendered_ranges = []
+        orig_run = S.run
+        orig_batch = S.OCR_BATCH_SIZE
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                calls.append((list(cmd), env))
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    rendered_ranges.append((start, end))
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    timeouts.append(timeout)
+                    list_path = cmd[1]
+                    out_base = cmd[2]
+                    with open(list_path) as fh:
+                        entries = [line.strip() for line in fh if line.strip()]
+                    list_contents.append(entries)
+                    page_ids = []
+                    for entry in entries:
+                        m = re.search(r"-(\d+)\.pgm$", entry)
+                        self.assertIsNotNone(m)
+                        page_ids.append(int(m.group(1)))
+                    with open(out_base + ".pdf", "wb") as fh:
+                        fh.write(",".join(map(str, page_ids)).encode())
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "pdftotext":
+                    pdf_path = cmd[1]
+                    with open(pdf_path, "rb") as fh:
+                        ids = fh.read().decode().split(",")
+                    stdout = "".join(f"page-{pid}\x0c" for pid in ids)
+                    return subprocess.CompletedProcess(cmd, 0, stdout, "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            S.run = fake_run
+            S.OCR_BATCH_SIZE = batch_size
+            try:
+                parts, page_map, per_page, done_pages = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf",
+                    work,
+                    page_nums,
+                    "eng",
+                    300,
+                    "3",
+                    True,
+                    {"OMP_THREAD_LIMIT": "1"},
+                    "b",
+                    on_progress=lambda **kw: progress.append(kw),
+                    done_offset=0,
+                    total_pages=len(page_nums),
+                )
+                extracted = S._extract_batch_page_texts(page_map)
+                leftover_pgms = [f for f in os.listdir(work) if f.endswith(".pgm") or f.endswith(".txt")]
+            finally:
+                S.run = orig_run
+                S.OCR_BATCH_SIZE = orig_batch
+
+        return {
+            "calls": calls,
+            "parts": parts,
+            "page_map": page_map,
+            "per_page": per_page,
+            "done_pages": done_pages,
+            "extracted": extracted,
+            "list_contents": list_contents,
+            "timeouts": timeouts,
+            "progress": progress,
+            "rendered_ranges": rendered_ranges,
+            "leftover_pgms": leftover_pgms,
+        }
+
+    def test_noncontiguous_pages_batch_counts_and_page_map_indices(self):
+        scenarios = [
+            ("probe_3", [60, 1, 31], 3),
+            ("suspect_16", [i * 3 + 1 for i in range(16)], 16),
+            ("alternating_30", [i * 2 + 1 for i in range(30)], 30),
+            ("mixed_runs", [1, 2, 5, 6, 10], 3),
+        ]
+        batch_size = 8
+        for name, pages, expected_pdftoppm in scenarios:
+            with self.subTest(scenario=name):
+                res = self._run_batching_scenario(pages, batch_size=batch_size)
+                expected_batches = math.ceil(len(pages) / batch_size)
+                pdftoppm_calls = [c for c, _ in res["calls"] if c[0] == "pdftoppm"]
+                tesseract_calls = [c for c, _ in res["calls"] if c[0] == "tesseract"]
+                pdftotext_calls = [c for c, _ in res["calls"] if c[0] == "pdftotext"]
+
+                self.assertEqual(len(pdftoppm_calls), expected_pdftoppm)
+                self.assertEqual(len(tesseract_calls), expected_batches)
+                self.assertEqual(len(pdftotext_calls), expected_batches)
+                self.assertEqual(len(res["parts"]), expected_batches)
+                self.assertEqual(res["done_pages"], len(pages))
+                self.assertEqual(res["leftover_pgms"], [])
+
+                # Verify pdftoppm only rendered requested pages (no skipped pages)
+                rendered_pages = []
+                for start, end in res["rendered_ranges"]:
+                    rendered_pages.extend(range(start, end + 1))
+                sorted_pages = sorted(pages)
+                self.assertEqual(rendered_pages, sorted_pages)
+
+                # Verify ascending page order in listfiles, exact page_map indices, and extracted text
+                for batch_idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size)):
+                    batch_pages = sorted_pages[batch_start:batch_start + batch_size]
+                    expected_pdf = res["parts"][batch_idx]
+                    list_page_nums = [int(re.search(r"-(\d+)\.pgm$", p).group(1)) for p in res["list_contents"][batch_idx]]
+                    self.assertEqual(list_page_nums, batch_pages)
+                    self.assertAlmostEqual(
+                        res["timeouts"][batch_idx],
+                        S.CMD_TIMEOUT * max(1.0, len(batch_pages) / 4.0),
+                    )
+                    for offset, page_num in enumerate(batch_pages, 1):
+                        self.assertEqual(res["page_map"][page_num], (expected_pdf, offset))
+                        self.assertEqual(res["extracted"][page_num], f"page-{page_num}")
+
+                # Verify progress updates after each batch
+                self.assertEqual(len(res["progress"]), expected_batches)
+                self.assertEqual(res["progress"][-1]["pages_done"], len(pages))
+
+    def test_second_render_subrange_failure_cleans_up_all_pgms(self):
+        orig_run = S.run
+        orig_batch = S.OCR_BATCH_SIZE
+        render_attempts = 0
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                nonlocal render_attempts
+                if cmd[0] == "pdftoppm":
+                    render_attempts += 1
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    if render_attempts == 1:
+                        for n in range(start, end + 1):
+                            with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                                fh.write(b"P5\n1 1\n255\n\x00")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    # Second sub-range writes a partial file and fails with non-zero rc
+                    with open(f"{base}-{start:02d}.pgm", "wb") as fh:
+                        fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 1, "", "render error")
+                raise AssertionError(f"unexpected command after pdftoppm failure: {cmd}")
+
+            S.run = fake_run
+            S.OCR_BATCH_SIZE = 8
+            try:
+                with self.assertRaisesRegex(RuntimeError, "pdftoppm failed"):
+                    S._ocr_pages_to_text_pdfs(
+                        "/fake/input.pdf",
+                        work,
+                        [1, 2, 5, 6],
+                        "eng",
+                        300,
+                        "3",
+                        True,
+                        {"OMP_THREAD_LIMIT": "1"},
+                        "c",
+                    )
+                self.assertEqual(render_attempts, 2)
+                self.assertEqual(os.listdir(work), [])
+            finally:
+                S.run = orig_run
+                S.OCR_BATCH_SIZE = orig_batch
 
 
 if __name__ == "__main__":
