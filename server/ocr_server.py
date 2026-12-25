@@ -998,6 +998,25 @@ def _extract_batch_page_texts(page_map):
     return extracted
 
 
+def _apply_spread_splits(out, work, pages, cuts, prep_info):
+    """Splits double-page spreads in `out` when `cuts` is non-empty, returning `(pdf_path, pages)`."""
+    if not cuts:
+        return out, pages
+    split = os.path.join(work, "split.pdf")
+    try:
+        rewrite_pages(out, split, cuts)
+        if page_count(split) != pages + len(cuts):
+            raise RuntimeError("unexpected page count")
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(ev="prep_error", step="split", type=type(e).__name__)
+        return out, pages
+    if prep_info is not None:
+        prep_info["split"] = len(cuts)
+    return split, pages + len(cuts)
+
+
 def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
     info = run(["pdfinfo", src])
     if info.returncode != 0:
@@ -1164,19 +1183,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     overlay_pages = sorted(set(missing_pages) | set(upgraded_pages))
     if not overlay_pages:
         if prep_info is not None and (prep_info.get("rotated") or cuts):
-            out = src
-            if cuts:
-                split = os.path.join(work, "split.pdf")
-                try:
-                    rewrite_pages(out, split, cuts)
-                    if page_count(split) != pages + len(cuts):
-                        raise RuntimeError("unexpected page count")
-                except subprocess.TimeoutExpired:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    log(ev="prep_error", step="split", type=type(e).__name__)
-                else:
-                    out, pages, prep_info["split"] = split, pages + len(cuts), len(cuts)
+            out, pages = _apply_spread_splits(src, work, pages, cuts, prep_info)
             if prep_info.get("rotated") or prep_info.get("split"):
                 return out, pages, per_page, "overlay", pages - prep_info.get("split", 0)
         raise PdfRejected("already_searchable", "PDF already has text on every page")
@@ -1227,18 +1234,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
         if action == "replace":
             raise PdfRejected("overlay_unavailable", "adding the text layer failed")
         return ocr_pdf(src, work, langs, dpi, psm, overlay=False, action=action, on_progress=on_progress)
-    if cuts:
-        split = os.path.join(work, "split.pdf")
-        try:
-            rewrite_pages(out, split, cuts)
-            if page_count(split) != pages + len(cuts):
-                raise RuntimeError("unexpected page count")
-        except subprocess.TimeoutExpired:
-            raise
-        except Exception as e:  # noqa: BLE001
-            log(ev="prep_error", step="split", type=type(e).__name__)
-        else:
-            out, pages, prep_info["split"] = split, pages + len(cuts), len(cuts)
+    out, pages = _apply_spread_splits(out, work, pages, cuts, prep_info)
     if prep_info is not None:
         prep_info["upgraded"] = len(upgraded_pages)
     return out, pages, per_page, "overlay", skipped

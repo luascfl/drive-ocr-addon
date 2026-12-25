@@ -5359,5 +5359,123 @@ class DetectRotationTests(unittest.TestCase):
                 S.run = orig_run
 
 
+class TestApplySpreadSplits(unittest.TestCase):
+    def test_empty_cuts_returns_input_unchanged(self):
+        orig_rewrite = S.rewrite_pages
+        called = False
+
+        def fail_rewrite(*args, **kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("rewrite_pages should not be called when cuts is empty")
+
+        prep_info = {"rotated": 0, "split": 0}
+        S.rewrite_pages = fail_rewrite
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, {}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+
+        self.assertFalse(called)
+        self.assertEqual((out, pages), ("/fake/in.pdf", 3))
+        self.assertEqual(prep_info["split"], 0)
+
+    def test_successful_split_updates_output_pages_and_prep_info(self):
+        orig_rewrite = S.rewrite_pages
+        orig_page_count = S.page_count
+        seen = {}
+
+        def fake_rewrite(src, dst, cuts):
+            seen["args"] = (src, dst, cuts)
+
+        def fake_page_count(path):
+            seen["counted"] = path
+            return 5
+
+        prep_info = {"rotated": 0, "split": 0}
+        cuts = {1: 0.5, 3: 0.48}
+        S.rewrite_pages = fake_rewrite
+        S.page_count = fake_page_count
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                expected_split = os.path.join(work, "split.pdf")
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, cuts, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.page_count = orig_page_count
+
+        self.assertEqual(seen["args"], ("/fake/in.pdf", expected_split, cuts))
+        self.assertEqual(seen["counted"], expected_split)
+        self.assertEqual((out, pages), (expected_split, 5))
+        self.assertEqual(prep_info["split"], 2)
+
+    def test_page_count_mismatch_logs_prep_error_and_falls_back(self):
+        orig_rewrite = S.rewrite_pages
+        orig_page_count = S.page_count
+        orig_log = S.log
+        logs = []
+
+        S.rewrite_pages = lambda src, dst, cuts: None
+        S.page_count = lambda path: 3  # expected 4 for 3 pages + 1 cut
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 3, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.page_count = orig_page_count
+            S.log = orig_log
+
+        self.assertEqual((out, pages), ("/fake/in.pdf", 3))
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [{"ev": "prep_error", "step": "split", "type": "RuntimeError"}])
+
+    def test_rewrite_exception_logs_prep_error_and_falls_back(self):
+        orig_rewrite = S.rewrite_pages
+        orig_log = S.log
+        logs = []
+
+        def boom(src, dst, cuts):
+            raise ValueError("corrupt page tree")
+
+        S.rewrite_pages = boom
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                out, pages = S._apply_spread_splits("/fake/in.pdf", work, 2, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.log = orig_log
+
+        self.assertEqual((out, pages), ("/fake/in.pdf", 2))
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [{"ev": "prep_error", "step": "split", "type": "ValueError"}])
+
+    def test_timeout_expired_propagates_without_logging_prep_error(self):
+        orig_rewrite = S.rewrite_pages
+        orig_log = S.log
+        logs = []
+
+        def slow_rewrite(src, dst, cuts):
+            raise subprocess.TimeoutExpired(["qpdf"], timeout=1)
+
+        S.rewrite_pages = slow_rewrite
+        S.log = lambda **kw: logs.append(kw)
+        prep_info = {"rotated": 0, "split": 0}
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    S._apply_spread_splits("/fake/in.pdf", work, 2, {1: 0.5}, prep_info)
+        finally:
+            S.rewrite_pages = orig_rewrite
+            S.log = orig_log
+
+        self.assertEqual(prep_info["split"], 0)
+        self.assertEqual(logs, [])
+
+
 if __name__ == "__main__":
     unittest.main()
