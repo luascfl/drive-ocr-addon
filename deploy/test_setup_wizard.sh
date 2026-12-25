@@ -24,6 +24,7 @@ cp "$ROOT/deploy/setup.sh" "$MINI/deploy/setup.sh"
 cp "$ROOT/deploy/init-self-host.sh" "$MINI/deploy/init-self-host.sh"
 cp "$ROOT/deploy/push-addon.sh" "$MINI/deploy/push-addon.sh"
 cp "$ROOT/deploy/update.sh" "$MINI/deploy/update.sh"
+cp "$ROOT/deploy/dotenv-helpers.sh" "$MINI/deploy/dotenv-helpers.sh"
 chmod +x "$MINI/deploy/setup.sh" "$MINI/deploy/init-self-host.sh" "$MINI/deploy/push-addon.sh" "$MINI/deploy/update.sh"
 
 printf '0.1.22\n' > "$MINI/VERSION"
@@ -35,7 +36,7 @@ printf '.env\n.clasp.json\n' > "$MINI/.gitignore"
 git -C "$MINI" init -q
 git -C "$MINI" config user.email "test@example.test"
 git -C "$MINI" config user.name "Test"
-git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh deploy/update.sh .gitignore
+git -C "$MINI" add VERSION server/ocr_server.py addon/Code.gs addon/appsscript.json deploy/setup.sh deploy/init-self-host.sh deploy/push-addon.sh deploy/update.sh deploy/dotenv-helpers.sh .gitignore
 git -C "$MINI" commit -q -m "initial"
 
 cat > "$BIN/clasp" <<'EOF'
