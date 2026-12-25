@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: true
+      verified:
+        description: Skip CI and lint gates when caller already verified this commit
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       deploy_server:
@@ -39,11 +44,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    if: ${{ inputs.verified != true }}
+    uses: ./.github/workflows/ci.yml
+
+  lint:
+    if: ${{ inputs.verified != true }}
+    uses: ./.github/workflows/lint.yml
+
   deploy-server:
     name: Deploy OCR server
+    needs: [ci, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    if: inputs.deploy_server != false
+    if: >-
+      !cancelled() &&
+      inputs.deploy_server != false &&
+      (needs.ci.result == 'success' || needs.ci.result == 'skipped') &&
+      (needs.lint.result == 'success' || needs.lint.result == 'skipped')
     steps:
       - name: Check deployment secrets
         id: gate
@@ -108,7 +126,7 @@ jobs:
 
       - name: Checkout repository
         if: steps.gate.outputs.ready == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
 
@@ -141,9 +159,14 @@ jobs:
 
   deploy-addon:
     name: Deploy Apps Script add-on
+    needs: [ci, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    if: inputs.deploy_addon != false
+    if: >-
+      !cancelled() &&
+      inputs.deploy_addon != false &&
+      (needs.ci.result == 'success' || needs.ci.result == 'skipped') &&
+      (needs.lint.result == 'success' || needs.lint.result == 'skipped')
     steps:
       - name: Check add-on deployment secrets
         id: gate
@@ -172,7 +195,7 @@ jobs:
 
       - name: Checkout repository
         if: steps.gate.outputs.ready == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
 
