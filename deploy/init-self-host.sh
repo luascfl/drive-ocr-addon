@@ -336,13 +336,21 @@ elif [ -e "$OCR_ENV_FILE" ]; then
   EXISTING_ENV_UNREADABLE=1
 fi
 
+read_dotenv_value() {
+  local env_file="$1"
+  local var_name="$2"
+  unset "$var_name"
+  load_dotenv "$env_file"
+  printf '%s' "${!var_name:-}"
+}
+
 DOTENV_HOST=""
 DOTENV_IP=""
 DOTENV_SCRIPT_ID=""
 if [ -r "$DEPLOY_ENV_FILE" ]; then
-  DOTENV_HOST="$( (OCR_HOST=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_HOST:-}") )"
-  DOTENV_IP="$( (OCR_PUBLIC_IP=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${OCR_PUBLIC_IP:-}") )"
-  DOTENV_SCRIPT_ID="$( (CLASP_SCRIPT_ID=""; load_dotenv "$DEPLOY_ENV_FILE"; printf '%s' "${CLASP_SCRIPT_ID:-}") )"
+  DOTENV_HOST="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_HOST)"
+  DOTENV_IP="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_PUBLIC_IP)"
+  DOTENV_SCRIPT_ID="$(read_dotenv_value "$DEPLOY_ENV_FILE" CLASP_SCRIPT_ID)"
 fi
 
 EXISTING_HOST=""
