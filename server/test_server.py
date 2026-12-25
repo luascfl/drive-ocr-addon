@@ -4839,39 +4839,48 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(st2["status"], "done", st2)
         self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
 
-        # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None
-        c3, b3 = call(
-            self.base,
-            "POST",
-            "/jobs/batch",
-            {
-                "items": [
+        # Batch submissions with explicit pt-BR, normalized variants, unknown locale, and None
+        # Split into 3-item batches so queued items never exceed the default QUEUE_MAX (5).
+        for batch_items, expected_names in (
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-BR"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt"},
+                    {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (flatten).pdf",
+                ],
+            ),
+            (
+                [
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt_BR"},
-                    {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": "fr"},
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
-                ]
-            },
-            token=ana,
-        )
-        self.assertEqual(c3, 200)
-        for item in b3["results"]:
-            st = self._wait_job(item["jobId"], ana)
-            self.assertEqual(st["status"], "done", st)
-        recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-6:]]
-        self.assertCountEqual(
-            recent_names,
-            [
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (achatado).pdf",
-                "Relatorio (flatten).pdf",
-                "Relatorio (flatten).pdf",
-            ],
-        )
+                ],
+                [
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (achatado).pdf",
+                    "Relatorio (flatten).pdf",
+                ],
+            ),
+        ):
+            c3, b3 = call(
+                self.base,
+                "POST",
+                "/jobs/batch",
+                {"items": batch_items},
+                token=ana,
+            )
+            self.assertEqual(c3, 200)
+            for item in b3["results"]:
+                self.assertEqual(item.get("http"), 202, item)
+                st = self._wait_job(item["jobId"], ana)
+                self.assertEqual(st["status"], "done", st)
+            recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-len(batch_items):]]
+            self.assertCountEqual(recent_names, expected_names)
 
         # Single /jobs with normalized variants and explicit None
         for ui_lang, expected_name in (
