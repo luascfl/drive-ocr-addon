@@ -5,7 +5,7 @@ The page is a 600 DPI image (monospaced text, blur, noise, slight rotation and r
 can be rendered at 300, 200, 150 or 100 DPI and the CER measured against the truth. The text is made up; the document is
 synthetic and does NOT represent the variety of real scans (yellowed paper, stamps, handwriting).
 Outputs in OUTDIR: scanlike.pdf and scanlike_gt.txt (reference, with line breaks).
-Uso: make_scan_like_pdf.py OUTDIR [SEED]
+Usage: make_scan_like_pdf.py OUTDIR [SEED]
 """
 import random
 import subprocess
