@@ -279,14 +279,6 @@ prompt_line() {
   fi
 }
 
-read_dotenv_value() {
-  local env_file="$1"
-  local var_name="$2"
-  unset "$var_name"
-  load_dotenv "$env_file"
-  printf '%s' "${!var_name:-}"
-}
-
 printf '%s\n' "$(i18n_msg init_title)"
 echo
 
@@ -328,6 +320,16 @@ if [ -r "$OCR_ENV_FILE" ]; then
 elif [ -e "$OCR_ENV_FILE" ]; then
   EXISTING_ENV_UNREADABLE=1
 fi
+
+read_dotenv_value() {
+  local env_file="$1"
+  local target_key="$2"
+  (
+    unset "$target_key"
+    load_dotenv "$env_file"
+    printf '%s' "${!target_key:-}"
+  )
+}
 
 DOTENV_HOST=""
 DOTENV_IP=""
