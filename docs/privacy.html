@@ -151,8 +151,14 @@
   var buttons = document.querySelectorAll('[data-lang-btn]');
   var blocks = document.querySelectorAll('[data-lang-block]');
 
+  function normalizeLang(lang) {
+    if (typeof lang !== 'string') return 'en';
+    var tag = lang.trim().replace(/_/g, '-').toLowerCase();
+    return (tag === 'pt' || tag === 'pt-br') ? 'pt-BR' : 'en';
+  }
+
   function applyLang(lang, persist) {
-    var active = lang === 'pt-BR' ? 'pt-BR' : 'en';
+    var active = normalizeLang(lang);
     document.documentElement.lang = active;
     document.title = TITLES[active];
     if (nav) nav.setAttribute('aria-label', NAV_LABELS[active]);
@@ -173,9 +179,14 @@
     });
   });
 
+  var queryLang = null;
+  try {
+    queryLang = new URLSearchParams(window.location.search).get('lang');
+  } catch (e) {}
   var saved = null;
   try { saved = window.localStorage.getItem(STORAGE_KEY); } catch (e) {}
-  applyLang(saved === 'pt-BR' ? 'pt-BR' : 'en', false);
+  var initial = (queryLang && queryLang.trim()) ? queryLang : saved;
+  applyLang(initial, false);
 })();
 </script>
 </body>
