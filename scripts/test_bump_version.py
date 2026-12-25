@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 
 from scripts import bump_version as bv
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "bump-version.yml"
+BUMP_SCRIPT_PATH = REPO_ROOT / "scripts" / "bump_version.py"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -138,6 +147,438 @@ class BumpVersionCliTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(bv.verify_versions(root), "0.2.0")
             self.assertIn("## [0.2.0] - 2026-12-20", (root / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+
+class _WorkflowFixture(NamedTuple):
+    bare_dir: Path
+    work_dir: Path
+    other_dir: Path
+    github_output: Path
+    test_update_log: Path
+    before_sha: str
+    trigger_sha: str
+
+
+def _extract_bump_run_script(workflow: str) -> str:
+    bump_match = re.search(r"^  bump:\n([\s\S]*?)^  deploy:\n", workflow, re.MULTILINE)
+    if not bump_match:
+        raise AssertionError("Expected bump job before deploy job in bump-version.yml")
+    run_match = re.search(
+        r"^        run:\s*\|\n((?:          [^\n]*\n|\n)+)",
+        bump_match.group(1),
+        re.MULTILINE,
+    )
+    if not run_match:
+        raise AssertionError("Expected multiline run: | block in bump job")
+    return re.sub(r"^          ", "", run_match.group(1), flags=re.MULTILINE)
+
+
+def _setup_workflow_fixture(root: Path, version: str = "0.1.5") -> _WorkflowFixture:
+    bare_dir = root / "origin.git"
+    work_dir = root / "work"
+    other_dir = root / "other"
+    github_output = root / "github_output.txt"
+    test_update_log = root / "test_update.log"
+    github_output.write_text("", encoding="utf-8")
+
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_dir)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "clone", str(bare_dir), str(work_dir)], check=True, capture_output=True, text=True)
+    _git(work_dir, "config", "user.name", "Test User")
+    _git(work_dir, "config", "user.email", "test@example.com")
+
+    (work_dir / "server").mkdir(parents=True)
+    (work_dir / "addon").mkdir(parents=True)
+    (work_dir / "scripts").mkdir(parents=True)
+    (work_dir / "deploy").mkdir(parents=True)
+
+    shutil.copy2(BUMP_SCRIPT_PATH, work_dir / "scripts" / "bump_version.py")
+    test_update_stub = work_dir / "deploy" / "test_update.sh"
+    test_update_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "test -f VERSION\n"
+        'if [ -n "${TEST_UPDATE_LOG:-}" ]; then\n'
+        '  printf "ran\\n" >> "$TEST_UPDATE_LOG"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    test_update_stub.chmod(0o755)
+
+    (work_dir / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    (work_dir / "server" / "ocr_server.py").write_text(
+        f'VERSION = "{version}"  # keep equal to VERSION\n',
+        encoding="utf-8",
+    )
+    (work_dir / "addon" / "Code.gs").write_text(
+        f"var OCR_VERSION = '{version}';\n",
+        encoding="utf-8",
+    )
+    (work_dir / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## [{version}] - 2026-10-18\n\n### Fixed\n- Initial release.\n",
+        encoding="utf-8",
+    )
+
+    _git(work_dir, "add", ".")
+    _git(work_dir, "commit", "-m", "chore: initial release")
+    _git(work_dir, "push", "-u", "origin", "main")
+    before_sha = _git(work_dir, "rev-parse", "HEAD")
+
+    (work_dir / "server" / "ocr_server.py").write_text(
+        f'VERSION = "{version}"  # keep equal to VERSION\n# runtime change\n',
+        encoding="utf-8",
+    )
+    _git(work_dir, "add", "server/ocr_server.py")
+    _git(work_dir, "commit", "-m", "feat(server): improve ocr pipeline")
+    _git(work_dir, "push", "origin", "main")
+    trigger_sha = _git(work_dir, "rev-parse", "HEAD")
+
+    # Detach work_dir at trigger_sha to match actions/checkout
+    _git(work_dir, "checkout", "--detach", trigger_sha)
+
+    subprocess.run(["git", "clone", str(bare_dir), str(other_dir)], check=True, capture_output=True, text=True)
+    _git(other_dir, "config", "user.name", "Other User")
+    _git(other_dir, "config", "user.email", "other@example.com")
+
+    return _WorkflowFixture(
+        bare_dir=bare_dir,
+        work_dir=work_dir,
+        other_dir=other_dir,
+        github_output=github_output,
+        test_update_log=test_update_log,
+        before_sha=before_sha,
+        trigger_sha=trigger_sha,
+    )
+
+
+def _run_bump_script(
+    script: str,
+    cwd: Path,
+    *,
+    env_overrides: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.update(env_overrides)
+    return subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script],
+        cwd=cwd,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _read_github_outputs(path: Path) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            outputs[key] = value
+    return outputs
+
+
+def _bare_git(bare_dir: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "--git-dir", str(bare_dir), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_git_shim(shim_dir: Path, body: str) -> Path:
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_path = shim_dir / "git"
+    shim_path.write_text(body, encoding="utf-8")
+    shim_path.chmod(shim_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return shim_path
+
+
+class BumpVersionWorkflowTest(unittest.TestCase):
+    def test_workflow_guardrails_and_script_structure(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        before_jobs = workflow.split("jobs:", 1)[0]
+        self.assertRegex(before_jobs, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotRegex(before_jobs, r"contents:\s*write")
+        self.assertRegex(
+            before_jobs,
+            r"(?m)^concurrency:\n  group: bump-version-main\n  cancel-in-progress: false$",
+        )
+        self.assertRegex(
+            before_jobs,
+            r"(?m)^    paths:\n"
+            r"      - server/ocr_server\.py\n"
+            r"      - addon/Code\.gs\n"
+            r"      - addon/appsscript\.json\n"
+            r"      - web/\*\*\n"
+            r"      - deploy/setup\.sh\n"
+            r"      - deploy/update\.sh\n"
+            r"      - deploy/push-addon\.sh\n"
+            r"  workflow_dispatch:$",
+        )
+
+        verify_match = re.search(r"^  verify:\n([\s\S]*?)^  lint:\n", workflow, re.MULTILINE)
+        lint_match = re.search(r"^  lint:\n([\s\S]*?)^  bump:\n", workflow, re.MULTILINE)
+        bump_match = re.search(r"^  bump:\n([\s\S]*?)^  deploy:\n", workflow, re.MULTILINE)
+        deploy_match = re.search(r"^  deploy:\n([\s\S]*)$", workflow, re.MULTILINE)
+        self.assertIsNotNone(verify_match)
+        self.assertIsNotNone(lint_match)
+        self.assertIsNotNone(bump_match)
+        self.assertIsNotNone(deploy_match)
+        assert verify_match and lint_match and bump_match and deploy_match
+
+        skip_guard = r"if: \"!startsWith\(github\.event\.head_commit\.message, 'chore: bump version'\)\""
+        self.assertRegex(verify_match.group(1), skip_guard)
+        self.assertRegex(lint_match.group(1), skip_guard)
+
+        bump_block = bump_match.group(1)
+        self.assertRegex(bump_block, r"(?m)^    needs: \[verify, lint\]$")
+        self.assertRegex(bump_block, r"(?m)^    permissions:\n      contents: write$")
+        self.assertRegex(bump_block, skip_guard)
+        self.assertRegex(
+            bump_block,
+            r"(?m)^    outputs:\n      target_sha: \$\{\{ steps\.commit\.outputs\.target_sha \}\}$",
+        )
+        self.assertRegex(bump_block, r"(?m)^\s+fetch-depth: 0$")
+        self.assertRegex(bump_block, r"(?m)^        id: commit$")
+        self.assertRegex(
+            bump_block,
+            r"(?m)^        env:\n"
+            r"          EVENT_NAME: \$\{\{ github\.event_name \}\}\n"
+            r"          BEFORE_SHA: \$\{\{ github\.event\.before \}\}$",
+        )
+
+        deploy_block = deploy_match.group(1)
+        self.assertRegex(deploy_block, r"(?m)^    needs: bump$")
+        self.assertRegex(deploy_block, r"(?m)^\s+ref: \$\{\{ needs\.bump\.outputs\.target_sha \}\}$")
+
+        # No run: block interpolates ${{ github.event.* }} directly
+        run_blocks = re.findall(r"^        run:[^\n]*(?:\n          [^\n]*|\n)*", workflow, re.MULTILINE)
+        self.assertGreater(len(run_blocks), 0)
+        for block in run_blocks:
+            self.assertNotRegex(block, r"\$\{\{\s*github\.event\.")
+
+        bump_script = _extract_bump_run_script(workflow)
+        syntax = subprocess.run(
+            ["bash", "-n"],
+            input=bump_script,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(syntax.returncode, 0, f"bump run script failed bash -n: {syntax.stderr}")
+
+        self.assertRegex(bump_script, r"\bMAX_ATTEMPTS=5\b")
+        self.assertRegex(bump_script, r'RETRY_DELAY_SECONDS="\$\{RETRY_DELAY_SECONDS:-2\}"')
+        self.assertRegex(bump_script, r'for\s+attempt\s+in\s+\$\(seq 1 "\$MAX_ATTEMPTS"\)')
+        self.assertIn("git fetch origin main", bump_script)
+        self.assertIn("git reset --hard FETCH_HEAD", bump_script)
+        self.assertIn('if [ "$EVENT_NAME" = "workflow_dispatch" ]; then', bump_script)
+        self.assertIn("python3 scripts/bump_version.py", bump_script)
+        self.assertIn('python3 scripts/bump_version.py --if-unchanged-since "$BEFORE_SHA"', bump_script)
+        self.assertIn("if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then", bump_script)
+        self.assertIn("python3 scripts/bump_version.py --check", bump_script)
+        self.assertIn("python3 -m py_compile server/ocr_server.py scripts/bump_version.py", bump_script)
+        self.assertIn("bash deploy/test_update.sh", bump_script)
+        self.assertIn("git add VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md", bump_script)
+        self.assertIn('git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"', bump_script)
+        self.assertIn("if git push origin HEAD:main; then", bump_script)
+        self.assertIn('echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"', bump_script)
+        self.assertIn('sleep "$RETRY_DELAY_SECONDS"', bump_script)
+        self.assertRegex(bump_script, r"exit 1\s*$")
+
+        # Never force-push
+        self.assertNotRegex(bump_script, r"git push[^\n]*(--force|--force-with-lease|\s-f\b|\+HEAD:main)")
+
+        # Ordering: fetch -> reset -> bump -> diff -> check -> py_compile -> test_update -> commit -> push
+        ordered_markers = [
+            "git fetch origin main",
+            "git reset --hard FETCH_HEAD",
+            'python3 scripts/bump_version.py --if-unchanged-since "$BEFORE_SHA"',
+            "git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md",
+            "python3 scripts/bump_version.py --check",
+            "python3 -m py_compile server/ocr_server.py scripts/bump_version.py",
+            "bash deploy/test_update.sh",
+            'git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"',
+            "git push origin HEAD:main",
+        ]
+        positions = [bump_script.index(marker) for marker in ordered_markers]
+        self.assertEqual(positions, sorted(positions), "Expected strict fetch -> reset -> bump -> validate -> commit -> push order")
+
+    def test_workflow_syncs_concurrent_non_runtime_merge(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            (fixture.other_dir / "NOTES.md").write_text("concurrent docs PR\n", encoding="utf-8")
+            _git(fixture.other_dir, "add", "NOTES.md")
+            _git(fixture.other_dir, "commit", "-m", "docs: add release notes")
+            _git(fixture.other_dir, "push", "origin", "main")
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.before_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                    "TEST_UPDATE_LOG": str(fixture.test_update_log),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected success, stderr: {result.stderr}")
+            self.assertIn("Pushed version bump 0.1.6 on attempt 1/5.", result.stdout)
+            self.assertEqual(fixture.test_update_log.read_text(encoding="utf-8").splitlines(), ["ran"])
+
+            remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:NOTES.md"), "concurrent docs PR")
+            self.assertEqual(
+                _bare_git(fixture.bare_dir, "log", "-1", "--format=%s", "main"),
+                "chore: bump version to 0.1.6 [skip ci]",
+            )
+            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+
+    def test_workflow_skips_when_concurrent_merge_already_bumped_version(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            bv.apply_version_update(fixture.other_dir, "0.1.5", "0.1.6", "2026-12-20", ["Concurrent release."])
+            _git(fixture.other_dir, "add", ".")
+            _git(fixture.other_dir, "commit", "-m", "chore: bump version to 0.1.6 [skip ci]")
+            _git(fixture.other_dir, "push", "origin", "main")
+            head_before = _bare_git(fixture.bare_dir, "rev-parse", "main")
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.before_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected clean skip, stderr: {result.stderr}")
+            self.assertIn("No version bump needed.", result.stdout)
+
+            head_after = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            self.assertEqual(head_after, head_before)
+            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), head_before)
+
+    def test_workflow_retries_transient_non_fast_forward_push_rejection(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        assert real_git is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = _setup_workflow_fixture(root)
+            shim_dir = root / "bin"
+            marker_file = root / "raced-once"
+            _write_git_shim(
+                shim_dir,
+                "#!/usr/bin/env bash\n"
+                f'if [ "$1" = "push" ] && [ ! -f "{marker_file}" ]; then\n'
+                f'  touch "{marker_file}"\n'
+                f'  printf "race commit\\n" > "{fixture.other_dir}/RACE.md"\n'
+                f'  "{real_git}" -C "{fixture.other_dir}" add RACE.md\n'
+                f'  "{real_git}" -C "{fixture.other_dir}" commit -m "chore: concurrent push during bump" >/dev/null\n'
+                f'  "{real_git}" -C "{fixture.other_dir}" push origin main >/dev/null 2>&1\n'
+                "fi\n"
+                f'exec "{real_git}" "$@"\n',
+            )
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.before_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                    "TEST_UPDATE_LOG": str(fixture.test_update_log),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected retry success, stderr: {result.stderr}")
+            self.assertIn("Push attempt 1/5 failed; retrying", result.stderr)
+            self.assertIn("Pushed version bump 0.1.6 on attempt 2/5.", result.stdout)
+            self.assertEqual(len(fixture.test_update_log.read_text(encoding="utf-8").splitlines()), 2)
+
+            remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:RACE.md"), "race commit")
+            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+
+    def test_workflow_dispatch_bumps_after_concurrent_merge(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            bv.apply_version_update(fixture.other_dir, "0.1.5", "0.1.6", "2026-12-20", ["Prior release."])
+            _git(fixture.other_dir, "add", ".")
+            _git(fixture.other_dir, "commit", "-m", "chore: bump version to 0.1.6 [skip ci]")
+            _git(fixture.other_dir, "push", "origin", "main")
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "workflow_dispatch",
+                    "BEFORE_SHA": "",
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected workflow_dispatch success, stderr: {result.stderr}")
+            self.assertIn("Pushed version bump 0.1.7 on attempt 1/5.", result.stdout)
+
+            remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.7")
+            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+
+    def test_workflow_fails_clearly_when_push_retries_exhausted(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        assert real_git is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = _setup_workflow_fixture(root)
+            head_before = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            shim_dir = root / "bin"
+            _write_git_shim(
+                shim_dir,
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "push" ]; then\n'
+                '  echo "simulated non-fast-forward rejection" >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                f'exec "{real_git}" "$@"\n',
+            )
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.before_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                },
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Push attempt 4/5 failed; retrying", result.stderr)
+            self.assertIn("Failed to push bumped version after 5 attempts.", result.stderr)
+            self.assertEqual(_bare_git(fixture.bare_dir, "rev-parse", "main"), head_before)
+            self.assertNotIn("target_sha", _read_github_outputs(fixture.github_output))
 
 
 if __name__ == "__main__":

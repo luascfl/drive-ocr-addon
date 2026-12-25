@@ -225,7 +225,8 @@ var I18N = {
       revert: 'Started revert for {n} PDFs.'
     },
     batch_queued: '{n} queued for access.',
-    batch_skipped: '{n} skipped.',
+    batch_skipped_one: '{n} skipped.',
+    batch_skipped_other: '{n} skipped.',
     batch_failed_detail: '{n} failed ({error}).',
     batch_failed: '{n} failed.',
     batch_select_pdf_first: 'Select a PDF first.',
@@ -266,9 +267,12 @@ var I18N = {
     summary_needs_flatten_other: '{n} need a searchable copy',
     summary_need_access_one: '{n} needs access',
     summary_need_access_other: '{n} need access',
-    summary_revertible: '{n} revertible',
-    summary_started: '{n} started',
-    summary_skipped: '{n} skipped',
+    summary_revertible_one: '{n} revertible',
+    summary_revertible_other: '{n} revertible',
+    summary_started_one: '{n} started',
+    summary_started_other: '{n} started',
+    summary_skipped_one: '{n} skipped',
+    summary_skipped_other: '{n} skipped',
     summary_none: 'No files selected.',
     replace_notice_one: 'Start OCR replaces the PDF in place. The original version is kept in Google Drive storage and can be reverted.',
     replace_notice_other: 'Start OCR replaces each PDF in place. The original version is kept in Google Drive storage and can be reverted.',
@@ -493,7 +497,8 @@ var I18N = {
       revert: 'Revers\u00e3o iniciada para {n} PDFs.'
     },
     batch_queued: '{n} na fila de permiss\u00e3o.',
-    batch_skipped: '{n} ignorado(s).',
+    batch_skipped_one: '{n} ignorado.',
+    batch_skipped_other: '{n} ignorados.',
     batch_failed_detail: '{n} com falha ({error}).',
     batch_failed: '{n} com falha.',
     batch_select_pdf_first: 'Selecione um PDF primeiro.',
@@ -534,9 +539,12 @@ var I18N = {
     summary_needs_flatten_other: '{n} precisam de c\u00f3pia pesquis\u00e1vel',
     summary_need_access_one: '{n} precisa de acesso',
     summary_need_access_other: '{n} precisam de acesso',
-    summary_revertible: '{n} revers\u00edvel(is)',
-    summary_started: '{n} iniciado(s)',
-    summary_skipped: '{n} ignorado(s)',
+    summary_revertible_one: '{n} revers\u00edvel',
+    summary_revertible_other: '{n} revers\u00edveis',
+    summary_started_one: '{n} iniciado',
+    summary_started_other: '{n} iniciados',
+    summary_skipped_one: '{n} ignorado',
+    summary_skipped_other: '{n} ignorados',
     summary_none: 'Nenhum arquivo selecionado.',
     replace_notice_one: 'Iniciar OCR substitui o PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
     replace_notice_other: 'Iniciar OCR substitui cada PDF no local. A vers\u00e3o original \u00e9 mantida no armazenamento do Google Drive e pode ser revertida.',
@@ -586,18 +594,29 @@ var I18N = {
   }
 };
 
+var uiLangCache_ = null;
+
+function resetUiLangCache_() {
+  uiLangCache_ = null;
+}
+
 function normalizeUiLang_(lang) {
-  return lang === 'pt-BR' ? 'pt-BR' : DEFAULT_UI_LANG;
+  if (typeof lang !== 'string') return DEFAULT_UI_LANG;
+  var tag = lang.trim().replace(/_/g, '-').toLowerCase();
+  return (tag === 'pt' || tag === 'pt-br') ? 'pt-BR' : DEFAULT_UI_LANG;
 }
 
 function getUiLang_() {
+  if (uiLangCache_ !== null) return uiLangCache_;
   var saved = PropertiesService.getUserProperties().getProperty(PROP_UI_LANG);
-  return normalizeUiLang_(saved);
+  uiLangCache_ = normalizeUiLang_(saved);
+  return uiLangCache_;
 }
 
 function setUiLang_(lang) {
   var normalized = normalizeUiLang_(lang);
   PropertiesService.getUserProperties().setProperty(PROP_UI_LANG, normalized);
+  uiLangCache_ = normalized;
   return normalized;
 }
 
@@ -636,6 +655,18 @@ function plural_(count, oneKey, otherKey, params, lang) {
     Object.keys(params).forEach(function (k) { merged[k] = params[k]; });
   }
   return t_(count === 1 ? oneKey : otherKey, merged, lang);
+}
+
+function formatNumber_(value, lang) {
+  if (typeof value !== 'number' || !isFinite(value)) return String(value);
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.NumberFormat === 'function') {
+      return new Intl.NumberFormat(normalizeUiLang_(lang || getUiLang_())).format(value);
+    }
+  } catch (e) {
+    // Fall back to String(value) if Intl.NumberFormat is unavailable.
+  }
+  return String(value);
 }
 
 function getLangName_(code, lang) {
@@ -946,11 +977,19 @@ function formatJobError_(code, details) {
   var title = entry ? entry.title : String(code || t_('error_fallback_title'));
   var detail = entry ? entry.detail : t_('error_fallback_detail');
   if (code === 'too_many_pages' && d.pages !== undefined && d.max_pages !== undefined) {
-    detail = t_('error_too_many_pages_detail', { pages: d.pages, max_pages: d.max_pages });
+    detail = t_('error_too_many_pages_detail', {
+      pages: formatNumber_(d.pages),
+      max_pages: formatNumber_(d.max_pages),
+    });
   } else if (code === 'too_large' && d.size_mb !== undefined && d.max_mb !== undefined) {
-    detail = t_('error_too_large_detail', { size_mb: d.size_mb, max_mb: d.max_mb });
+    detail = t_('error_too_large_detail', {
+      size_mb: formatNumber_(d.size_mb),
+      max_mb: formatNumber_(d.max_mb),
+    });
   } else if (code === 'page_too_large' && d.page !== undefined && d.page !== null) {
-    detail = t_('error_page_too_large_detail', { page: d.page });
+    detail = t_('error_page_too_large_detail', {
+      page: formatNumber_(d.page),
+    });
   }
   return { title: title, detail: detail };
 }
@@ -1794,7 +1833,7 @@ function formatBatchSummary_(action, counts) {
     parts.push(tAction_(started === 1 ? 'batchStartedOne' : 'batchStartedOther', action, { n: started }));
   }
   if (queued) parts.push(t_('batch_queued', { n: queued }));
-  if (skipped) parts.push(t_('batch_skipped', { n: skipped }));
+  if (skipped) parts.push(plural_(skipped, 'batch_skipped_one', 'batch_skipped_other'));
   if (failed) {
     var cleanError = counts.lastError ? String(counts.lastError).replace(/[\s.]+$/, '') : '';
     parts.push(cleanError
@@ -2214,9 +2253,9 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (readyCount) summaryParts.push(plural_(readyCount, 'summary_ready_one', 'summary_ready_other'));
   if (needsFlattenCount) summaryParts.push(plural_(needsFlattenCount, 'summary_needs_flatten_one', 'summary_needs_flatten_other'));
   if (needAccessCount) summaryParts.push(plural_(needAccessCount, 'summary_need_access_one', 'summary_need_access_other'));
-  if (revertibleCount) summaryParts.push(t_('summary_revertible', { n: revertibleCount }));
-  if (startedCount) summaryParts.push(t_('summary_started', { n: startedCount }));
-  if (skippedCount) summaryParts.push(t_('summary_skipped', { n: skippedCount }));
+  if (revertibleCount) summaryParts.push(plural_(revertibleCount, 'summary_revertible_one', 'summary_revertible_other'));
+  if (startedCount) summaryParts.push(plural_(startedCount, 'summary_started_one', 'summary_started_other'));
+  if (skippedCount) summaryParts.push(plural_(skippedCount, 'summary_skipped_one', 'summary_skipped_other'));
   summarySection.addWidget(CardService.newTextParagraph().setText(
     summaryParts.length ? summaryParts.join(', ') + '.' : t_('summary_none')
   ));
