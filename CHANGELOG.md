@@ -2,6 +2,16 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.29] - 2026-12-25
+
+### Changed
+- test(bump-version): include deploy/dotenv-helpers.sh in workflow paths guardrail (#81)
+- Decouple Tesseract batching from contiguous pdftoppm ranges (#73)
+- Preserve created_elsewhere links and gate full-capacity prompts (#71)
+- Centralize shellcheck and Code.gs syntax checks in scripts/check_static.sh (#69)
+- Persist .env in setup wizard and guide bootstrap OAuth setup (#67)
+- perf(addon): pass resolved selection through Drive callbacks (#65)
+
 ## [0.1.28] - 2026-12-22
 
 ### Changed
