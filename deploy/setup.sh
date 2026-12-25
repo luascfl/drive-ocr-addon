@@ -178,7 +178,9 @@ if [ "${SETUP_SKIP_FIREWALL:-0}" != "1" ]; then
     for port in 443 80; do
       iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT
     done
-    command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1 || true
+    if command -v netfilter-persistent >/dev/null; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
