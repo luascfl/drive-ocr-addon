@@ -937,7 +937,7 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
 
 
 def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, env, prefix, on_progress=None, done_offset=0, total_pages=0):
-    """Renders and runs Tesseract on page_nums in contiguous chunks.
+    """Renders and runs Tesseract on page_nums in batches of up to OCR_BATCH_SIZE pages.
 
     Returns (parts, page_map, per_page, done_pages) where page_map maps each 1-based source page
     number to (batch_pdf_path, 1_based_index_inside_batch_pdf).
@@ -945,34 +945,41 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
     parts, per_page = [], []
     page_map = {}
     done_pages = done_offset
-    for idx, (start, end) in enumerate(_contiguous_chunks(sorted(page_nums), OCR_BATCH_SIZE)):
+    batch_size = max(1, int(OCR_BATCH_SIZE))
+    sorted_pages = sorted(page_nums)
+    for idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size)):
+        batch_pages = sorted_pages[batch_start:batch_start + batch_size]
         list_path = os.path.join(work, f"{prefix}{idx:04d}.txt")
         out_base = os.path.join(work, f"{prefix}{idx:04d}")
         pgms = {}
+        pgm_paths = []
         try:
             t0 = time.time()
-            rc, pgms = _render_pgms(src, work, f"{prefix}p{idx:04d}", dpi, start, end)
-            if rc != 0 or any(n not in pgms for n in range(start, end + 1)):
-                raise RuntimeError("pdftoppm failed")
+            for sub_idx, (start, end) in enumerate(_contiguous_chunks(batch_pages, batch_size)):
+                rc, sub_pgms = _render_pgms(src, work, f"{prefix}p{idx:04d}_{sub_idx:04d}", dpi, start, end)
+                pgm_paths.extend(sub_pgms.values())
+                pgms.update(sub_pgms)
+                if rc != 0 or any(n not in sub_pgms for n in range(start, end + 1)):
+                    raise RuntimeError("pdftoppm failed")
             with open(list_path, "w") as f:
-                for n in range(start, end + 1):
+                for n in batch_pages:
                     f.write(pgms[n] + "\n")
             t1 = time.time()
             cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3", *_thresholding_args()]
-            batch_timeout = CMD_TIMEOUT * max(1.0, (end - start + 1) / 4.0)
+            batch_timeout = CMD_TIMEOUT * max(1.0, len(batch_pages) / 4.0)
             r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env, timeout=batch_timeout)
             if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
                 raise RuntimeError("tesseract failed")
             batch_pdf = out_base + ".pdf"
             parts.append(batch_pdf)
-            for offset, n in enumerate(range(start, end + 1), 1):
+            for offset, n in enumerate(batch_pages, 1):
                 page_map[n] = (batch_pdf, offset)
             per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
-            done_pages += end - start + 1
+            done_pages += len(batch_pages)
             if on_progress:
                 on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
         finally:
-            for p in pgms.values():
+            for p in pgm_paths:
                 try:
                     os.remove(p)
                 except FileNotFoundError:
