@@ -40,6 +40,7 @@ jobs:
     if: "!startsWith(github.event.head_commit.message, 'chore: bump version')"
     outputs:
       target_sha: ${{ steps.commit.outputs.target_sha }}
+      verified: ${{ steps.commit.outputs.verified }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +52,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
+          VERIFIED_SHA: ${{ github.sha }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -60,7 +62,13 @@ jobs:
 
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             git fetch origin main
+            FETCHED_SHA="$(git rev-parse FETCH_HEAD)"
             git reset --hard FETCH_HEAD
+
+            VERIFIED=false
+            if [ -n "${VERIFIED_SHA:-}" ] && [ "$FETCHED_SHA" = "$VERIFIED_SHA" ]; then
+              VERIFIED=true
+            fi
 
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
               python3 scripts/bump_version.py
@@ -71,6 +79,7 @@ jobs:
             if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then
               echo "No version bump needed."
               echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
@@ -85,6 +94,7 @@ jobs:
             if git push origin HEAD:main; then
               echo "Pushed version bump ${NEXT_VERSION} on attempt ${attempt}/${MAX_ATTEMPTS}."
               echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
@@ -102,5 +112,5 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       ref: ${{ needs.bump.outputs.target_sha }}
-      verified: true
+      verified: ${{ needs.bump.outputs.verified == 'true' }}
     secrets: inherit
