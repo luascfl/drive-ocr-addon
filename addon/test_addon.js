@@ -5566,6 +5566,186 @@ test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLan
   assert.equal(countUiLangGets(hReset), 2);
 });
 
+test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelection in <=2 fetchAll waves for 10 shortcuts', () => {
+  function buildShortcutFixture(count) {
+    const items = [];
+    const driveFiles = {};
+    const pendingEntries = [];
+    for (let i = 1; i <= count; i++) {
+      const scId = `sc_${i}`;
+      const pdfId = `pdf_${i}`;
+      items.push({
+        id: scId,
+        title: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      });
+      driveFiles[scId] = {
+        id: scId,
+        name: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        shortcutDetails: { targetId: pdfId, targetMimeType: 'application/pdf' },
+      };
+      driveFiles[pdfId] = {
+        id: pdfId,
+        name: `Target_${i}.pdf`,
+        mimeType: 'application/pdf',
+        md5Checksum: `md5_${i}`,
+        appProperties: {},
+      };
+      pendingEntries.push({ id: scId, title: `Shortcut_${i}.pdf`, source: 'selection' });
+    }
+    return {
+      items,
+      driveFiles,
+      pendingJson: JSON.stringify({
+        entries: pendingEntries,
+        action: 'replace',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    };
+  }
+
+  // 1. onDriveItemsSelected with pending queue and 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f1 = buildShortcutFixture(10);
+  let submitted1 = [];
+  const h1 = createHarness({
+    initialProps: { OCR_PENDING: f1.pendingJson },
+    driveFiles: f1.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted1 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h1.ctx.onDriveItemsSelected({ drive: { selectedItems: f1.items } });
+  assert.equal(h1.stats.fetchAllCalls, 2, 'onDriveItemsSelected must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h1.stats.fetchAllBatchSizes, [10, 10], 'onDriveItemsSelected must issue 20 Drive v3 GETs');
+  assert.equal(submitted1.length, 10);
+  assert.equal(h1.propsStore.OCR_PENDING, undefined);
+
+  // 2. onOcrContinue draining queue with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f2 = buildShortcutFixture(10);
+  let submitted2 = [];
+  const h2 = createHarness({
+    initialProps: { OCR_PENDING: f2.pendingJson },
+    driveFiles: f2.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted2 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const contRes = h2.ctx.onOcrContinue({ drive: { selectedItems: f2.items } });
+  assert.equal(contRes.navigation.op, 'updateCard');
+  assert.equal(h2.stats.fetchAllCalls, 2, 'onOcrContinue must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h2.stats.fetchAllBatchSizes, [10, 10], 'onOcrContinue must issue 20 Drive v3 GETs');
+  assert.equal(submitted2.length, 10);
+  assert.equal(h2.propsStore.OCR_PENDING, undefined);
+
+  // 3. runAction_ on batch start failure with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f3 = buildShortcutFixture(10);
+  const h3 = createHarness({
+    driveFiles: f3.driveFiles,
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [503, { error: 'queue_full' }];
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const failRes = h3.ctx.onOcrStart({ drive: { selectedItems: f3.items } });
+  assert.equal(failRes.navigation.op, 'updateCard');
+  assert.equal(h3.stats.fetchAllCalls, 2, 'runAction_ batch failure must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h3.stats.fetchAllBatchSizes, [10, 10], 'runAction_ batch failure must issue 20 Drive v3 GETs');
+  assert.match(failRes.navigation.card.sections[0].widgets[0].text, /queue is full/i);
+});
+
+test('buildDriveCard_ and renderCurrentCard_ fall back to resolveSelectedItems_ when resolvedSelection is omitted or null, and preserve 401 reauth', () => {
+  const shortcutItem = {
+    id: 'sc_fb',
+    title: 'Fallback.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  };
+  const driveFiles = {
+    sc_fb: {
+      id: 'sc_fb',
+      name: 'Fallback.pdf',
+      mimeType: 'application/vnd.google-apps.shortcut',
+      shortcutDetails: { targetId: 'pdf_fb', targetMimeType: 'application/pdf' },
+    },
+    pdf_fb: {
+      id: 'pdf_fb',
+      name: 'TargetFallback.pdf',
+      mimeType: 'application/pdf',
+      md5Checksum: 'm_fb',
+      appProperties: {},
+    },
+  };
+
+  // Early return from reconcilePendingQueue_ sets resolvedSelection to null
+  const hEarly = createHarness({ driveFiles });
+  const recEmpty = hEarly.ctx.reconcilePendingQueue_([shortcutItem]);
+  assert.equal(recEmpty.resolvedSelection, null);
+  assert.equal(hEarly.stats.fetchAllCalls, 0);
+
+  // buildDriveCard_ without resolvedSelection resolves once (2 waves)
+  hEarly.ctx.buildDriveCard_([shortcutItem]);
+  assert.equal(hEarly.stats.fetchAllCalls, 2);
+  assert.deepEqual(hEarly.stats.fetchAllBatchSizes, [1, 1]);
+
+  // renderCurrentCard_ with explicit null resolvedSelection resolves once (2 waves)
+  const hRender = createHarness({ driveFiles });
+  hRender.ctx.renderCurrentCard_([shortcutItem], [], {}, [], 'replace', null, null);
+  assert.equal(hRender.stats.fetchAllCalls, 2);
+  assert.deepEqual(hRender.stats.fetchAllBatchSizes, [1, 1]);
+
+  // 401 auth failure in resolveSelectedItems_ returns reauth card before buildDriveCard_
+  const pendingJson = JSON.stringify({
+    entries: [{ id: 'sc_fb', title: 'Fallback.pdf', source: 'selection' }],
+    action: 'replace',
+    lang: 'por+eng',
+    t: 1700000000000,
+  });
+  const hAuthSelect = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authSelectCard = hAuthSelect.ctx.onDriveItemsSelected({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(hAuthSelect.stats.fetchAllCalls, 1);
+  assert.equal(authSelectCard.header.title, hAuthSelect.ctx.t_('reauth_title'));
+
+  const hAuthCont = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authContRes = hAuthCont.ctx.onOcrContinue({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authContRes.navigation.op, 'pushCard');
+  assert.equal(authContRes.navigation.card.header.title, hAuthCont.ctx.t_('reauth_title'));
+  assert.equal(hAuthCont.stats.fetchAllCalls, 1);
+
+  const hAuthStart = createHarness({
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authStartRes = hAuthStart.ctx.onOcrStart({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authStartRes.navigation.op, 'pushCard');
+  assert.equal(authStartRes.navigation.card.header.title, hAuthStart.ctx.t_('reauth_title'));
+  assert.equal(hAuthStart.stats.fetchAllCalls, 1);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
