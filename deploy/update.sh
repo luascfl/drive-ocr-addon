@@ -344,6 +344,9 @@ done
 [ -n "$STATUS" ] || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
 [ "$REMOTE_VERSION" = "$VERSION" ] || { echo "deployed server reports version '$REMOTE_VERSION', expected '$VERSION'" >&2; exit 1; }
-[ "$BUSY" = false ] && [ "$QUEUED" = 0 ] || { echo "unexpected post-deploy health: $STATUS" >&2; exit 1; }
+if [ "$BUSY" != false ] || [ "$QUEUED" != 0 ]; then
+  echo "unexpected post-deploy health: $STATUS" >&2
+  exit 1
+fi
 echo "Server update complete: $REMOTE_VERSION, idle."
 print_addon_step
