@@ -7,10 +7,10 @@
 # optional environment:
 #   OCR_HOST            public host name for HTTPS (default: <public-ip-with-dashes>.nip.io, found through the
 #                       instance metadata). Caddy gets a Let's Encrypt certificate for it on the first request.
-#   OCR_MAX_PAGES       page limit per file (default 60; the smallest Always Free VM does about 15 s per page;
-#                       running server/ocr_server.py directly defaults to 100)
-#   OCR_PARALLEL_BATCHES  concurrent OCR batches per PDF (default 1 for 1 GB RAM VMs; raise on multi-core hosts)
-#   OCR_USER_ACTIVE_MAX, OCR_USER_DAILY_MAX, OCR_QUEUE_MAX   usage limits (defaults 2, 30, 5)
+#   OCR_MAX_PAGES         page limit per PDF (auto-tuned from OCI host RAM: 60 on 1 GB, 100 on 2-4 GB,
+#                         200 on 6-12 GB, 300 on 16+ GB; running server/ocr_server.py directly defaults to 100)
+#   OCR_PARALLEL_BATCHES  concurrent OCR batches per PDF (auto-tuned from host CPU/RAM, clamped to 1..4)
+#   OCR_QUEUE_MAX         maximum queued jobs waiting behind the active job (auto-tuned from host RAM: 5/10/20)
 #   SETUP_SKIP_SYSTEMD=1  install files and packages only (used to test inside a container)
 #   SETUP_SKIP_CADDY=1    do not install or configure Caddy (you bring your own HTTPS proxy)
 set -euo pipefail
@@ -114,7 +114,78 @@ if [ "${SETUP_SKIP_SWAP:-0}" != "1" ]; then
   fi
 fi
 
+detect_host_cpus() {
+  local raw="${SETUP_HOST_CPUS:-}"
+  if [ -z "$raw" ]; then
+    raw="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  fi
+  if [[ "$raw" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$raw"
+  else
+    echo 1
+  fi
+}
+
+detect_host_ram_mb() {
+  local raw="${SETUP_HOST_RAM_MB:-}"
+  if [ -z "$raw" ] && [ -r /proc/meminfo ]; then
+    raw="$(awk '/^MemTotal:/ { printf "%d", int($2 / 1024); exit }' /proc/meminfo 2>/dev/null || true)"
+  fi
+  if [[ "$raw" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$raw"
+  else
+    echo 1024
+  fi
+}
+
+compute_oci_limits() {
+  local cpus="$1"
+  local ram_mb="$2"
+  local ram_batches parallel max_pages queue_max
+
+  ram_batches=$(( ram_mb / 1800 ))
+  if [ "$ram_batches" -lt 1 ]; then
+    ram_batches=1
+  fi
+  parallel="$cpus"
+  if [ "$ram_batches" -lt "$parallel" ]; then
+    parallel="$ram_batches"
+  fi
+  if [ "$parallel" -gt 4 ]; then
+    parallel=4
+  fi
+  if [ "$parallel" -lt 1 ]; then
+    parallel=1
+  fi
+
+  if [ "$ram_mb" -lt 1800 ]; then
+    max_pages=60
+    queue_max=5
+  elif [ "$ram_mb" -lt 5500 ]; then
+    max_pages=100
+    queue_max=10
+  elif [ "$ram_mb" -lt 14000 ]; then
+    max_pages=200
+    queue_max=20
+  else
+    max_pages=300
+    queue_max=20
+  fi
+
+  AUTO_MAX_PAGES="$max_pages"
+  AUTO_PARALLEL_BATCHES="$parallel"
+  AUTO_QUEUE_MAX="$queue_max"
+}
+
 echo "== server and configuration"
+HOST_CPUS="$(detect_host_cpus)"
+HOST_RAM_MB="$(detect_host_ram_mb)"
+compute_oci_limits "$HOST_CPUS" "$HOST_RAM_MB"
+EFFECTIVE_MAX_PAGES="${OCR_MAX_PAGES:-$AUTO_MAX_PAGES}"
+EFFECTIVE_PARALLEL_BATCHES="${OCR_PARALLEL_BATCHES:-$AUTO_PARALLEL_BATCHES}"
+EFFECTIVE_QUEUE_MAX="${OCR_QUEUE_MAX:-$AUTO_QUEUE_MAX}"
+echo "  host capacity: ${HOST_CPUS} CPU(s), ${HOST_RAM_MB} MiB RAM -> OCR_MAX_PAGES=${EFFECTIVE_MAX_PAGES}, OCR_PARALLEL_BATCHES=${EFFECTIVE_PARALLEL_BATCHES}, OCR_QUEUE_MAX=${EFFECTIVE_QUEUE_MAX}"
+
 mkdir -p "$(dirname "$OCR_BIN_DEST")" "$(dirname "$OCR_ENV_FILE")" "$(dirname "$OCR_SYSTEMD_UNIT")"
 install -m 755 "$SERVER_SRC" "$OCR_BIN_DEST"
 umask 077
@@ -131,11 +202,9 @@ After=network.target
 [Service]
 EnvironmentFile=$OCR_ENV_FILE
 Environment=OCR_PORT=8080
-Environment=OCR_MAX_PAGES=${OCR_MAX_PAGES:-60}
-Environment=OCR_PARALLEL_BATCHES=${OCR_PARALLEL_BATCHES:-1}
-Environment=OCR_QUEUE_MAX=${OCR_QUEUE_MAX:-5}
-Environment=OCR_USER_ACTIVE_MAX=${OCR_USER_ACTIVE_MAX:-2}
-Environment=OCR_USER_DAILY_MAX=${OCR_USER_DAILY_MAX:-30}
+Environment=OCR_MAX_PAGES=$EFFECTIVE_MAX_PAGES
+Environment=OCR_PARALLEL_BATCHES=$EFFECTIVE_PARALLEL_BATCHES
+Environment=OCR_QUEUE_MAX=$EFFECTIVE_QUEUE_MAX
 ExecStart=/usr/bin/python3 $OCR_BIN_DEST
 DynamicUser=yes
 PrivateTmp=yes

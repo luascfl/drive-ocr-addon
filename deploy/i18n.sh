@@ -200,8 +200,8 @@ Variáveis de ambiente:
     en:init_err_host) _I18N_TMPL="   Invalid hostname: '%s'. Enter hostname only (for example, ocr.example.com or 203-0-113-10.nip.io)." ;;
     pt-BR:init_err_host) _I18N_TMPL="   Hostname inválido: '%s'. Informe apenas o hostname (por exemplo, ocr.example.com ou 203-0-113-10.nip.io)." ;;
 
-    en:init_max_pages_note) _I18N_TMPL='   Note: deploy/setup.sh defaults OCR_MAX_PAGES to 60 (direct server/ocr_server.py defaults to 100).' ;;
-    pt-BR:init_max_pages_note) _I18N_TMPL='   Nota: deploy/setup.sh define OCR_MAX_PAGES como 60 por padrão (server/ocr_server.py direto usa 100).' ;;
+    en:init_max_pages_note) _I18N_TMPL='   Note: deploy/setup.sh auto-tunes OCR_MAX_PAGES from host RAM/CPU (60 on 1 GB OCI VMs; server/ocr_server.py defaults to 100).' ;;
+    pt-BR:init_max_pages_note) _I18N_TMPL='   Nota: deploy/setup.sh ajusta OCR_MAX_PAGES automaticamente conforme RAM/CPU do host (60 em VMs OCI de 1 GB; server/ocr_server.py usa 100).' ;;
 
     en:init_prompt_max_pages) _I18N_TMPL='Max pages per PDF (OCR_MAX_PAGES)' ;;
     pt-BR:init_prompt_max_pages) _I18N_TMPL='Máximo de páginas por PDF (OCR_MAX_PAGES)' ;;

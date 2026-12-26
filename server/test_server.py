@@ -212,8 +212,6 @@ class _ServerHarnessTestCase(unittest.TestCase):
         "DRIVE_API",
         "DRIVE_UPLOAD",
         "log",
-        "USER_ACTIVE_MAX",
-        "USER_DAILY_MAX",
     )
     EXTRA_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
     RESET_SAVED_ATTRS: ClassVar[tuple[str, ...]] = ()
@@ -271,9 +269,7 @@ class _ServerHarnessTestCase(unittest.TestCase):
             S.JOBS.clear()
             S.IDENT_CACHE.clear()
             S.IDENT_NEG_CACHE.clear()
-            S.USER_JOBS.clear()
         S.IP_LIMITER.clear()
-        S.USER_ACTIVE_MAX, S.USER_DAILY_MAX = 2, 30
         for name in self.RESET_SAVED_ATTRS:
             setattr(S, name, self._saved[name])
         self.logs.clear()
@@ -1130,7 +1126,7 @@ class JobFlow(_ServerHarnessTestCase):
             self.assertNotIn(secret, everything)
         self.assertNotIn("ARQUIVO_0004", json.dumps(self.logs))  # the id is returned to the owner as result_id, but never logged
         self.assertIsNone(S.JOBS[jid]["_token"])
-        self.assertNotIn("bia", json.dumps(S.USER_JOBS))  # the user key is an HMAC, not the permissionId
+        self.assertNotIn("bia", S.JOBS[jid]["_user"])  # the user key is an HMAC, not the permissionId
 
     def test_only_accepts_token_issued_for_the_addon_with_drive_file(self):
         self.add("ARQUIVO_0001")
@@ -1190,46 +1186,16 @@ class JobFlow(_ServerHarnessTestCase):
         finally:
             S.TOKENINFO = old
 
-    def test_active_jobs_limit_per_user_does_not_affect_another_user(self):
-        self.add("ARQUIVO_0005")
-        FakeGoogle.gate = threading.Event()  # holds the first job at the download
-        ana, bia = tok("ana"), tok("bia")
-        ids = []
-        for _ in range(S.USER_ACTIVE_MAX):
-            c, r = self.submit(ana, "ARQUIVO_0005", action="flatten")  # repeatable: a replace would make the file searchable
-            self.assertEqual(c, 202)
-            ids.append((r["jobId"], ana))
-        c, _ = self.submit(ana, "ARQUIVO_0005", action="flatten")
-        self.assertEqual(c, 429)
-        c, r = self.submit(bia, "ARQUIVO_0005", action="flatten")
-        self.assertEqual(c, 202)
-        ids.append((r["jobId"], bia))
-        FakeGoogle.gate.set()
-        for jid, t in ids:
-            self.assertEqual(self.wait(jid, t, 120)["status"], "done")
-        self.assertEqual(self.submit(ana, "ARQUIVO_0005", action="flatten")[0], 202)  # freed up after finishing
-
-    def test_daily_limit_per_user(self):
-        self.add("ARQUIVO_0005")
-        S.USER_DAILY_MAX = 2
-        ana = tok("ana")
-        for _ in range(2):
-            c, r = self.submit(ana, "ARQUIVO_0005")
-            self.assertEqual(c, 202)
-            self.wait(r["jobId"], ana)
-        self.assertEqual(self.submit(ana, "ARQUIVO_0005")[0], 429)
-        self.assertEqual(self.submit(tok("bia"), "ARQUIVO_0005")[0], 202)
-
     def test_full_queue_returns_503_and_queued_jobs_finish(self):
         self.add("ARQUIVO_0005")
         FakeGoogle.gate = threading.Event()
+        ana = tok("ana")
         ids, codes = [], []
-        for i in range(S.QUEUE_MAX + 3):
-            t = tok(f"u{i}")  # one user per job: what fills the queue is the queue, not the per-user limit
-            c, r = self.submit(t, "ARQUIVO_0005", action="flatten")  # flatten is repeatable: a replace would make the file searchable
+        for _ in range(S.QUEUE_MAX + 3):
+            c, r = self.submit(ana, "ARQUIVO_0005", action="flatten")  # flatten is repeatable: a replace would make the file searchable
             codes.append(c)
             if c == 202:
-                ids.append((r["jobId"], t))
+                ids.append((r["jobId"], ana))
         self.assertIn(503, codes)
         self.assertGreaterEqual(codes.count(202), S.QUEUE_MAX)
         FakeGoogle.gate.set()
@@ -2198,20 +2164,17 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             with S.JOBS_LOCK:
                 S.JOBS.clear()
 
-    def test_post_job_429_releases_jobs_lock_before_writing_response(self):
-        ana = tok("ana_429")
-        ana_key = S.identify(ana)
-        now = time.time()
+    def test_post_job_503_queue_full_releases_jobs_lock_before_writing_response(self):
+        ana = tok("ana_503")
         orig_send = S.Handler._send
         orig_langs = S.INSTALLED_LANGS
-        orig_active_max = S.USER_ACTIVE_MAX
-        orig_daily_max = S.USER_DAILY_MAX
+        orig_queue = S.QUEUE
         stalled = threading.Event()
         release = threading.Event()
         lock_held = [None]
 
         def stalled_send(handler, code, body=b"", ctype="application/json", extra=None):
-            if code == 429:
+            if code == 503:
                 acquired = S.JOBS_LOCK.acquire(blocking=False)
                 lock_held[0] = not acquired
                 if acquired:
@@ -2222,20 +2185,11 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
 
         try:
             S.INSTALLED_LANGS = ("por", "eng")
-            S.USER_ACTIVE_MAX = 1
-            S.USER_DAILY_MAX = 30
-            with S.JOBS_LOCK:
-                S.JOBS["active_job_429"] = {
-                    "id": "active_job_429",
-                    "status": "queued",
-                    "created": now,
-                    "action": "replace",
-                    "_user": ana_key,
-                }
-                S.USER_JOBS[ana_key] = [now - 90000, now]
+            S.QUEUE = S.queue.Queue(maxsize=1)
+            S.QUEUE.put_nowait({"id": "existing_q_job"})
             S.Handler._send = stalled_send
 
-            payload = json.dumps({"fileId": "ARQUIVO_429_STALL"}).encode()
+            payload = json.dumps({"fileId": "ARQUIVO_503_STALL"}).encode()
             headers = {
                 "Authorization": "Bearer " + ana,
                 "Content-Type": "application/json",
@@ -2254,20 +2208,17 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             self.assertEqual(h_status, 200)
             self.assertTrue(h_body.get("ok"))
             self.assertLess(health_elapsed, 0.25)
-            self.assertEqual(status, 429)
+            self.assertEqual(status, 503)
             self.assertEqual(resp_headers.get("Retry-After"), "60")
-            self.assertEqual(body, {"error": "active_limit", "error_code": "active_limit", "error_details": {"active": 1, "max_active": 1}})
+            self.assertEqual(body, {"error": "queue is full, try again shortly", "error_code": "queue_full"})
             with S.JOBS_LOCK:
-                self.assertEqual(S.USER_JOBS.get(ana_key), [now])
-                self.assertEqual(list(S.JOBS.keys()), ["active_job_429"])
+                self.assertEqual(S.JOBS, {})
         finally:
             S.Handler._send = orig_send
             S.INSTALLED_LANGS = orig_langs
-            S.USER_ACTIVE_MAX = orig_active_max
-            S.USER_DAILY_MAX = orig_daily_max
+            S.QUEUE = orig_queue
             with S.JOBS_LOCK:
                 S.JOBS.clear()
-                S.USER_JOBS.clear()
 
 
 class StreamingIO(unittest.TestCase):
@@ -2916,7 +2867,6 @@ class LanguageSupport(unittest.TestCase):
 
     def setUp(self):
         S.IDENT_CACHE.clear()
-        S.USER_JOBS.clear()
         S.INSTALLED_LANGS = ["ara", "eng", "heb", "por"]
 
     def test_installed_languages_parses_tesseract_output_and_excludes_osd(self):
@@ -2933,7 +2883,7 @@ class LanguageSupport(unittest.TestCase):
         code, body = call(self.base, "GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(body["languages"], ["ara", "eng", "heb", "por"])
-        self.assertEqual(body["max_active_jobs"], S.USER_ACTIVE_MAX)
+        self.assertNotIn("max_active_jobs", body)
 
     def test_post_job_accepts_installed_custom_lang_and_rejects_uninstalled(self):
         t = tok("lang_user")
@@ -2953,7 +2903,7 @@ class LanguageSupport(unittest.TestCase):
 
 
 class StructuredErrorTests(_ServerHarnessTestCase):
-    """Tests for structured error_details, 429 quota differentiation, and privacy invariants (no external OCR binaries needed)."""
+    """Tests for structured error_details and privacy invariants (no external OCR binaries needed)."""
 
     START_WORKER = True
     EXTRA_SAVED_ATTRS = ("MAX_PAGES", "MAX_BYTES", "run")
@@ -2998,49 +2948,17 @@ class StructuredErrorTests(_ServerHarnessTestCase):
         self.assertEqual(st["error"], "too_large")
         self.assertEqual(st["error_details"], {"size_mb": 1.5, "max_mb": 1})
 
-    def test_429_distinguishes_active_limit_and_daily_limit(self):
-        S.MAX_PAGES = 60
-        S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
-        self.add("FILE_QUOTA_01")
-        ana = tok("ana")
-        FakeGoogle.gate = threading.Event()
-        ids = []
-        for _ in range(S.USER_ACTIVE_MAX):
-            c, r = self.submit(ana, "FILE_QUOTA_01")
-            self.assertEqual(c, 202)
-            ids.append(r["jobId"])
-
-        # Third concurrent job hits active_limit
-        c, r = self.submit(ana, "FILE_QUOTA_01")
-        self.assertEqual(c, 429)
-        self.assertEqual(r["error"], "active_limit")
-        self.assertEqual(r["error_details"], {"active": 2, "max_active": 2})
-
-        # Let active jobs finish, then hit daily_limit
-        FakeGoogle.gate.set()
-        for jid in ids:
-            self.wait(jid, ana)
-        S.USER_DAILY_MAX = 2
-        c, r = self.submit(ana, "FILE_QUOTA_01")
-        self.assertEqual(c, 429)
-        self.assertEqual(r["error"], "daily_limit")
-        self.assertEqual(r["error_details"], {"used": 2, "max_daily": 2})
-
     def test_structured_errors_and_logs_never_leak_pii_or_tokens(self):
         S.MAX_PAGES = 60
         S.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Encrypted:      no\nPages:          74\n", stderr="")
         self.add("SECRET_FILE_ID_999", name="Salario_Confidencial_Joao.pdf")
         t = tok("joao_silva")
-        S.USER_DAILY_MAX = 1
         c1, r1 = self.submit(t, "SECRET_FILE_ID_999")
         self.assertEqual(c1, 202)
         st = self.wait(r1["jobId"], t)
         self.assertEqual(st["error"], "too_many_pages")
-        c2, r2 = self.submit(t, "SECRET_FILE_ID_999")
-        self.assertEqual(c2, 429)
-        self.assertEqual(r2["error"], "daily_limit")
 
-        combined = json.dumps(st) + json.dumps(r2) + json.dumps(self.logs)
+        combined = json.dumps(st) + json.dumps(self.logs)
         for secret in (t, "Salario_Confidencial_Joao", "SECRET_FILE_ID_999", "perm_joao_silva", "joao_silva"):
             self.assertNotIn(secret, combined)
         self.assertIsNone(S.JOBS[r1["jobId"]]["_token"])
@@ -4097,7 +4015,7 @@ class OcrLockAndRevertLaneTests(_ServerHarnessTestCase):
         health_idle = call(self.base, "GET", "/health")[1]
         self.assertEqual((health_idle["busy"], health_idle["queued"]), (False, 0))
 
-    def test_full_ocr_queue_does_not_block_revert_and_user_active_limit_spans_lanes(self):
+    def test_full_ocr_queue_does_not_block_revert(self):
         S.ocr_pdf = self._fast_ocr
         ocr_gate = threading.Event()
         FakeGoogle.gate = ocr_gate
@@ -4105,30 +4023,22 @@ class OcrLockAndRevertLaneTests(_ServerHarnessTestCase):
         self.add("FILE_FULL_REV_01", revertable=True)
 
         # Fill OCR queue completely (OCR_WORKERS running + QUEUE_MAX queued)
+        ana = tok("full_o_single")
         ocr_jobs = []
-        for i in range(S.QUEUE_MAX + S.OCR_WORKERS + 1):
-            t = tok(f"full_o_{i}")
-            c, r = self.submit(t, "FILE_FULL_OCR_01", action="flatten")
+        for _ in range(S.QUEUE_MAX + S.OCR_WORKERS + 1):
+            c, r = self.submit(ana, "FILE_FULL_OCR_01", action="flatten")
             if c == 202:
-                ocr_jobs.append((r["jobId"], t))
+                ocr_jobs.append((r["jobId"], ana))
             else:
                 self.assertEqual(c, 503)
                 break
         else:
             self.fail("expected OCR queue to fill and return 503")
 
-        # Even with OCR queue full, a revert job is accepted and finishes immediately
-        t_rev = tok("full_rev_user")
-        c_rev, r_rev = self.submit(t_rev, "FILE_FULL_REV_01", action="revert")
+        # Even with OCR queue full, a revert job from the same user is accepted and finishes immediately
+        c_rev, r_rev = self.submit(ana, "FILE_FULL_REV_01", action="revert")
         self.assertEqual(c_rev, 202, r_rev)
-        self.assertEqual(self.wait(r_rev["jobId"], t_rev, timeout=5)["status"], "done")
-
-        # Per-user active limit still spans OCR and revert lanes
-        S.USER_ACTIVE_MAX = 1
-        t_same = ocr_jobs[0][1]
-        c_lim, r_lim = self.submit(t_same, "FILE_FULL_REV_01", action="revert")
-        self.assertEqual(c_lim, 429)
-        self.assertEqual(r_lim["error"], "active_limit")
+        self.assertEqual(self.wait(r_rev["jobId"], ana, timeout=5)["status"], "done")
 
         ocr_gate.set()
         FakeGoogle.gate = None
@@ -4487,8 +4397,8 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         finally:
             S.TOKENINFO = old
 
-    def test_batch_submit_10_items_invokes_identify_once_and_enforces_active_limit(self):
-        ana, bia = tok("ana"), tok("bia")
+    def test_batch_submit_10_items_invokes_identify_once_and_enforces_queue_max(self):
+        ana = tok("ana")
         items = [{"fileId": f"ARQUIVO_BATCH_{i:02d}", "action": "replace", "lang": "por+eng"} for i in range(10)]
         code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
         self.assertEqual(code, 200)
@@ -4497,32 +4407,13 @@ class BatchJobApiTests(_ServerHarnessTestCase):
 
         results = body["results"]
         self.assertEqual(len(results), 10)
-        self.assertEqual([r["http"] for r in results], [202, 202] + [429] * 8)
-        self.assertTrue(all(r["status"] == "queued" and r.get("jobId") for r in results[:2]))
-        self.assertTrue(all(r["status"] == "error" and "usage limit" in r["error"] for r in results[2:]))
-        self.assertEqual(S.QUEUE.qsize(), 2)
-        self.assertEqual(len(S.JOBS), 2)
-
-        # Another user is unaffected and legacy POST /jobs still works
-        c2, r2 = call(self.base, "POST", "/jobs", {"fileId": "ARQUIVO_SINGLE_01"}, token=bia)
-        self.assertEqual(c2, 202)
-        self.assertIn("jobId", r2)
-
-    def test_batch_submit_enforces_daily_limit(self):
-        S.USER_ACTIVE_MAX = 10
-        S.USER_DAILY_MAX = 3
-        S.QUEUE_MAX = 10
-        S.QUEUE = S.queue.Queue(maxsize=10)
-        ana = tok("ana")
-        items = [{"fileId": f"ARQUIVO_DAILY_{i:02d}", "action": "flatten"} for i in range(5)]
-        code, body = call(self.base, "POST", "/jobs/batch", {"items": items}, token=ana)
-        self.assertEqual(code, 200)
-        self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 429, 429])
-        self.assertEqual(S.QUEUE.qsize(), 3)
+        self.assertEqual([r["http"] for r in results], [202] * S.QUEUE_MAX + [503] * (10 - S.QUEUE_MAX))
+        self.assertTrue(all(r["status"] == "queued" and r.get("jobId") for r in results[:S.QUEUE_MAX]))
+        self.assertTrue(all(r["status"] == "error" and r["error_code"] == "queue_full" for r in results[S.QUEUE_MAX:]))
+        self.assertEqual(S.QUEUE.qsize(), S.QUEUE_MAX)
+        self.assertEqual(len(S.JOBS), S.QUEUE_MAX)
 
     def test_batch_submit_enforces_queue_max_saturation(self):
-        S.USER_ACTIVE_MAX = 10
-        S.USER_DAILY_MAX = 30
         S.QUEUE_MAX = 3
         S.QUEUE = S.queue.Queue(maxsize=3)
         ana = tok("ana")
@@ -4532,8 +4423,6 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         self.assertEqual([r["http"] for r in body["results"]], [202, 202, 202, 503, 503])
         self.assertEqual(S.QUEUE.qsize(), 3)
         self.assertEqual(len(S.JOBS), 3)
-        ana_key = S.identify(ana)
-        self.assertEqual(len(S.USER_JOBS[ana_key]), 3)  # 503 items do not consume daily quota
 
     def test_batch_submit_invalid_payloads_and_privacy(self):
         ana = tok("ana")
@@ -4594,7 +4483,6 @@ class BatchJobApiTests(_ServerHarnessTestCase):
                 self.assertEqual((c_batch, b_batch), (400, {"error": expected_err, "error_code": expected_code}))
 
         # Normalization parity: defaults, lang whitespace -> '+', psm int -> str
-        S.USER_ACTIVE_MAX = 10
         S.QUEUE_MAX = 10
         S.QUEUE = S.queue.Queue(maxsize=10)
         norm_payloads = [
@@ -4617,47 +4505,26 @@ class BatchJobApiTests(_ServerHarnessTestCase):
             self.assertEqual((j_s["lang"], j_s["psm"], j_s["action"]), expected)
             self.assertEqual((j_b["lang"], j_b["psm"], j_b["action"]), expected)
 
-    def test_single_and_batch_quota_429_and_retry_after_parity(self):
+    def test_single_and_batch_queue_full_503_and_retry_after_parity(self):
         ana = tok("ana")
-        # 1. Active limit parity (USER_ACTIVE_MAX = 2)
+        S.QUEUE_MAX = 2
+        S.QUEUE = S.queue.Queue(maxsize=2)
         for i in range(2):
-            c, _ = call(self.base, "POST", "/jobs", {"fileId": f"ARQUIVO_ACT_{i:02d}"}, token=ana)
+            c, _ = call(self.base, "POST", "/jobs", {"fileId": f"ARQUIVO_Q_{i:02d}"}, token=ana)
             self.assertEqual(c, 202)
 
-        c_s, b_s, h_s = self._call_with_headers("/jobs", {"fileId": "ARQUIVO_ACT_99"}, token=ana)
-        c_b, b_b, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_ACT_99"}]}, token=ana)
-        self.assertEqual(c_s, 429)
+        c_s, b_s, h_s = self._call_with_headers("/jobs", {"fileId": "ARQUIVO_Q_99"}, token=ana)
+        c_b, b_b, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_Q_99"}]}, token=ana)
+        self.assertEqual(c_s, 503)
         self.assertEqual(h_s.get("Retry-After"), "60")
-        self.assertEqual(b_s, {"error": "active_limit", "error_code": "active_limit", "error_details": {"active": 2, "max_active": 2}})
+        self.assertEqual(b_s, {"error": "queue is full, try again shortly", "error_code": "queue_full"})
         self.assertEqual(c_b, 200)
         self.assertEqual(b_b["results"][0], {
-            "fileId": "ARQUIVO_ACT_99",
-            "http": 429,
+            "fileId": "ARQUIVO_Q_99",
+            "http": 503,
             "status": "error",
-            "error": "usage limit reached, try again later",
-            "error_code": "active_limit",
-            "error_details": {"active": 2, "max_active": 2},
-        })
-
-        # 2. Daily limit parity (clear active jobs, cap USER_DAILY_MAX = 2)
-        with S.JOBS_LOCK:
-            for job in S.JOBS.values():
-                job["status"] = "done"
-        S.USER_DAILY_MAX = 2
-
-        c_s2, b_s2, h_s2 = self._call_with_headers("/jobs", {"fileId": "ARQUIVO_DAY_99"}, token=ana)
-        c_b2, b_b2, _ = self._call_with_headers("/jobs/batch", {"items": [{"fileId": "ARQUIVO_DAY_99"}]}, token=ana)
-        self.assertEqual(c_s2, 429)
-        self.assertEqual(h_s2.get("Retry-After"), "300")
-        self.assertEqual(b_s2, {"error": "daily_limit", "error_code": "daily_limit", "error_details": {"used": 2, "max_daily": 2}})
-        self.assertEqual(c_b2, 200)
-        self.assertEqual(b_b2["results"][0], {
-            "fileId": "ARQUIVO_DAY_99",
-            "http": 429,
-            "status": "error",
-            "error": "usage limit reached, try again later",
-            "error_code": "daily_limit",
-            "error_details": {"used": 2, "max_daily": 2},
+            "error": "queue is full, try again shortly",
+            "error_code": "queue_full",
         })
 
 
@@ -4695,20 +4562,15 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
 
     def setUp(self):
         self._orig_queue_max = S.QUEUE_MAX
-        self._orig_active_max = S.USER_ACTIVE_MAX
-        self._orig_daily_max = S.USER_DAILY_MAX
         self._orig_limiter = S.IP_LIMITER
         self._orig_installed = S.INSTALLED_LANGS
         S.INSTALLED_LANGS = ("por", "eng")
-        S.USER_ACTIVE_MAX = 10
-        S.USER_DAILY_MAX = 50
         FakeGoogle.files, FakeGoogle.uploads, FakeGoogle.gate, FakeGoogle.after_download = {}, [], None, None
         FakeGoogle.pins = []
         FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         with S.JOBS_LOCK:
             S.JOBS.clear()
-            S.USER_JOBS.clear()
             S.IDENT_CACHE.clear()
             S.IDENT_NEG_CACHE.clear()
         S.IP_LIMITER.clear()
@@ -4721,8 +4583,6 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
 
     def tearDown(self):
         S.QUEUE_MAX = self._orig_queue_max
-        S.USER_ACTIVE_MAX = self._orig_active_max
-        S.USER_DAILY_MAX = self._orig_daily_max
         S.IP_LIMITER = self._orig_limiter
         S.INSTALLED_LANGS = self._orig_installed
 
