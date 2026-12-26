@@ -6,9 +6,9 @@ Instructions and guidelines for contributors and coding agents working in `drive
 
 - `server/`: Python standard-library OCR HTTP server (`ocr_server.py`) and offline unit/integration suite (`test_server.py`).
 - `web/`: In-browser searchable-PDF module (`searchable-pdf.mjs`) and Bun test suite (`searchable-pdf.test.mjs`).
-- `deploy/`: Server provisioning (`setup.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`).
+- `deploy/`: Server provisioning (`setup.sh`), self-host setup wizard and helpers (`init-self-host.sh`, `dotenv-helpers.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`, `test_setup_wizard.sh`).
 - `addon/`: Google Workspace Apps Script source (`Code.gs`), manifest (`appsscript.json`), and offline Node unit test suite (`test_addon.js`).
-- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), and accuracy tooling (`accuracy.py`, `test_accuracy.py`).
+- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), accuracy tooling (`accuracy.py`, `test_accuracy.py`), and docs accessibility tests (`test_docs_a11y.py`).
 
 ## Architecture constraints
 
@@ -125,6 +125,7 @@ bun test web/searchable-pdf.test.mjs
 ```bash
 bash deploy/test_update.sh
 bash deploy/test_push_addon.sh
+bash deploy/test_setup_wizard.sh
 ```
 
 ### 4. Apps Script add-on tests (`addon-tests`)
@@ -135,7 +136,7 @@ node addon/test_addon.js
 
 ### 5. Python script tests (`script-tests`)
 
-Run the accuracy script test suite with the same fail-on-skip guard used in CI:
+Run the accuracy and docs accessibility script test suites with the same fail-on-skip guard used in CI:
 
 ```bash
 python3 - <<'PY'
@@ -144,7 +145,7 @@ import unittest
 
 program = unittest.main(
     module=None,
-    argv=["unittest", "scripts.test_accuracy", "-v"],
+    argv=["unittest", "scripts.test_accuracy", "scripts.test_docs_a11y", "-v"],
     exit=False,
 )
 result = program.result
@@ -156,7 +157,7 @@ PY
 For quick local runs without the fail-on-skip wrapper:
 
 ```bash
-python3 -m unittest scripts.test_accuracy -v
+python3 -m unittest scripts.test_accuracy scripts.test_docs_a11y -v
 ```
 
 ### 6. Version bump tests (`syntax-checks`)
