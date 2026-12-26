@@ -10,5 +10,6 @@ __pycache__/
 node_modules/
 # Local environment overrides and clasp project binding.
 .env
+.stitch.json
 .clasp.json
 addon/Code.js

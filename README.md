@@ -53,6 +53,22 @@ Per user: 2 active jobs and 30 jobs per 24 hours. Per file: 50 MB and **60 pages
 | `docs/` | Self-hosting setup runbook ([`docs/SETUP.md`](docs/SETUP.md)), server configuration reference ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)), development & testing guide ([`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)), and public HTML pages ([`docs/index.html`](docs/index.html), [`docs/privacy.html`](docs/privacy.html)) |
 | `LICENSE` | MIT license |
 
+## Stitch Loop Context
+
+Requires Node.js 20+ and `@google/stitch` (`npm install -g @google/stitch`). Enable Loop with `stitch enable loop`; configure the project workspace with `stitch config set workspace <workspace-id>`. The local `.stitch.json` binding is ignored by Git.
+
+The uploader accepts a JSON payload on standard input, validates it with Stitch's dry-run mode first, and sends nothing unless `--send` is specified.
+
+```bash
+cat <<'JSON' | scripts/stitch-context.sh create
+{"dataSource":"drive-ocr-addon","description":"Factual description of the selected records","data":{"records":[]}}
+JSON
+```
+
+To send after reviewing the preview, add `--send` after `create`. To refresh an existing context, use `scripts/stitch-context.sh edit <context-id> [--send]`. For local files, validate with `stitch upload file <path> --dry-run` before uploading. Do not send OCR document contents, credentials, access tokens, or personally identifying data without explicit selection and privacy review.
+
+For Drive OCR metrics, `scripts/stitch-ocr-metrics.sh` reads only the server journal over read-only SSH and sends daily aggregates, never raw events. Configure `OCR_SSH_KEY`, `OCR_SSH_HOST`, and optionally `OCR_SSH_JUMP` in the ignored `.env`. Preview with `scripts/stitch-ocr-metrics.sh`; after reviewing the payload, use `scripts/stitch-ocr-metrics.sh --send` to create or refresh one rolling 30-day context. The server retains up to 14 days of journal data, so the first context starts with that available window and grows to 30 days through daily refreshes. After the first successful context creation, install the daily 03:30 local timer with `scripts/install-stitch-ocr-metrics-timer.sh --install`. The local state contains only daily aggregates and the Stitch context ID.
+
 ## Testing and development
 
 All test suites run offline without network access or a Google account, matching the six parallel jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
