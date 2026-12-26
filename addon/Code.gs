@@ -46,6 +46,7 @@ var MAX_TITLE_LEN = 120;
 var MAX_BUTTON_TITLE_LEN = 32;
 var PDF = 'application/pdf';
 var SHORTCUT = 'application/vnd.google-apps.shortcut';
+var GOOGLE_PERMISSIONS_URL = 'https://myaccount.google.com/permissions';
 
 var I18N = {
   en: {
@@ -194,6 +195,7 @@ var I18N = {
     reauth_title: 'Re-authorization required',
     reauth_p1: 'Your Google Drive authorization for OCR for Drive has expired or is missing required permissions.',
     reauth_p2: 'Reload Google Drive and reopen OCR for Drive to refresh your session. If the issue persists, revoke and re-grant access to OCR for Drive in your Google Account third-party app permissions.',
+    btn_manage_permissions: 'Manage Google permissions',
     btn_back_to_status: 'Back to OCR status',
     ocr_lang_title: 'OCR languages',
     ocr_lang_helper: 'Choose one or more languages to recognize.',
@@ -474,6 +476,7 @@ var I18N = {
     reauth_title: 'Reautoriza\u00e7\u00e3o necess\u00e1ria',
     reauth_p1: 'Sua autoriza\u00e7\u00e3o do Google Drive para o OCR para Drive expirou ou est\u00e1 sem as permiss\u00f5es necess\u00e1rias.',
     reauth_p2: 'Recarregue o Google Drive e reabra o OCR para Drive para renovar sua sess\u00e3o. Se o problema persistir, revogue e conceda novamente o acesso nas permiss\u00f5es de aplicativos de terceiros da sua Conta Google.',
+    btn_manage_permissions: 'Gerenciar permiss\u00f5es do Google',
     btn_back_to_status: 'Voltar para o status do OCR',
     ocr_lang_title: 'Idiomas do OCR',
     ocr_lang_helper: 'Escolha um ou mais idiomas para reconhecer.',
@@ -840,6 +843,7 @@ function syncActiveJobs_(jobs, opts) {
 
   var banner = null;
   var unreachable = false;
+  var authFailed = false;
 
   if (activeIds.length > 0) {
     var token = ScriptApp.getOAuthToken();
@@ -895,6 +899,7 @@ function syncActiveJobs_(jobs, opts) {
             } else if (scode === 401) {
               banner = t_('banner_auth_expired');
               unreachable = true;
+              authFailed = true;
             } else {
               banner = t_('banner_refresh_http');
               unreachable = true;
@@ -907,6 +912,7 @@ function syncActiveJobs_(jobs, opts) {
       } else if (code === 401) {
         banner = t_('banner_auth_expired');
         unreachable = true;
+        authFailed = true;
       } else if (code === 503) {
         banner = t_('banner_server_unavailable');
         unreachable = true;
@@ -926,6 +932,7 @@ function syncActiveJobs_(jobs, opts) {
     liveStates: liveStates,
     banner: banner,
     unreachable: unreachable,
+    authFailed: authFailed,
     dirty: dirty
   };
 }
@@ -1018,6 +1025,9 @@ function buildReauthCard_() {
     .addSection(CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText(t_('reauth_p1')))
       .addWidget(CardService.newTextParagraph().setText(t_('reauth_p2')))
+      .addWidget(CardService.newTextButton().setText(t_('btn_manage_permissions'))
+        .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
+        .setOpenLink(CardService.newOpenLink().setUrl(GOOGLE_PERMISSIONS_URL)))
       .addWidget(CardService.newTextButton().setText(t_('btn_back_to_status'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh'))))
     .build();
@@ -2274,11 +2284,13 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var jobs = loadJobs_();
   var syncBanner = null;
   var syncUnreachable = false;
+  var syncAuthFailed = false;
   if (!Object.keys(startedIds).length && hasPendingJobForItems_(items, jobs, startedIds)) {
     var sync = syncActiveJobs_(jobs);
     jobs = sync.jobs;
     syncBanner = sync.banner;
     syncUnreachable = sync.unreachable;
+    syncAuthFailed = Boolean(sync.authFailed);
   }
   var activeFiles = activeFileActions_(jobs);
   var latestJobs = latestJobByFile_(jobs);
@@ -2393,10 +2405,15 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
 
   if (syncBanner) {
-    card.addSection(CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(syncBanner) + '</b>'))
-      .addWidget(CardService.newTextButton().setText(t_('btn_refresh_status'))
-        .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh'))));
+    var syncBannerSection = CardService.newCardSection()
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(syncBanner) + '</b>'));
+    if (syncAuthFailed) {
+      syncBannerSection.addWidget(CardService.newTextButton().setText(t_('btn_manage_permissions'))
+        .setOpenLink(CardService.newOpenLink().setUrl(GOOGLE_PERMISSIONS_URL)));
+    }
+    syncBannerSection.addWidget(CardService.newTextButton().setText(t_('btn_refresh_status'))
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrDriveRefresh')));
+    card.addSection(syncBannerSection);
   }
 
   if (lookupErrorCount > 0) {
@@ -2940,6 +2957,7 @@ function buildStatusCard_(notice, opts) {
   var jobs = sync.jobs;
   var liveStates = sync.liveStates;
   var banner = sync.banner;
+  var authFailed = Boolean(sync.authFailed);
   var latestJobs = latestJobByFile_(jobs);
   var activeFiles = activeFileActions_(jobs);
 
@@ -2960,9 +2978,13 @@ function buildStatusCard_(notice, opts) {
 
   if (banner) {
     var bannerSection = CardService.newCardSection()
-      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(banner) + '</b>'))
-      .addWidget(CardService.newTextButton().setText(t_('btn_refresh'))
-        .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(banner) + '</b>'));
+    if (authFailed) {
+      bannerSection.addWidget(CardService.newTextButton().setText(t_('btn_manage_permissions'))
+        .setOpenLink(CardService.newOpenLink().setUrl(GOOGLE_PERMISSIONS_URL)));
+    }
+    bannerSection.addWidget(CardService.newTextButton().setText(t_('btn_refresh'))
+      .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
     card.addSection(bannerSection);
   }
 
