@@ -144,6 +144,7 @@ TOKEN1="$(grep '^OCR_TOKEN=' "$ETC_DIR/env" | cut -d= -f2-)"
 [ "${#TOKEN1}" -eq 40 ]
 grep -Fxq 'OCR_ALLOWED_AUD=111-aaa.apps.googleusercontent.com' "$ETC_DIR/env"
 grep -Fxq 'Environment=OCR_MAX_PAGES=60' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=1' "$SYSTEMD_DIR/ocr.service"
 
 # Re-run non-interactively with updated AUD: OCR_TOKEN must stay identical and no duplicate lines
 setup_env OCR_ALLOWED_AUD="222-bbb.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null

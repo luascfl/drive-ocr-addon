@@ -5602,9 +5602,10 @@ class TestDecoupledOcrBatching(unittest.TestCase):
     """Verifies _ocr_pages_to_text_pdfs decouples Tesseract batching from contiguous pdftoppm runs."""
 
     def _run_batching_scenario(self, page_nums, batch_size=8):
+        lock = threading.Lock()
         calls = []
-        list_contents = []
-        timeouts = []
+        list_contents = {}
+        timeouts = {}
         progress = []
         rendered_ranges = []
         orig_run = S.run
@@ -5612,23 +5613,27 @@ class TestDecoupledOcrBatching(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work:
             def fake_run(cmd, env=None, timeout=None):
-                calls.append((list(cmd), env))
+                with lock:
+                    calls.append((list(cmd), env))
                 if cmd[0] == "pdftoppm":
                     start = int(cmd[cmd.index("-f") + 1])
                     end = int(cmd[cmd.index("-l") + 1])
-                    rendered_ranges.append((start, end))
+                    with lock:
+                        rendered_ranges.append((start, end))
                     base = cmd[-1]
                     for n in range(start, end + 1):
                         with open(f"{base}-{n:02d}.pgm", "wb") as fh:
                             fh.write(b"P5\n1 1\n255\n\x00")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if cmd[0] == "tesseract":
-                    timeouts.append(timeout)
                     list_path = cmd[1]
                     out_base = cmd[2]
+                    batch_idx = int(os.path.basename(out_base)[1:])
                     with open(list_path) as fh:
                         entries = [line.strip() for line in fh if line.strip()]
-                    list_contents.append(entries)
+                    with lock:
+                        timeouts[batch_idx] = timeout
+                        list_contents[batch_idx] = entries
                     page_ids = []
                     for entry in entries:
                         m = re.search(r"-(\d+)\.pgm$", entry)
@@ -5710,7 +5715,7 @@ class TestDecoupledOcrBatching(unittest.TestCase):
                 for start, end in res["rendered_ranges"]:
                     rendered_pages.extend(range(start, end + 1))
                 sorted_pages = sorted(pages)
-                self.assertEqual(rendered_pages, sorted_pages)
+                self.assertEqual(sorted(rendered_pages), sorted_pages)
 
                 # Verify ascending page order in listfiles, exact page_map indices, and extracted text
                 for batch_idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size)):
@@ -5774,6 +5779,350 @@ class TestDecoupledOcrBatching(unittest.TestCase):
             finally:
                 S.run = orig_run
                 S.OCR_BATCH_SIZE = orig_batch
+
+
+class TestParallelOcrBatches(unittest.TestCase):
+    """Verifies bounded parallel batch execution, deterministic ordering, and failure cleanup."""
+
+    def test_parse_ocr_parallel_batches_bounds_and_defaults(self):
+        # Single-core hosts always default and cap to 1
+        self.assertEqual(S._parse_ocr_parallel_batches(None, cpu_count=1), 1)
+        self.assertEqual(S._parse_ocr_parallel_batches("", cpu_count=1), 1)
+        self.assertEqual(S._parse_ocr_parallel_batches("4", cpu_count=1), 1)
+        self.assertEqual(S._parse_ocr_parallel_batches("invalid", cpu_count=1), 1)
+
+        # Multi-core hosts default to min(OCR_PARALLEL_BATCHES_MAX, cpu_count) and clamp configured values
+        self.assertEqual(S._parse_ocr_parallel_batches(None, cpu_count=2), 2)
+        self.assertEqual(S._parse_ocr_parallel_batches(None, cpu_count=8), S.OCR_PARALLEL_BATCHES_MAX)
+        self.assertEqual(S._parse_ocr_parallel_batches("1", cpu_count=4), 1)
+        self.assertEqual(S._parse_ocr_parallel_batches("2", cpu_count=4), 2)
+        self.assertEqual(S._parse_ocr_parallel_batches("0", cpu_count=4), S.OCR_PARALLEL_BATCHES_MIN)
+        self.assertEqual(S._parse_ocr_parallel_batches("-3", cpu_count=4), S.OCR_PARALLEL_BATCHES_MIN)
+        self.assertEqual(S._parse_ocr_parallel_batches("99", cpu_count=2), 2)
+        self.assertEqual(S._parse_ocr_parallel_batches("99", cpu_count=8), S.OCR_PARALLEL_BATCHES_MAX)
+        self.assertEqual(S._parse_ocr_parallel_batches("invalid", cpu_count=3), 3)
+
+    def test_parallel_batches_execute_concurrently_and_preserve_order_when_out_of_order(self):
+        state_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        tess_envs = []
+        completion_order = []
+        progress = []
+        # Barrier proves two tesseract batches overlap concurrently; serial execution deadlocks/fails here.
+        concurrency_barrier = threading.Barrier(2, timeout=5.0)
+        batch1_done = threading.Event()
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                nonlocal in_flight, max_in_flight
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    list_path = cmd[1]
+                    out_base = cmd[2]
+                    batch_idx = int(os.path.basename(out_base)[1:])
+                    with open(list_path) as fh:
+                        entries = [line.strip() for line in fh if line.strip()]
+                    page_ids = [int(re.search(r"-(\d+)\.pgm$", entry).group(1)) for entry in entries]
+                    with state_lock:
+                        tess_envs.append(env)
+                        in_flight += 1
+                        max_in_flight = max(max_in_flight, in_flight)
+                    try:
+                        if batch_idx in (0, 1):
+                            concurrency_barrier.wait()
+                        if batch_idx == 0:
+                            # Force batch 0 to finish AFTER batch 1 to verify out-of-order reassembly.
+                            self.assertTrue(batch1_done.wait(timeout=5.0))
+                        with open(out_base + ".pdf", "wb") as fh:
+                            fh.write(",".join(map(str, page_ids)).encode())
+                        with state_lock:
+                            completion_order.append(batch_idx)
+                        if batch_idx == 1:
+                            batch1_done.set()
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    finally:
+                        with state_lock:
+                            in_flight -= 1
+                if cmd[0] == "pdftotext":
+                    with open(cmd[1], "rb") as fh:
+                        ids = fh.read().decode().split(",")
+                    return subprocess.CompletedProcess(cmd, 0, "".join(f"page-{pid}\x0c" for pid in ids), "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 4),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+            ):
+                parts, page_map, per_page, done_pages = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf",
+                    work,
+                    list(range(1, 13)),
+                    "eng",
+                    300,
+                    "3",
+                    True,
+                    {"OMP_THREAD_LIMIT": "1"},
+                    "c",
+                    on_progress=lambda **kw: progress.append(kw),
+                    done_offset=0,
+                    total_pages=12,
+                )
+                extracted = S._extract_batch_page_texts(page_map)
+                leftovers = [f for f in os.listdir(work) if f.endswith(".pgm") or f.endswith(".txt")]
+
+        self.assertGreaterEqual(max_in_flight, 2, "expected concurrent execution across >= 2 batches")
+        self.assertLess(completion_order.index(1), completion_order.index(0))
+        self.assertEqual([os.path.basename(p) for p in parts], ["c0000.pdf", "c0001.pdf", "c0002.pdf"])
+        self.assertEqual(len(per_page), 3)
+        self.assertEqual(done_pages, 12)
+        self.assertEqual(leftovers, [])
+        self.assertEqual(len(tess_envs), 3)
+        self.assertTrue(all(e and e.get("OMP_THREAD_LIMIT") == "1" for e in tess_envs))
+        for page_num in range(1, 13):
+            expected_batch = (page_num - 1) // 4
+            expected_offset = ((page_num - 1) % 4) + 1
+            self.assertEqual(page_map[page_num], (parts[expected_batch], expected_offset))
+            self.assertEqual(extracted[page_num], f"page-{page_num}")
+        # Progress updates must be strictly monotonically increasing and reach total_pages.
+        done_seq = [ev["pages_done"] for ev in progress]
+        self.assertEqual(done_seq, [4, 8, 12])
+
+    def test_sequential_path_avoids_thread_pool_overhead(self):
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    with open(cmd[2] + ".pdf", "wb") as fh:
+                        fh.write(b"%PDF-1.4\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            # 1) OCR_PARALLEL_BATCHES=1 with multiple batches must not instantiate ThreadPoolExecutor
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 2),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 1),
+                mock.patch.object(
+                    S.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be used when OCR_PARALLEL_BATCHES=1"),
+                ),
+            ):
+                parts, page_map, per_page, done_pages = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf", work, [1, 2, 3, 4], "eng", 300, "3", True, {"OMP_THREAD_LIMIT": "1"}, "s",
+                )
+            self.assertEqual(len(parts), 2)
+            self.assertEqual(len(page_map), 4)
+            self.assertEqual(len(per_page), 2)
+            self.assertEqual(done_pages, 4)
+
+            # 2) OCR_PARALLEL_BATCHES=2 with only one batch must also bypass ThreadPoolExecutor
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 8),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+                mock.patch.object(
+                    S.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be used for a single batch"),
+                ),
+            ):
+                parts_one, _, _, done_one = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf", work, [1, 2, 3], "eng", 300, "3", True, {"OMP_THREAD_LIMIT": "1"}, "o",
+                )
+            self.assertEqual(len(parts_one), 1)
+            self.assertEqual(done_one, 3)
+
+    def test_parallel_batch_failure_cancels_pending_and_cleans_up_temp_files(self):
+        lock = threading.Lock()
+        started_batches = []
+        both_started = threading.Barrier(2, timeout=5.0)
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    out_base = cmd[2]
+                    batch_idx = int(os.path.basename(out_base)[1:])
+                    with lock:
+                        started_batches.append(batch_idx)
+                    if batch_idx in (0, 1):
+                        both_started.wait()
+                    if batch_idx == 0:
+                        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+                    time.sleep(0.05)
+                    with open(out_base + ".pdf", "wb") as fh:
+                        fh.write(b"%PDF-1.4\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 2),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "tesseract failed"):
+                    S._ocr_pages_to_text_pdfs(
+                        "/fake/input.pdf",
+                        work,
+                        list(range(1, 9)),  # 4 batches of 2 pages
+                        "eng",
+                        300,
+                        "3",
+                        True,
+                        {"OMP_THREAD_LIMIT": "1"},
+                        "f",
+                    )
+            leftovers = [f for f in os.listdir(work) if f.endswith(".pgm") or f.endswith(".txt")]
+
+        self.assertEqual(leftovers, [])
+        self.assertLess(len(started_batches), 4, "pending batches should be cancelled after a batch failure")
+
+    def test_parallel_batch_timeout_cleans_up_partial_pgms_and_surfaces_ocr_timeout(self):
+        lock = threading.Lock()
+        started_batches = []
+        both_started = threading.Barrier(2, timeout=5.0)
+
+        with tempfile.TemporaryDirectory() as work:
+            src = os.path.join(work, "in.pdf")
+            with open(src, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+
+            class Res:
+                def __init__(self, stdout="", returncode=0):
+                    self.returncode = returncode
+                    self.stdout = stdout
+
+            box_stdout = "".join(
+                f"Page {n} size: 612 x 792 pts\nPage {n} rot: 0\n"
+                f"Page {n} MediaBox: 0 0 612 792\nPage {n} CropBox: 0 0 612 792\n"
+                for n in range(1, 9)
+            )
+
+            def fake_run(cmd, env=None, timeout=None):
+                exe = cmd[0]
+                if exe == "pdfinfo":
+                    if "-box" in cmd:
+                        return Res(box_stdout)
+                    return Res("Pages:          8\nEncrypted:      no\n")
+                if exe == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    batch_idx = int(os.path.basename(base).split("_")[0][2:])
+                    with lock:
+                        started_batches.append(batch_idx)
+                    # Always write a partial PGM before timing out to verify cleanup
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    if batch_idx in (0, 1):
+                        both_started.wait()
+                    if batch_idx == 1:
+                        raise subprocess.TimeoutExpired(cmd, timeout or 1)
+                    time.sleep(0.05)
+                    return Res()
+                if exe == "tesseract":
+                    with open(cmd[2] + ".pdf", "wb") as fh:
+                        fh.write(b"%PDF-1.4\n")
+                    return Res()
+                return Res()
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "pages_with_text", return_value=set()),
+                mock.patch.object(S, "overlay_safe", return_value=True),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 2),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+            ):
+                with self.assertRaises(S.PdfRejected) as ctx:
+                    S.ocr_pdf(src, work, "eng", 300, action="replace")
+            leftovers = [f for f in os.listdir(work) if f.endswith(".pgm") or f.endswith(".txt")]
+
+        self.assertEqual(ctx.exception.code, "ocr_timeout")
+        self.assertEqual(leftovers, [])
+        self.assertLess(len(started_batches), 4, "pending batches should be cancelled after timeout")
+
+    def test_real_multipage_pdf_parallel_preserves_page_order_and_text_alignment(self):
+        # Build a 16-page synthetic scanned PDF (4 batches of 4 pages) with unique markers per page.
+        markers = [f"Chapter {idx}" for idx in range(1, 17)]
+        with tempfile.TemporaryDirectory() as tmp:
+            page_pdfs = []
+            for idx, marker in enumerate(markers, 1):
+                p_pdf = os.path.join(tmp, f"p{idx:02d}.pdf")
+                subprocess.run(
+                    [
+                        "convert", "-size", "700x300", "xc:white",
+                        "-font", "DejaVu-Sans", "-pointsize", "42", "-fill", "black",
+                        "-gravity", "Center", "-annotate", "+0+0", f"{marker}\nhello world",
+                        "-units", "PixelsPerInch", "-density", "150", p_pdf,
+                    ],
+                    check=True,
+                )
+                page_pdfs.append(p_pdf)
+            src = os.path.join(tmp, "doc16.pdf")
+            subprocess.run(["qpdf", "--empty", "--pages", *page_pdfs, "--", src], check=True)
+
+            work_serial = os.path.join(tmp, "w1")
+            work_parallel = os.path.join(tmp, "w2")
+            os.makedirs(work_serial)
+            os.makedirs(work_parallel)
+
+            with (
+                mock.patch.object(S, "OCR_BATCH_SIZE", 4),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 1),
+            ):
+                t0 = time.monotonic()
+                out1, pages1, _, mode1, skipped1 = S.ocr_pdf(src, work_serial, "eng", 150, action="replace")
+                serial_s = time.monotonic() - t0
+
+            with (
+                mock.patch.object(S, "OCR_BATCH_SIZE", 4),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+            ):
+                t1 = time.monotonic()
+                out2, pages2, _, mode2, skipped2 = S.ocr_pdf(src, work_parallel, "eng", 150, action="replace")
+                parallel_s = time.monotonic() - t1
+
+            self.assertEqual((pages1, mode1, skipped1), (16, "overlay", 0))
+            self.assertEqual((pages2, mode2, skipped2), (16, "overlay", 0))
+
+            texts1 = S.extract_page_texts(out1, 16)
+            texts2 = S.extract_page_texts(out2, 16)
+            for idx, marker in enumerate(markers, 1):
+                self.assertIn(marker, texts1[idx])
+                self.assertIn(marker, texts2[idx])
+                self.assertEqual(texts1[idx], texts2[idx])
+
+            if (os.cpu_count() or 1) >= 2:
+                self.assertLess(
+                    parallel_s,
+                    serial_s,
+                    f"expected OCR_PARALLEL_BATCHES=2 ({parallel_s:.2f}s) < OCR_PARALLEL_BATCHES=1 ({serial_s:.2f}s)",
+                )
 
 
 if __name__ == "__main__":

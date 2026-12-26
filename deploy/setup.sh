@@ -9,6 +9,7 @@
 #                       instance metadata). Caddy gets a Let's Encrypt certificate for it on the first request.
 #   OCR_MAX_PAGES       page limit per file (default 60; the smallest Always Free VM does about 15 s per page;
 #                       running server/ocr_server.py directly defaults to 100)
+#   OCR_PARALLEL_BATCHES  concurrent OCR batches per PDF (default 1 for 1 GB RAM VMs; raise on multi-core hosts)
 #   OCR_USER_ACTIVE_MAX, OCR_USER_DAILY_MAX, OCR_QUEUE_MAX   usage limits (defaults 2, 30, 5)
 #   SETUP_SKIP_SYSTEMD=1  install files and packages only (used to test inside a container)
 #   SETUP_SKIP_CADDY=1    do not install or configure Caddy (you bring your own HTTPS proxy)
@@ -134,6 +135,7 @@ After=network.target
 EnvironmentFile=$OCR_ENV_FILE
 Environment=OCR_PORT=8080
 Environment=OCR_MAX_PAGES=${OCR_MAX_PAGES:-60}
+Environment=OCR_PARALLEL_BATCHES=${OCR_PARALLEL_BATCHES:-1}
 Environment=OCR_QUEUE_MAX=${OCR_QUEUE_MAX:-5}
 Environment=OCR_USER_ACTIVE_MAX=${OCR_USER_ACTIVE_MAX:-2}
 Environment=OCR_USER_DAILY_MAX=${OCR_USER_DAILY_MAX:-30}
