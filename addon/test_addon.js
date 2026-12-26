@@ -19,11 +19,15 @@ function createHarness(options) {
     driveGetCalls: 0,
     fetchAllCalls: 0,
     fetchAllBatchSizes: [],
+    fetchAllRequests: [],
     fetchCalls,
     tokenCalls: 0,
     propGets: 0,
+    propGetKeys: [],
     propSets: 0,
     propSetKeys: [],
+    cacheGets: 0,
+    cacheGetKeys: [],
   };
   let nowMs = opts.nowMs || 1700000000000;
   let jobCounter = 0;
@@ -197,6 +201,7 @@ function createHarness(options) {
       return {
         getProperty(k) {
           stats.propGets++;
+          stats.propGetKeys.push(k);
           return Object.prototype.hasOwnProperty.call(propsStore, k) ? propsStore[k] : null;
         },
         setProperty(k, v) {
@@ -229,7 +234,11 @@ function createHarness(options) {
   const CacheService = {
     getScriptCache() {
       return {
-        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        get(k) {
+          stats.cacheGets++;
+          stats.cacheGetKeys.push(k);
+          return scriptCache.has(k) ? scriptCache.get(k) : null;
+        },
         put(k, v) { scriptCache.set(k, String(v)); },
         remove(k) {
           if (opts.cacheRemoveThrows) throw new Error('cache unavailable');
@@ -244,6 +253,12 @@ function createHarness(options) {
       const list = reqs || [];
       stats.fetchAllCalls++;
       stats.fetchAllBatchSizes.push(list.length);
+      list.forEach((req) => { stats.fetchAllRequests.push(req); });
+      if (opts.onFetchAll) {
+        const res = opts.onFetchAll(list);
+        if (res instanceof Error) throw res;
+        return res;
+      }
       return list.map((req) => {
         if (opts.onDriveFetch) {
           const res = opts.onDriveFetch(req);
@@ -358,6 +373,7 @@ function createHarness(options) {
     Error,
     encodeURIComponent,
   };
+  if ('Intl' in opts) sandbox.Intl = opts.Intl;
   vm.createContext(sandbox);
   const codeSource = opts.ocrUrl ? CODE_SOURCE.replace('__OCR_URL__', opts.ocrUrl) : CODE_SOURCE;
   vm.runInContext(codeSource, sandbox, { filename: 'Code.gs' });
@@ -441,10 +457,10 @@ test('Single PDF renders 4 sections + fixed footer, filled Start OCR (1), langua
   assert.equal(advanced.numUncollapsibleWidgets, 0);
   const helper = advanced.widgets.find((w) => w.type === 'TextParagraph');
   assert.ok(helper);
-  assert.match(helper.text, /grayscale copy/i);
-  assert.match(helper.text, /compare against existing OCR/i);
+  assert.match(helper.text, /separate searchable copy/i);
+  assert.doesNotMatch(helper.text, /300 DPI|grayscale copy/i);
   const flattenBtn = advanced.widgets.find((w) => w.type === 'TextButton');
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (1)');
+  assert.equal(flattenBtn.text, 'Create searchable copy (1)');
   assert.equal(flattenBtn.style, 'TEXT');
   assert.equal(flattenBtn.action.functionName, 'onOcrFlatten');
 
@@ -879,6 +895,7 @@ test('Canary HTML strings are single-escaped across all TextParagraph and Decora
     action: 'replace',
     t: h.ctx.Date.now(),
   });
+  h.ctx.resetStorageCaches_();
   h.ctx.onDriveItemsSelected({
     drive: {
       selectedItems: [
@@ -1033,7 +1050,7 @@ test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert req
   assert.equal(batchItems.length, 1);
   assert.equal(batchItems[0].fileId, 'f_rev');
   assert.equal(batchItems[0].action, 'revert');
-  assert.equal(res.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
+  assert.equal(res.notification.text, 'Started revert for 1 PDF. 2 skipped.');
 });
 
 test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 PDFs can run at once', () => {
@@ -1397,8 +1414,8 @@ test('Action-aware active labels distinguish replace, revert, and non-blocking f
   const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows[0].bottomLabel, 'OCR in progress');
   assert.equal(rows[1].bottomLabel, 'Revert in progress');
-  assert.equal(rows[2].bottomLabel, 'Ready - Flatten copy in progress');
-  assert.equal(rows[3].bottomLabel, 'OCR done - Flatten copy in progress');
+  assert.equal(rows[2].bottomLabel, 'Ready - Searchable copy in progress');
+  assert.equal(rows[3].bottomLabel, 'OCR done - Searchable copy in progress');
 
   const actions = card.sections[2].widgets;
   const startBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
@@ -1412,7 +1429,7 @@ test('Action-aware active labels distinguish replace, revert, and non-blocking f
   assert.equal(startRes.notification.text, 'Started OCR for 1 PDF.');
 
   const revertRes = h.ctx.onOcrRevert({ drive: { selectedItems: [pdfItem('f_flat_rev', 'AlreadyOcr.pdf', true)] } });
-  assert.equal(revertRes.notification.text, 'Started Revert for 1 PDF.');
+  assert.equal(revertRes.notification.text, 'Started revert for 1 PDF.');
 });
 
 test('Combined reconciled card matches approved layout: done revertible, red failed note, non-blocking flatten', () => {
@@ -1463,7 +1480,7 @@ test('Combined reconciled card matches approved layout: done revertible, red fai
   const rows = summary.widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'Last OCR failed: Invalid PDF');
-  assert.equal(rows[2].bottomLabel, 'Ready - Flatten copy in progress');
+  assert.equal(rows[2].bottomLabel, 'Ready - Searchable copy in progress');
 
   const actions = card.sections[2].widgets;
   const startBtn = actions.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
@@ -1591,7 +1608,7 @@ test('Recent jobs Open and recovery buttons include distinct PDF names and prese
   assert.equal(buttons[2].action.functionName, 'onOcrRecover');
   assert.equal(buttons[2].action.parameters.title, 'Scan_04.pdf');
 
-  assert.equal(buttons[3].text, 'Flatten and re-OCR ' + expectedShortLongTitle);
+  assert.equal(buttons[3].text, 'Create searchable copy of ' + expectedShortLongTitle);
   assert.equal(buttons[3].style, 'FILLED');
   assert.equal(buttons[3].action.functionName, 'onOcrRecover');
   assert.equal(buttons[3].action.parameters.title, longTitle);
@@ -1675,7 +1692,7 @@ test('Failed recent jobs render recovery buttons with expected action parameters
 
   // Recent jobs are rendered newest-first
   const flattenBtn = buttons[0];
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR Searchable.pdf');
+  assert.equal(flattenBtn.text, 'Create searchable copy of Searchable.pdf');
   assert.equal(flattenBtn.style, 'FILLED');
   assert.equal(flattenBtn.action.functionName, 'onOcrRecover');
   assert.deepEqual(Object.assign({}, flattenBtn.action.parameters), {
@@ -1957,7 +1974,7 @@ test('Duplicate flatten is blocked while active, syncs before flatten, and unloc
   const sel = [pdfItem('f_flat', 'Draft.pdf', true)];
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   const row = card.sections[0].widgets.find((w) => w.type === 'DecoratedText');
-  assert.equal(row.bottomLabel, 'Ready - Flatten copy in progress');
+  assert.equal(row.bottomLabel, 'Ready - Searchable copy in progress');
   assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined, 'Advanced options should be hidden when toFlatten is 0');
 
   // Clicking flatten while still active syncs /jobs/status and skips duplicate dispatch
@@ -1975,10 +1992,11 @@ test('Duplicate flatten is blocked while active, syncs before flatten, and unloc
   assert.ok(callUrls[0].endsWith('/jobs/status'), 'expected /jobs/status sync before /jobs/batch');
   assert.ok(callUrls[1].endsWith('/jobs/batch'), 'expected /jobs/batch after reconciliation');
   assert.equal(JSON.parse(h.fetchCalls[1].params.payload).items[0].action, 'flatten');
-  assert.equal(startedRes.notification.text, 'Started Flatten for 1 PDF.');
+  assert.equal(startedRes.notification.text, 'Started searchable copy for 1 PDF.');
 
   // Pending permission queue for flatten must also skip a file that already has an active flatten job
   h.propsStore.OCR_PENDING = JSON.stringify({ ids: ['f_flat'], action: 'flatten', lang: 'por+eng', t: h.ctx.Date.now() });
+  h.ctx.resetStorageCaches_();
   h.fetchCalls.length = 0;
   const contRes = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
   const contBatchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
@@ -2029,19 +2047,19 @@ test('toFlatten count gates Advanced options and excludes active-flatten, active
 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
   const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
-  assert.equal(rows[3].bottomLabel, 'Ready - Flatten copy in progress');
-  assert.equal(rows[5].bottomLabel, 'Needs permission - Flatten copy in progress');
+  assert.equal(rows[3].bottomLabel, 'Ready - Searchable copy in progress');
+  assert.equal(rows[5].bottomLabel, 'Needs permission - Searchable copy in progress');
 
   const advanced = card.sections.find((s) => s.header === 'Advanced options');
   assert.ok(advanced, 'expected Advanced options when toFlatten > 0');
   const flattenBtn = advanced.widgets.find((w) => w.type === 'TextButton');
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (3)');
+  assert.equal(flattenBtn.text, 'Create searchable copy (3)');
 
   // When f_locked is already queued for permission, toFlatten excludes it
   const queuedCard = h.ctx.buildDriveCard_(sel, [], {}, ['f_locked'], 'flatten');
   const queuedAdv = queuedCard.sections.find((s) => s.header === 'Advanced options');
   assert.ok(queuedAdv);
-  assert.equal(queuedAdv.widgets.find((w) => w.type === 'TextButton').text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(queuedAdv.widgets.find((w) => w.type === 'TextButton').text, 'Create searchable copy (2)');
 });
 
 test('OCR language section renders above Primary Actions only for Start OCR or promoted flatten, moves into Advanced options for revertible-only, and hides when both are zero', () => {
@@ -2220,8 +2238,9 @@ test('Expired jobs with fileId render explanatory text, Open Drive link, and Ret
   paragraphs.forEach((p) => {
     assert.doesNotMatch(p.text, /<font/i);
     assert.match(p.text, /Expired/);
-    assert.match(p.text, /1 hour or a server restart/i);
-    assert.match(p.text, /Drive may already be updated/i);
+    assert.match(p.text, /Status details are no longer available/i);
+    assert.match(p.text, /Check your file in Drive or click Retry/i);
+    assert.doesNotMatch(p.text, /1 hour or a server restart/i);
   });
   assert.match(paragraphs[0].text, /A &amp; B &lt;Scan&gt;\.pdf/);
   assert.match(paragraphs[0].text, /Expired \u00b7 5 min ago/);
@@ -2309,7 +2328,7 @@ test('Active jobs section shows manual-refresh cue, queued action labels, and no
   assert.equal(texts[1], '<b>Book.pdf</b><br>OCR page 3 of 12 (25%) \u00b7 45 s');
   assert.doesNotMatch(texts[1], /Stage: Running OCR/);
   assert.equal(texts[2], '<b>Scan_3.pdf</b><br>Queued \u00b7 Revert \u00b7 position 3 \u00b7 4 s');
-  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Flatten \u00b7 position 2 \u00b7 1 min 5 s');
+  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Searchable copy \u00b7 position 2 \u00b7 1 min 5 s');
   assert.equal(texts[4], '<b>Scan_1.pdf</b><br>Queued \u00b7 OCR \u00b7 position 1 \u00b7 12 s');
   assert.match(texts[5], /Status updates when you click Refresh/i);
 
@@ -2357,7 +2376,7 @@ test('Recent jobs display relative completion timestamps for done, error, and ex
   });
   assert.equal(
     expWithoutTime,
-    '<b>Old.pdf</b><br>Expired<br>Server status expired after 1 hour or a server restart. The file in Drive may already be updated.'
+    '<b>Old.pdf</b><br>Expired<br>Status details are no longer available. Check your file in Drive or click Retry if it was not updated.'
   );
 });
 
@@ -2571,10 +2590,13 @@ test('Total failure on non-active_limit errors updates Drive card with persisten
   const res = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'Scan.pdf', true)] } });
   assert.equal(res.navigation.op, 'updateCard');
   assert.equal(res.navigation.card.header.title, 'OCR for Drive');
-  assert.match(res.navigation.card.sections[0].widgets[0].text, /1 PDF could not be started: Daily job limit reached \(50 of 50 used in the last 24 hours\)\. Try again tomorrow\./);
+  assert.match(
+    res.navigation.card.sections[0].widgets[0].text,
+    /1 PDF could not be started: Daily job limit reached \(50 of 50 used in the last 24 hours\)\. Slots free up as older jobs pass 24 hours; try again later\./
+  );
   assert.equal(
     res.notification.text,
-    '1 failed (Daily job limit reached (50 of 50 used in the last 24 hours). Try again tomorrow).'
+    '1 failed (Daily job limit reached (50 of 50 used in the last 24 hours). Slots free up as older jobs pass 24 hours; try again later).'
   );
   assert.ok(!res.notification.text.includes('.).'));
 });
@@ -2655,7 +2677,7 @@ test('Unselected recovery grant auto-starts on homepage, keeps denied recovery i
   assert.equal(batchItems[0].action, 'flatten');
   assert.equal(h.propsStore.OCR_PENDING, undefined);
   assert.ok(
-    cards[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && w.text.includes('Flatten started: Home_Recovery.pdf'))
+    cards[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && w.text.includes('Searchable copy started: Home_Recovery.pdf'))
   );
 
   // 2. Denied recovery (HTTP 404) stays queued with clear notice and retries on onOcrContinue
@@ -2748,9 +2770,10 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
 
   // User grants access to sel_1 -> onHomepage verifies and auto-starts sel_1 while preserving sel_2 without querying sel_2
   const homeAfterFirst = h.ctx.onHomepage();
-  const driveLookupsAfterFirst = h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  const driveLookupsAfterFirst = h.stats.fetchAllRequests.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
   assert.equal(driveLookupsAfterFirst.length, 1, 'should only query Drive v3 for promoted sel_1');
   assert.ok(driveLookupsAfterFirst[0].url.includes('/sel_1?'));
+  assert.equal(h.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length, 0);
   const postBatches1 = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
   assert.equal(postBatches1.length, 1);
   assert.equal(JSON.parse(postBatches1[0].params.payload).items[0].fileId, 'sel_1');
@@ -2806,9 +2829,10 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
   assert.deepEqual(deniedCont1.requestedFileScopes, ['den_1']);
 
   const homeDenied = hDenied.ctx.onHomepage();
-  const driveLookupsDenied = hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
+  const driveLookupsDenied = hDenied.stats.fetchAllRequests.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
   assert.equal(driveLookupsDenied.length, 1, 'should only query Drive v3 for promoted den_1');
   assert.ok(driveLookupsDenied[0].url.includes('/den_1?'));
+  assert.equal(hDenied.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/')).length, 0);
   assert.ok(
     homeDenied[0].sections[0].widgets.some((w) => w.type === 'TextParagraph' && /not granted yet/i.test(w.text)),
     'expected denied-grant retry guidance on homepage'
@@ -2835,7 +2859,8 @@ test('Homepage onOcrContinue preserves selection queue, promotes next PDF, auto-
     drive: { selectedItems: [pdfItem('sel_r1', 'Reselected.pdf', false)] },
   });
   const reselDriveCalls = hResel.fetchCalls.filter((c) => c.url.includes('googleapis.com/drive/v3/files/'));
-  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger Drive v3 lookup');
+  assert.equal(reselDriveCalls.length, 0, 'reselected promoted PDF should not trigger serial Drive v3 lookup');
+  assert.equal(hResel.stats.fetchAllCalls, 0, 'reselected promoted PDF should not trigger batched Drive v3 lookup');
   assert.equal(JSON.parse(hResel.propsStore.OCR_PENDING).entries[0].id, 'sel_r1');
 });
 
@@ -3056,8 +3081,9 @@ test('Expired jobs with fileId render explanatory text, Open Drive link, and Ret
   paragraphs.forEach((p) => {
     assert.doesNotMatch(p.text, /<font/i);
     assert.match(p.text, /Expired/);
-    assert.match(p.text, /1 hour or a server restart/i);
-    assert.match(p.text, /Drive may already be updated/i);
+    assert.match(p.text, /Status details are no longer available/i);
+    assert.match(p.text, /Check your file in Drive or click Retry/i);
+    assert.doesNotMatch(p.text, /1 hour or a server restart/i);
   });
   assert.match(paragraphs[0].text, /A &amp; B &lt;Scan&gt;\.pdf/);
   assert.match(paragraphs[0].text, /Expired \u00b7 5 min ago/);
@@ -3145,7 +3171,7 @@ test('Active jobs section shows manual-refresh cue, queued action labels, and no
   assert.equal(texts[1], '<b>Book.pdf</b><br>OCR page 3 of 12 (25%) \u00b7 45 s');
   assert.doesNotMatch(texts[1], /Stage: Running OCR/);
   assert.equal(texts[2], '<b>Scan_3.pdf</b><br>Queued \u00b7 Revert \u00b7 position 3 \u00b7 4 s');
-  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Flatten \u00b7 position 2 \u00b7 1 min 5 s');
+  assert.equal(texts[3], '<b>Scan_2.pdf</b><br>Queued \u00b7 Searchable copy \u00b7 position 2 \u00b7 1 min 5 s');
   assert.equal(texts[4], '<b>Scan_1.pdf</b><br>Queued \u00b7 OCR \u00b7 position 1 \u00b7 12 s');
   assert.match(texts[5], /Status updates when you click Refresh/i);
 
@@ -3193,7 +3219,7 @@ test('Recent jobs display relative completion timestamps for done, error, and ex
   });
   assert.equal(
     expWithoutTime,
-    '<b>Old.pdf</b><br>Expired<br>Server status expired after 1 hour or a server restart. The file in Drive may already be updated.'
+    '<b>Old.pdf</b><br>Expired<br>Status details are no longer available. Check your file in Drive or click Retry if it was not updated.'
   );
 });
 
@@ -3320,7 +3346,7 @@ test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips
   assert.equal(resp.requestedFileScopes, undefined);
   assert.equal(propsStore.OCR_PENDING, undefined);
   assert.equal(JSON.parse(propsStore.OCR_JOBS).length, 1);
-  assert.equal(resp.notification.text, 'Started Revert for 1 PDF. 2 skipped.');
+  assert.equal(resp.notification.text, 'Started revert for 1 PDF. 2 skipped.');
 });
 
 test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS once', () => {
@@ -3801,15 +3827,19 @@ test('pending handlers preserve already-accepted jobs and clear OCR_PENDING on H
 });
 test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-starts onDriveItemsSelected and onHomepage', () => {
   const { ctx, stats, propsStore } = createHarness({
-    onFetch(url, params) {
+    onDriveFetch(req) {
+      const url = req.url || '';
       if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_1')) {
-        assert.match(params.headers.Authorization, /^Bearer \S+/);
+        assert.match(req.headers.Authorization, /^Bearer \S+/);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ id: 'REC_1', name: 'Recovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }) };
       }
       if (url.startsWith('https://www.googleapis.com/drive/v3/files/REC_2')) {
-        assert.match(params.headers.Authorization, /^Bearer \S+/);
+        assert.match(req.headers.Authorization, /^Bearer \S+/);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ id: 'REC_2', name: 'HomeRecovered.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }) };
       }
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ md5Checksum: 'other', appProperties: {} }) };
+    },
+    onFetch(url, params) {
       if (url.endsWith('/jobs/batch')) {
         const body = JSON.parse(params.payload);
         return { getResponseCode: () => 200, getContentText: () => JSON.stringify({
@@ -3827,8 +3857,9 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
   assert.deepEqual(prompt.requestedFileScopes, ['REC_1']);
 
   const card = ctx.onDriveItemsSelected({ drive: { selectedItems: makeItems(1) } });
-  const driveCalls = stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
+  const driveCalls = stats.fetchAllRequests.filter((c) => c.url.includes('/drive/v3/files/REC_1'));
   assert.equal(driveCalls.length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
   assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(propsStore.OCR_PENDING, undefined);
   assert.ok(allParagraphTexts(card).some((t) => t.includes('OCR started: Recovered.pdf')));
@@ -3839,8 +3870,9 @@ test('Unselected recovery grant performs 1 bounded Drive v3 lookup and auto-star
   });
   const homeCards = ctx.onHomepage();
   assert.equal(homeCards.length, 1);
+  assert.equal(stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
   assert.equal(propsStore.OCR_PENDING, undefined);
-  assert.ok(allParagraphTexts(homeCards[0]).some((t) => t.includes('Flatten started: HomeRecovered.pdf')));
+  assert.ok(allParagraphTexts(homeCards[0]).some((t) => t.includes('Searchable copy started: HomeRecovered.pdf')));
 });
 
 test('onOcrDriveRefresh and onOcrLangChange preserve active queues, and onOcrContinue clears stale buttons on completion', () => {
@@ -4076,7 +4108,7 @@ test('onOcrRecover skips POST /jobs/status when no prior active jobs exist and p
   assert.equal(hWithOlder.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 1);
   assert.deepEqual(polledBatches, [['old_job_99']]);
   const texts2 = allParagraphTexts(resp2.navigation.card);
-  assert.ok(texts2.some((t) => t.includes('<b>Retry2.pdf</b><br>Queued \u00b7 Flatten')));
+  assert.ok(texts2.some((t) => t.includes('<b>Retry2.pdf</b><br>Queued \u00b7 Searchable copy')));
   assert.ok(texts2.some((t) => t.includes('<b>Older.pdf</b><br>Downloading PDF \u00b7 3 s')));
 
   // Case 3: explicit onOcrStatusRefresh still polls all active jobs including rec_job_2
@@ -4180,6 +4212,7 @@ test('buildDriveCard_ with cold health cache and failing /health sends exactly 1
 
   // Second render after server recovers -> 1 more GET /health (2 total), caches healthy response, reflects max_active_jobs=5 (no concurrency notice for 3 items)
   healthShouldFail = false;
+  ctx.resetStorageCaches_();
   const card2 = ctx.buildDriveCard_(items);
   assert.equal(healthCalls, 2);
   assert.equal(scriptCache.has(ctx.HEALTH_CACHE_KEY), true);
@@ -4374,7 +4407,7 @@ test('onOcrRecover blocks duplicate submissions while conflicting job is active 
   const hFlatBlock = makeHarnessForActive('flatten');
   const resFlatBlock = hFlatBlock.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'flatten', origAction: 'flatten' } });
   assert.equal(hFlatBlock.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0, 'active flatten must block duplicate flatten');
-  assert.match(resFlatBlock.notification.text, /Flatten is already running/i);
+  assert.match(resFlatBlock.notification.text, /Searchable copy is already running/i);
 
   const hFlatAllow = makeHarnessForActive('flatten');
   const resFlatAllow = hFlatAllow.ctx.onOcrRecover({ parameters: { fileId: 'f-1', title: 'A <B>.pdf', action: 'replace', origAction: 'replace' } });
@@ -4536,7 +4569,7 @@ test('Revertible-only PDF places Revert OCR directly under summary and puts OCR 
   assert.ok(langIdx >= 0, 'expected ocr_lang checkbox group inside Advanced options');
   assert.ok(flattenIdx > langIdx, 'expected Flatten button below OCR languages inside Advanced options');
   assert.equal(advanced.widgets[langIdx].action.functionName, 'onOcrLangChange');
-  assert.equal(advanced.widgets[flattenIdx].text, 'Flatten and re-OCR (new copy) (1)');
+  assert.equal(advanced.widgets[flattenIdx].text, 'Create searchable copy (1)');
   assert.equal(advanced.widgets[flattenIdx].style, 'TEXT');
 
   // Changing OCR languages from Advanced options saves PROP_LANG and applies to onOcrFlatten
@@ -4552,7 +4585,7 @@ test('Revertible-only PDF places Revert OCR directly under summary and puts OCR 
     drive: { selectedItems: sel },
     commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['ara', 'eng'] } } } },
   });
-  assert.equal(flatRes.notification.text, 'Started Flatten for 1 PDF.');
+  assert.equal(flatRes.notification.text, 'Started searchable copy for 1 PDF.');
   const batchCall = h.fetchCalls.find((c) => c.url.endsWith('/jobs/batch'));
   assert.ok(batchCall, 'expected /jobs/batch request for flatten');
   const payload = JSON.parse(batchCall.params.payload);
@@ -4581,20 +4614,20 @@ test('Single PDF failing with already_searchable or overlay_unavailable promotes
 
     assert.equal(card.sections.length, 4, `expected 4 sections for ${errCode}`);
 
-    // Section 0: Summary prints needs flatten, never 1 PDF ready.
+    // Section 0: Summary prints needs a searchable copy, never 1 PDF ready.
     const summary = card.sections[0];
-    assert.equal(summary.widgets[0].text, '1 needs flatten.');
+    assert.equal(summary.widgets[0].text, '1 needs a searchable copy.');
     assert.doesNotMatch(summary.widgets[0].text, /ready/i);
 
     // Section 1: OCR languages above Primary Actions
     const langSection = card.sections[1];
     assert.ok(langSection.widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
 
-    // Section 2: Primary Actions promotes Flatten and re-OCR as FILLED, omits Start OCR
+    // Section 2: Primary Actions promotes Create searchable copy as FILLED, omits Start OCR
     const actions = card.sections[2];
     const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
     assert.ok(flattenBtn, `expected promoted Flatten button for ${errCode}`);
-    assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (1)');
+    assert.equal(flattenBtn.text, 'Create searchable copy (1)');
     assert.equal(flattenBtn.style, 'FILLED');
     assert.equal(
       actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart'),
@@ -4642,7 +4675,7 @@ test('Mixed fresh PDF and already_searchable PDF surfaces both Start OCR and Fla
 
   // 3 sections: Summary, OCR Languages, Primary Actions (no Advanced options needed)
   assert.equal(card.sections.length, 3);
-  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready, 1 needs flatten.');
+  assert.equal(card.sections[0].widgets[0].text, '1 PDF ready, 1 needs a searchable copy.');
   assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
 
   const actions = card.sections[2];
@@ -4651,7 +4684,7 @@ test('Mixed fresh PDF and already_searchable PDF surfaces both Start OCR and Fla
   assert.ok(startBtn && flattenBtn, 'expected both Start OCR and Flatten in Primary Actions');
   assert.equal(startBtn.text, 'Start OCR (2)');
   assert.equal(startBtn.style, 'FILLED');
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.text, 'Create searchable copy (2)');
   assert.equal(flattenBtn.style, 'TEXT');
   assert.equal(card.sections.find((s) => s.header === 'Advanced options'), undefined);
 });
@@ -4681,13 +4714,13 @@ test('Mixed revertible PDF and overlay_unavailable PDF promotes FILLED Flatten a
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
 
   assert.equal(card.sections.length, 4);
-  assert.equal(card.sections[0].widgets[0].text, '1 needs flatten, 1 revertible.');
+  assert.equal(card.sections[0].widgets[0].text, '1 needs a searchable copy, 1 revertible.');
   assert.ok(card.sections[1].widgets.some((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang'));
 
   const actions = card.sections[2];
   const flattenBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrFlatten');
   const revertBtn = actions.widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrRevert');
-  assert.equal(flattenBtn.text, 'Flatten and re-OCR (new copy) (2)');
+  assert.equal(flattenBtn.text, 'Create searchable copy (2)');
   assert.equal(flattenBtn.style, 'FILLED');
   assert.equal(revertBtn.text, 'Revert OCR (1)');
   assert.equal(revertBtn.style, 'TEXT');
@@ -4833,13 +4866,21 @@ test('Switching UI language to pt-BR persists in UserProperties and re-renders h
   assert.ok(paras.some((t) => /Concluído, arquivo substituído/.test(t) && /4 páginas/.test(t)));
   assert.ok(paras.some((t) => /Falhou: Já pesquisável/.test(t)));
   const recoverBtn = recentPt.widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrRecover');
-  assert.ok(recoverBtn && /Achatar e refazer OCR/.test(recoverBtn.text));
+  assert.ok(recoverBtn && /Criar cópia pesquisável de/.test(recoverBtn.text));
   assert.equal(statusPt.fixedFooter.primaryButton.text, 'Atualizar');
   assert.equal(statusPt.fixedFooter.secondaryButton.text, 'Limpar concluídas');
 
   // Reauth card renders in Portuguese
   const reauthPt = h.ctx.buildReauthCard_();
   assert.equal(reauthPt.header.title, 'Reautorização necessária');
+  const reauthButtonsPt = reauthPt.sections[0].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(reauthButtonsPt.length, 2);
+  assert.equal(reauthButtonsPt[0].text, 'Gerenciar permissões do Google');
+  assert.equal(reauthButtonsPt[0].style, 'FILLED');
+  assert.equal(reauthButtonsPt[0].openLink.url, 'https://myaccount.google.com/permissions');
+  assert.equal(reauthButtonsPt[1].text, 'Voltar para o status do OCR');
+  assert.equal(reauthButtonsPt[1].style, 'TEXT');
+  assert.equal(reauthButtonsPt[1].action.functionName, 'onOcrStatusRefresh');
 
   // Switching back to English restores English immediately and persists
   const backRes = h.ctx.onUiLangChange({ formInputs: { ui_lang: ['en'] } });
@@ -4955,6 +4996,133 @@ test('I18N catalog maintains strict key and placeholder parity between en and pt
   }
 
   assertParity(en, pt, '');
+});
+
+test('normalizeUiLang_ normalizes pt, pt-br, and pt_BR variants and falls back cleanly', () => {
+  const h = createHarness();
+  for (const variant of ['pt', 'PT', '  pt  ', 'pt-br', 'PT-BR', 'pt-BR', 'pt_BR', 'pt_br', ' pt_BR ']) {
+    assert.equal(h.ctx.normalizeUiLang_(variant), 'pt-BR', `expected ${JSON.stringify(variant)} -> pt-BR`);
+  }
+  for (const fallback of ['en', 'en-US', 'fr', 'pt-PT', '', '   ', null, undefined, 123, {}]) {
+    assert.equal(h.ctx.normalizeUiLang_(fallback), 'en', `expected ${JSON.stringify(fallback)} -> en`);
+  }
+
+  // Persisted variant values in UserProperties resolve to pt-BR
+  for (const stored of ['pt', 'pt-br', 'pt_BR']) {
+    const hv = createHarness({ initialProps: { OCR_UI_LANG: stored } });
+    assert.equal(hv.ctx.getUiLang_(), 'pt-BR');
+  }
+  assert.equal(h.ctx.setUiLang_('pt_BR'), 'pt-BR');
+  assert.equal(h.propsStore.OCR_UI_LANG, 'pt-BR');
+});
+
+test('formatJobError_ formats numeric details with Intl.NumberFormat and falls back cleanly', () => {
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const enPages = hEn.ctx.formatJobError_('too_many_pages', { pages: 1200, max_pages: 500 });
+  assert.equal(enPages.detail, '1,200 pages exceeds the 500-page limit. Split the PDF and try again.');
+  const enLarge = hEn.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(enLarge.detail, '12.5 MB exceeds the 25 MB limit. Compress or split the PDF and try again.');
+  const enPage = hEn.ctx.formatJobError_('page_too_large', { page: 1234 });
+  assert.equal(enPage.detail, 'Page 1,234 exceeds the maximum allowed dimensions. Resize or split the PDF and try again.');
+
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt_BR' } });
+  const ptPages = hPt.ctx.formatJobError_('too_many_pages', { pages: 1200, max_pages: 500 });
+  assert.equal(ptPages.detail, '1.200 p\u00e1ginas excedem o limite de 500 p\u00e1ginas. Divida o PDF e tente novamente.');
+  const ptLarge = hPt.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(ptLarge.detail, '12,5 MB excedem o limite de 25 MB. Comprima ou divida o PDF e tente novamente.');
+  const ptPage = hPt.ctx.formatJobError_('page_too_large', { page: 1234 });
+  assert.equal(ptPage.detail, 'A p\u00e1gina 1.234 excede as dimens\u00f5es m\u00e1ximas permitidas. Redimensione ou divida o PDF e tente novamente.');
+
+  // Non-numeric / non-finite details bypass Intl.NumberFormat cleanly
+  assert.equal(hPt.ctx.formatNumber_(NaN), 'NaN');
+  assert.equal(hPt.ctx.formatNumber_(Infinity), 'Infinity');
+  assert.equal(hPt.ctx.formatNumber_('abc'), 'abc');
+
+  // Missing Intl.NumberFormat falls back to String(value)
+  const hNoIntl = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' }, Intl: undefined });
+  const fbLarge = hNoIntl.ctx.formatJobError_('too_large', { size_mb: 12.5, max_mb: 25 });
+  assert.equal(fbLarge.detail, '12.5 MB excedem o limite de 25 MB. Comprima ou divida o PDF e tente novamente.');
+});
+
+test('formatBatchSummary_ and Drive selection summary use singular and plural pt-BR forms without parentheticals', () => {
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  assert.equal(hPt.ctx.formatBatchSummary_('replace', { skipped: 1 }), '1 ignorado.');
+  assert.equal(hPt.ctx.formatBatchSummary_('replace', { skipped: 3 }), '3 ignorados.');
+
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hEn.ctx.formatBatchSummary_('replace', { skipped: 1 }), '1 skipped.');
+  assert.equal(hEn.ctx.formatBatchSummary_('replace', { skipped: 3 }), '3 skipped.');
+
+  // Singular Drive selection summary: 1 revertible, 1 started (active), 1 skipped (non-PDF)
+  const hSingular = createHarness({
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-act-1', fileId: 'f-act-1', title: 'Ativo1.pdf', action: 'replace', status: 'queued' },
+      ]),
+    },
+    driveFiles: {
+      'f-rev-1': { id: 'f-rev-1', name: 'Rev1.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+      'f-act-1': { id: 'f-act-1', name: 'Ativo1.pdf', mimeType: 'application/pdf' },
+    },
+    onFetch(url) {
+      if (url.includes('/jobs/batch-status')) {
+        return [200, { jobs: { 'j-act-1': { jobId: 'j-act-1', status: 'processing', pages_done: 1, pages_total: 2 } } }];
+      }
+      return [200, { languages: ['por', 'eng'], maxActiveJobs: 2 }];
+    },
+  });
+  const cardSingular = hSingular.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f-rev-1', 'Rev1.pdf', true),
+        pdfItem('f-act-1', 'Ativo1.pdf', true),
+        docItem('f-doc-1', 'Nota.docx'),
+      ],
+    },
+  });
+  assert.equal(cardSingular.sections[0].widgets[0].text, '1 revers\u00edvel, 1 iniciado, 1 ignorado.');
+
+  // Plural Drive selection summary: 2 revertible, 2 started, 2 skipped
+  const hPlural = createHarness({
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j-act-1', fileId: 'f-act-1', title: 'Ativo1.pdf', action: 'replace', status: 'queued' },
+        { jobId: 'j-act-2', fileId: 'f-act-2', title: 'Ativo2.pdf', action: 'replace', status: 'queued' },
+      ]),
+    },
+    driveFiles: {
+      'f-rev-1': { id: 'f-rev-1', name: 'Rev1.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+      'f-rev-2': { id: 'f-rev-2', name: 'Rev2.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: { ocrPrevRev: 'r2', ocrMd5: 'm2' } },
+      'f-act-1': { id: 'f-act-1', name: 'Ativo1.pdf', mimeType: 'application/pdf' },
+      'f-act-2': { id: 'f-act-2', name: 'Ativo2.pdf', mimeType: 'application/pdf' },
+    },
+    onFetch(url) {
+      if (url.includes('/jobs/batch-status')) {
+        return [200, {
+          jobs: {
+            'j-act-1': { jobId: 'j-act-1', status: 'processing', pages_done: 1, pages_total: 2 },
+            'j-act-2': { jobId: 'j-act-2', status: 'processing', pages_done: 1, pages_total: 2 },
+          },
+        }];
+      }
+      return [200, { languages: ['por', 'eng'], maxActiveJobs: 2 }];
+    },
+  });
+  const cardPlural = hPlural.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f-rev-1', 'Rev1.pdf', true),
+        pdfItem('f-rev-2', 'Rev2.pdf', true),
+        pdfItem('f-act-1', 'Ativo1.pdf', true),
+        pdfItem('f-act-2', 'Ativo2.pdf', true),
+        docItem('f-doc-1', 'Nota1.docx'),
+        docItem('f-doc-2', 'Nota2.docx'),
+      ],
+    },
+  });
+  assert.equal(cardPlural.sections[0].widgets[0].text, '2 revers\u00edveis, 2 iniciados, 2 ignorados.');
 });
 
 test('queued job records truncate titles to MAX_TITLE_LEN and preserve timestamp semantics across startJob_, batch, and 404 fallback', () => {
@@ -5293,11 +5461,13 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'revert']]);
 
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   h.ctx.onOcrFlatten({ drive: { selectedItems: scOk } });
   assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'flatten']]);
 
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   // Shortcut whose target returns 404 queues targetId as recovery and requests scope for pdf_denied.
   const scDenied = [{ id: 'sc_denied', title: 'Denied.pdf', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
   const deniedRes = h.ctx.onOcrStart({ drive: { selectedItems: scDenied } });
@@ -5308,6 +5478,7 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
 
   // Non-PDF shortcut is classified as not_pdf and skipped.
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   const scDoc = [{ id: 'sc_doc', title: 'DocShortcut', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
   const docRes = h.ctx.onOcrStart({ drive: { selectedItems: scDoc } });
@@ -5316,6 +5487,7 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
 
   // Selecting both the real PDF and a shortcut to the same PDF deduplicates to 1 job for pdf_ok.
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   const both = [
     { id: 'pdf_ok', title: 'OkReal.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
@@ -5323,6 +5495,1702 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   ];
   h.ctx.onOcrFlatten({ drive: { selectedItems: both } });
   assert.deepEqual(submitted.map((x) => x.fileId), ['pdf_ok']);
+});
+
+test('Batched recovery verification uses 1 fetchAll wave for direct PDFs and 2 waves for shortcuts with 0 serial Drive GETs', () => {
+  for (const count of [1, 5, 10]) {
+    const driveFiles = {};
+    const entries = [];
+    for (let i = 1; i <= count; i++) {
+      const id = `dir_${i}`;
+      entries.push({ id, title: `Direct_${i}.pdf`, source: 'recovery' });
+      driveFiles[id] = { id, name: `Direct_${i}.pdf`, mimeType: 'application/pdf', md5Checksum: `m${i}`, appProperties: {} };
+    }
+    const h = createHarness({
+      driveFiles,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: entries.map((e) => e.id), entries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+      },
+    });
+    h.ctx.onHomepage();
+    const serialDriveGets = h.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/'));
+    assert.equal(serialDriveGets.length, 0, `expected 0 serial Drive GETs for ${count} direct recovery PDFs`);
+    assert.equal(h.stats.fetchAllCalls, 1, `expected 1 fetchAll wave for ${count} direct recovery PDFs`);
+    assert.deepEqual(h.stats.fetchAllBatchSizes, [count]);
+    const batchCalls = h.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+    assert.equal(batchCalls.length, 1);
+    assert.deepEqual(
+      JSON.parse(batchCalls[0].params.payload).items.map((it) => it.fileId),
+      entries.map((e) => e.id)
+    );
+    assert.equal(h.propsStore.OCR_PENDING, undefined);
+  }
+
+  for (const count of [1, 5, 10]) {
+    const driveFiles = {};
+    const entries = [];
+    const expectedTargetIds = [];
+    for (let i = 1; i <= count; i++) {
+      const scId = `sc_${i}`;
+      const tgtId = `tgt_${i}`;
+      entries.push({ id: scId, title: `Shortcut_${i}.pdf`, source: 'recovery' });
+      expectedTargetIds.push(tgtId);
+      driveFiles[scId] = {
+        id: scId,
+        name: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        shortcutDetails: { targetId: tgtId, targetMimeType: 'application/pdf' },
+      };
+      driveFiles[tgtId] = {
+        id: tgtId,
+        name: `Target_${i}.pdf`,
+        mimeType: 'application/pdf',
+        md5Checksum: `t${i}`,
+        appProperties: {},
+      };
+    }
+    const h = createHarness({
+      driveFiles,
+      initialProps: {
+        OCR_PENDING: JSON.stringify({ ids: entries.map((e) => e.id), entries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+      },
+    });
+    h.ctx.onHomepage();
+    const serialDriveGets = h.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/'));
+    assert.equal(serialDriveGets.length, 0, `expected 0 serial Drive GETs for ${count} shortcut recovery entries`);
+    assert.equal(h.stats.fetchAllCalls, 2, `expected 2 fetchAll waves for ${count} shortcut recovery entries`);
+    assert.deepEqual(h.stats.fetchAllBatchSizes, [count, count]);
+    const batchCalls = h.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+    assert.equal(batchCalls.length, 1);
+    assert.deepEqual(
+      JSON.parse(batchCalls[0].params.payload).items.map((it) => it.fileId),
+      expectedTargetIds
+    );
+    assert.equal(h.propsStore.OCR_PENDING, undefined);
+  }
+});
+
+test('Batched recovery handles mixed queue, 401 short-circuit before Wave 2, 403/404 retention, non-PDF skipping, and fetchAll exceptions', () => {
+  // 1. Mixed queue: direct PDF, PDF shortcut, 403 denied, 404 denied, non-PDF doc, non-PDF shortcut
+  const mixedEntries = [
+    { id: 'rec_pdf', title: 'Direct.pdf', source: 'recovery' },
+    { id: 'rec_sc_pdf', title: 'Shortcut.pdf', source: 'recovery' },
+    { id: 'rec_403', title: 'Forbidden.pdf', source: 'recovery' },
+    { id: 'rec_404', title: 'Missing.pdf', source: 'recovery' },
+    { id: 'rec_doc', title: 'Notes.docx', source: 'recovery' },
+    { id: 'rec_sc_doc', title: 'DocShortcut', source: 'recovery' },
+  ];
+  const hMixed = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: mixedEntries.map((e) => e.id), entries: mixedEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.includes('/rec_pdf?')) return [200, { id: 'rec_pdf', name: 'Direct.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+      if (url.includes('/rec_sc_pdf?')) return [200, { id: 'rec_sc_pdf', name: 'Shortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'tgt_pdf', targetMimeType: 'application/pdf' } }];
+      if (url.includes('/tgt_pdf?')) return [200, { id: 'tgt_pdf', name: 'Resolved.pdf', mimeType: 'application/pdf', md5Checksum: 'm2', appProperties: {} }];
+      if (url.includes('/rec_403?')) return [403, {}];
+      if (url.includes('/rec_404?')) return [404, {}];
+      if (url.includes('/rec_doc?')) return [200, { id: 'rec_doc', name: 'Notes.docx', mimeType: 'application/vnd.google-apps.document' }];
+      if (url.includes('/rec_sc_doc?')) return [200, { id: 'rec_sc_doc', name: 'DocShortcut', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'tgt_doc', targetMimeType: 'application/vnd.google-apps.document' } }];
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+  });
+  const mixedCards = hMixed.ctx.onHomepage();
+  assert.equal(hMixed.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
+  assert.equal(hMixed.stats.fetchAllCalls, 2);
+  assert.deepEqual(hMixed.stats.fetchAllBatchSizes, [6, 1], 'Wave 2 should only query the 1 PDF shortcut target');
+  const mixedBatch = hMixed.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
+  assert.equal(mixedBatch.length, 1);
+  assert.deepEqual(
+    JSON.parse(mixedBatch[0].params.payload).items.map((it) => it.fileId),
+    ['rec_pdf', 'tgt_pdf']
+  );
+  const remainingMixed = JSON.parse(hMixed.propsStore.OCR_PENDING);
+  assert.deepEqual(remainingMixed.ids, ['rec_403', 'rec_404']);
+  const mixedTexts = allParagraphTexts(mixedCards[0]);
+  assert.ok(mixedTexts.some((t) => t.includes('OCR started: Direct.pdf')));
+  assert.ok(mixedTexts.some((t) => t.includes('OCR started: Resolved.pdf')));
+  assert.ok(mixedTexts.some((t) => /Forbidden\.pdf.*not granted yet/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /Missing\.pdf.*not granted yet/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /Notes\.docx.*not a PDF/i.test(t)));
+  assert.ok(mixedTexts.some((t) => /DocShortcut.*not a PDF/i.test(t)));
+
+  // 2. Wave 1 HTTP 401 aborts before Wave 2 and renders re-authorization card
+  const authEntries = [
+    { id: 'sc_before_401', title: 'Shortcut.pdf', source: 'recovery' },
+    { id: 'expired_401', title: 'Expired.pdf', source: 'recovery' },
+  ];
+  const h401 = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: authEntries.map((e) => e.id), entries: authEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.includes('/sc_before_401?')) {
+        return [200, { id: 'sc_before_401', name: 'Shortcut.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'never_fetched', targetMimeType: 'application/pdf' } }];
+      }
+      if (url.includes('/expired_401?')) return [401, {}];
+      throw new Error('Wave 2 should not run after Wave 1 401: ' + url);
+    },
+  });
+  const authCards = h401.ctx.onHomepage();
+  assert.equal(h401.stats.fetchAllCalls, 1, 'must abort before Wave 2 when any Wave 1 response returns 401');
+  assert.equal(h401.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 0);
+  assert.equal(h401.propsStore.OCR_PENDING, undefined);
+  assert.equal(authCards[0].header.title, 'Re-authorization required');
+
+  // 3. UrlFetchApp.fetchAll() exception fallback retains entries and records clean failure notice
+  const errEntries = [
+    { id: 'err_1', title: 'Err1.pdf', source: 'recovery' },
+    { id: 'err_2', title: 'Err2.pdf', source: 'recovery' },
+  ];
+  const hThrow = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({ ids: errEntries.map((e) => e.id), entries: errEntries, action: 'replace', lang: 'por+eng', t: 1700000000000 }),
+    },
+    onFetchAll() {
+      throw new Error('DNS timeout');
+    },
+  });
+  const errCards = hThrow.ctx.onHomepage();
+  assert.equal(hThrow.stats.fetchAllCalls, 1);
+  assert.equal(hThrow.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 0);
+  assert.deepEqual(JSON.parse(hThrow.propsStore.OCR_PENDING).ids, ['err_1', 'err_2']);
+  assert.ok(allParagraphTexts(errCards[0]).some((t) => t.includes('DNS timeout')));
+
+  // 4. fetchRecoveryItemsBatch_ handles null entries and preserves isOurResult checks on resolved shortcuts
+  const hWrap = createHarness({
+    driveFiles: {
+      our_sc: { id: 'our_sc', name: 'OurSc.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'our_tgt', targetMimeType: 'application/pdf' } },
+      our_tgt: { id: 'our_tgt', name: 'OurTarget.pdf', mimeType: 'application/pdf', md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc123' } },
+    },
+  });
+  const nullLookup = hWrap.ctx.fetchRecoveryItemsBatch_([null], 'tok')[0];
+  assert.equal(nullLookup.status, 'denied');
+  assert.equal(nullLookup.code, 404);
+  assert.equal(hWrap.stats.fetchAllCalls, 0);
+
+  const scLookup = hWrap.ctx.fetchRecoveryItemsBatch_([{ id: 'our_sc', title: 'OurSc.pdf' }], 'tok')[0];
+  assert.equal(scLookup.status, 'ok');
+  assert.equal(scLookup.item.id, 'our_tgt');
+  assert.equal(scLookup.item.title, 'OurTarget.pdf');
+  assert.equal(scLookup.isOurResult, true);
+  assert.equal(hWrap.stats.fetchAllCalls, 2);
+  assert.equal(hWrap.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
+});
+
+test('Shortcut resolution HTTP 401 renders re-authorization card across selection, refresh, and language-change entry points in en and pt-BR', () => {
+  const locales = [
+    { uiLang: 'en', expectedTitle: 'Re-authorization required' },
+    { uiLang: 'pt-BR', expectedTitle: 'Reautorização necessária' },
+  ];
+  const waves = ['wave1', 'wave2'];
+
+  for (const loc of locales) {
+    for (const wave of waves) {
+      const h = createHarness({
+        initialProps: { OCR_UI_LANG: loc.uiLang },
+        onDriveFetch(req) {
+          const url = req.url || '';
+          if (url.indexOf('/drive/v3/files/sc_401?') !== -1) {
+            if (wave === 'wave1') return [401, { error: 'unauthorized' }];
+            return [200, {
+              id: 'sc_401',
+              name: 'AuthExpired.pdf',
+              mimeType: 'application/vnd.google-apps.shortcut',
+              shortcutDetails: { targetId: 'pdf_401', targetMimeType: 'application/pdf' },
+            }];
+          }
+          if (url.indexOf('/drive/v3/files/pdf_401?') !== -1) {
+            return [401, { error: 'unauthorized' }];
+          }
+          throw new Error('Unexpected Drive URL: ' + url);
+        },
+      });
+      const selected = [{
+        id: 'sc_401',
+        title: 'AuthExpired.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }];
+
+      // 1. Selection entry point
+      const selCard = h.ctx.onDriveItemsSelected({ drive: { selectedItems: selected } });
+      assert.equal(selCard.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onDriveItemsSelected`);
+
+      // 2. Refresh entry point
+      const refreshRes = h.ctx.onOcrDriveRefresh({ drive: { selectedItems: selected } });
+      assert.equal(refreshRes.navigation.op, 'updateCard');
+      assert.equal(refreshRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onOcrDriveRefresh`);
+
+      // 3. UI language change entry point
+      const uiLangRes = h.ctx.onUiLangChange({
+        drive: { selectedItems: selected },
+        commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: [loc.uiLang] } } } },
+      });
+      assert.equal(uiLangRes.navigation.op, 'updateCard');
+      assert.equal(uiLangRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onUiLangChange`);
+
+      // 4. OCR language empty-reset entry point
+      const ocrLangRes = h.ctx.onOcrLangChange({
+        drive: { selectedItems: selected },
+        commonEventObject: { formInputs: { ocr_langs: { stringInputs: { value: [] } } } },
+      });
+      assert.equal(ocrLangRes.navigation.op, 'updateCard');
+      assert.equal(ocrLangRes.navigation.card.header.title, loc.expectedTitle, `${loc.uiLang} ${wave} onOcrLangChange`);
+    }
+  }
+});
+
+test('Wave 1 and Wave 2 transport errors, HTTP 429, and HTTP 5xx render lookup-error rows and refresh banner without non-PDF skips or false permission prompts in en and pt-BR', () => {
+  const locales = [
+    {
+      uiLang: 'en',
+      rowLabel: 'Temporary Drive error (refresh to retry)',
+      summaryOne: '1 temporary Drive error.',
+      summaryTwo: '2 temporary Drive errors.',
+      bannerOne: /Could not check 1 Drive shortcut due to a temporary Drive error/,
+      bannerTwo: /Could not check 2 Drive shortcuts due to a temporary Drive error/,
+      refreshText: 'Refresh',
+      notPdfLabel: 'Not a PDF (skipped)',
+      needsPermLabel: 'Needs permission',
+    },
+    {
+      uiLang: 'pt-BR',
+      rowLabel: 'Erro temporário no Drive (atualize para tentar novamente)',
+      summaryOne: '1 erro temporário no Drive.',
+      summaryTwo: '2 erros temporários no Drive.',
+      bannerOne: /Não foi possível verificar 1 atalho do Drive devido a um erro temporário no Drive/,
+      bannerTwo: /Não foi possível verificar 2 atalhos do Drive devido a um erro temporário no Drive/,
+      refreshText: 'Atualizar',
+      notPdfLabel: 'Não é um PDF (ignorado)',
+      needsPermLabel: 'Precisa de permissão',
+    },
+  ];
+
+  const failureModes = [
+    { name: 'wave1_throw', failWave1: 'throw' },
+    { name: 'wave1_429', failWave1: [429, { error: 'rate_limited' }] },
+    { name: 'wave1_503', failWave1: [503, { error: 'unavailable' }] },
+    { name: 'wave2_throw', failWave2: 'throw' },
+    { name: 'wave2_429', failWave2: [429, { error: 'rate_limited' }] },
+    { name: 'wave2_500', failWave2: [500, { error: 'internal' }] },
+  ];
+
+  for (const loc of locales) {
+    for (const mode of failureModes) {
+      let submitted = [];
+      const h = createHarness({
+        initialProps: { OCR_UI_LANG: loc.uiLang },
+        onDriveFetch(req) {
+          const url = req.url || '';
+          if (url.indexOf('/drive/v3/files/sc_err_') !== -1) {
+            if (mode.failWave1 === 'throw') throw new Error('Network error');
+            if (Array.isArray(mode.failWave1)) return mode.failWave1;
+            const targetId = url.indexOf('sc_err_1') !== -1 ? 'pdf_err_1' : 'pdf_err_2';
+            return [200, {
+              id: url.indexOf('sc_err_1') !== -1 ? 'sc_err_1' : 'sc_err_2',
+              name: 'Scan.pdf',
+              mimeType: 'application/vnd.google-apps.shortcut',
+              shortcutDetails: { targetId, targetMimeType: 'application/pdf' },
+            }];
+          }
+          if (url.indexOf('/drive/v3/files/pdf_err_') !== -1) {
+            if (mode.failWave2 === 'throw') throw new Error('Timeout');
+            if (Array.isArray(mode.failWave2)) return mode.failWave2;
+          }
+          throw new Error('Unexpected Drive URL: ' + url);
+        },
+        onFetch(url, params) {
+          if (url.endsWith('/jobs/batch')) {
+            submitted = JSON.parse(params.payload).items.slice();
+            return [200, { results: [] }];
+          }
+          if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+          throw new Error('Unexpected URL: ' + url);
+        },
+      });
+
+      const oneShortcut = [{
+        id: 'sc_err_1',
+        title: 'Report.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }];
+
+      const card1 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: oneShortcut } });
+      // Verify no <font> tags emitted
+      const allTexts = card1.sections.flatMap((s) => s.widgets).map((w) => w.text || '').join('\n');
+      assert.equal(/<font/i.test(allTexts), false, `${loc.uiLang} ${mode.name} must not emit <font> tags`);
+
+      // Top refresh banner section is rendered first with Refresh button -> onOcrDriveRefresh
+      const bannerSection = card1.sections[0];
+      assert.match(bannerSection.widgets[0].text, loc.bannerOne, `${loc.uiLang} ${mode.name} banner`);
+      const refreshBtn = bannerSection.widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrDriveRefresh');
+      assert.ok(refreshBtn, `${loc.uiLang} ${mode.name} expected onOcrDriveRefresh button`);
+      assert.equal(refreshBtn.text, loc.refreshText);
+
+      // Summary section shows lookup error summary and row label, never non-PDF or needs permission
+      const summarySection = card1.sections[1];
+      assert.equal(summarySection.widgets[0].text, loc.summaryOne, `${loc.uiLang} ${mode.name} summary`);
+      const row = summarySection.widgets.find((w) => w.type === 'DecoratedText');
+      assert.equal(row.bottomLabel, loc.rowLabel, `${loc.uiLang} ${mode.name} row label`);
+      assert.notEqual(row.bottomLabel, loc.notPdfLabel);
+      assert.notEqual(row.bottomLabel, loc.needsPermLabel);
+
+      // No Start OCR / Flatten / Revert / Grant access buttons
+      const allButtons = card1.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton');
+      assert.equal(allButtons.some((b) => ['onOcrStart', 'onOcrFlatten', 'onOcrRevert', 'onOcrContinue'].includes(b.action && b.action.functionName)), false);
+
+      // Lookup-error items are never submitted or queued for access across replace, flatten, revert
+      for (const fnName of ['onOcrStart', 'onOcrFlatten', 'onOcrRevert']) {
+        const res = h.ctx[fnName]({ drive: { selectedItems: oneShortcut } });
+        assert.equal(submitted.length, 0, `${loc.uiLang} ${mode.name} ${fnName} must not submit`);
+        assert.equal(res.requestedFileScopes, undefined, `${loc.uiLang} ${mode.name} ${fnName} must not requestFileScope`);
+        assert.equal(h.propsStore.OCR_PENDING, undefined, `${loc.uiLang} ${mode.name} ${fnName} must not queue pending`);
+      }
+
+      // Pluralization check with 2 failing shortcuts
+      const twoShortcuts = [
+        oneShortcut[0],
+        {
+          id: 'sc_err_2',
+          title: 'Report2.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          addonHasFileScopePermission: true,
+        },
+      ];
+      const card2 = h.ctx.onDriveItemsSelected({ drive: { selectedItems: twoShortcuts } });
+      assert.match(card2.sections[0].widgets[0].text, loc.bannerTwo, `${loc.uiLang} ${mode.name} plural banner`);
+      assert.equal(card2.sections[1].widgets[0].text, loc.summaryTwo, `${loc.uiLang} ${mode.name} plural summary`);
+    }
+  }
+});
+
+test('Selecting shortcuts with an active pending queue invokes shortcut resolution only once per selection event', () => {
+  const now = 1700000000000;
+  let wave1Calls = 0;
+  let wave2Calls = 0;
+  const h = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_PENDING: JSON.stringify({
+        ids: ['sc_once'],
+        entries: [{ id: 'sc_once', title: 'Once.pdf', source: 'selection' }],
+        action: 'replace',
+        lang: 'por+eng',
+        t: now - 1000,
+      }),
+    },
+    onDriveFetch(req) {
+      const url = req.url || '';
+      if (url.indexOf('/drive/v3/files/sc_once?') !== -1) {
+        wave1Calls++;
+        return [200, {
+          id: 'sc_once',
+          name: 'Once.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: 'pdf_once', targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (url.indexOf('/drive/v3/files/pdf_once?') !== -1) {
+        wave2Calls++;
+        return [200, {
+          id: 'pdf_once',
+          name: 'OnceReal.pdf',
+          mimeType: 'application/pdf',
+          md5Checksum: 'm1',
+          appProperties: {},
+        }];
+      }
+      throw new Error('Unexpected Drive URL: ' + url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, {
+          results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [{
+        id: 'sc_once',
+        title: 'Once.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }],
+    },
+  });
+
+  assert.equal(wave1Calls, 1, 'Wave 1 should run once per selection event');
+  assert.equal(wave2Calls, 1, 'Wave 2 should run once per selection event');
+  assert.equal(h.stats.fetchAllCalls, 2, 'Total Drive fetchAll waves should be 2 (1 Wave 1 + 1 Wave 2)');
+});
+
+test('Granting access to a shortcut whose target PDF is ungranted explains the second permission grant before the button in en and pt-BR', () => {
+  const locales = [
+    {
+      uiLang: 'en',
+      expectedNotice: /Access to the shortcut for TargetDoc\.pdf was granted.*separate access to the target PDF/i,
+      expectedButton: 'Grant access to next PDF (1 left)',
+    },
+    {
+      uiLang: 'pt-BR',
+      expectedNotice: /acesso ao atalho de TargetDoc\.pdf foi concedido.*acesso separado ao PDF de destino/i,
+      expectedButton: 'Conceder acesso ao próximo PDF (1 restantes)',
+    },
+  ];
+
+  for (const loc of locales) {
+    const now = 1700000000000;
+    let wave1Calls = 0;
+    let wave2Calls = 0;
+    const h = createHarness({
+      nowMs: now,
+      initialProps: {
+        OCR_UI_LANG: loc.uiLang,
+        OCR_PENDING: JSON.stringify({
+          ids: ['sc_two_step'],
+          entries: [{ id: 'sc_two_step', title: 'TargetDoc.pdf', source: 'selection' }],
+          action: 'replace',
+          lang: 'por+eng',
+          t: now - 1000,
+        }),
+      },
+      onDriveFetch(req) {
+        const url = req.url || '';
+        if (url.indexOf('/drive/v3/files/sc_two_step?') !== -1) {
+          wave1Calls++;
+          return [200, {
+            id: 'sc_two_step',
+            name: 'TargetDoc.pdf',
+            mimeType: 'application/vnd.google-apps.shortcut',
+            shortcutDetails: { targetId: 'pdf_two_step', targetMimeType: 'application/pdf' },
+          }];
+        }
+        if (url.indexOf('/drive/v3/files/pdf_two_step?') !== -1) {
+          wave2Calls++;
+          return [404, {}];
+        }
+        throw new Error('Unexpected Drive URL: ' + url);
+      },
+      onFetch(url) {
+        if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    const card = h.ctx.onDriveItemsSelected({
+      drive: {
+        selectedItems: [{
+          id: 'sc_two_step',
+          title: 'TargetDoc.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          addonHasFileScopePermission: true,
+        }],
+      },
+    });
+
+    // Resolution ran only once even though pending queue was active and swapped IDs
+    assert.equal(wave1Calls, 1, `${loc.uiLang} wave1Calls`);
+    assert.equal(wave2Calls, 1, `${loc.uiLang} wave2Calls`);
+
+    // PROP_PENDING remains backward compatible and now queues target PDF as recovery
+    const savedPending = JSON.parse(h.propsStore.OCR_PENDING);
+    assert.deepEqual(savedPending.ids, ['pdf_two_step']);
+    assert.equal(savedPending.entries.length, 1);
+    assert.equal(savedPending.entries[0].id, 'pdf_two_step');
+    assert.equal(savedPending.entries[0].title, 'TargetDoc.pdf');
+    assert.equal(savedPending.entries[0].source, 'recovery');
+
+    // Localized explanation appears before the second permission button
+    const flatWidgets = card.sections.flatMap((s) => s.widgets);
+    const noticeIdx = flatWidgets.findIndex((w) => w.type === 'TextParagraph' && loc.expectedNotice.test(w.text));
+    const grantBtnIdx = flatWidgets.findIndex((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
+    assert.ok(noticeIdx !== -1, `${loc.uiLang} expected localized shortcut target notice`);
+    assert.ok(grantBtnIdx !== -1, `${loc.uiLang} expected Grant access to next PDF button`);
+    assert.ok(noticeIdx < grantBtnIdx, `${loc.uiLang} notice should appear before the second permission button`);
+    assert.equal(flatWidgets[grantBtnIdx].text, loc.expectedButton);
+  }
+});
+
+test('Plain-language errors omit raw HTTP codes, server restart details, and PDF jargon in en and pt-BR', () => {
+  for (const lang of ['en', 'pt-BR']) {
+    const h = createHarness({
+      initialProps: {
+        OCR_UI_LANG: lang,
+        OCR_JOBS: JSON.stringify([
+          { jobId: 'j_act', fileId: 'f1', title: 'Scan.pdf', action: 'replace', startedAt: 1700000000000 },
+        ]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) {
+          return { getResponseCode: () => 502, getContentText: () => 'Bad Gateway' };
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+
+    // 1. Refresh HTTP error banner avoids raw HTTP code
+    const sync = h.ctx.syncActiveJobs_(h.ctx.loadJobs_());
+    assert.ok(sync.banner, `${lang}: expected refresh error banner`);
+    assert.doesNotMatch(sync.banner, /HTTP\s*\d+/i);
+
+    // 2. Submission HTTP 500 error avoids raw HTTP code
+    const httpErr = h.ctx.classifySubmissionHttpError_(500, {});
+    assert.equal(httpErr.kind, 'server_error');
+    assert.doesNotMatch(httpErr.message, /HTTP\s*\d+/i);
+
+    // 3. overlay_unavailable avoids re-encoding jargon and names the searchable copy action
+    const ovErr = h.ctx.formatJobError_('overlay_unavailable');
+    assert.doesNotMatch(ovErr.detail, /re-encoding|recodificar/i);
+    if (lang === 'en') {
+      assert.match(ovErr.detail, /Create searchable copy/);
+    } else {
+      assert.match(ovErr.detail, /Criar cópia pesquisável/);
+    }
+
+    // 4. status_expired_detail avoids 1-hour / server restart internals
+    const expHtml = h.ctx.formatRecentJobHtml_({ title: 'Old.pdf', status: 'expired' });
+    assert.doesNotMatch(expHtml, /1 hour|1 hora|restart|reinicialização/i);
+  }
+});
+
+test('Rolling 24-hour daily quota notices are consistent in en and pt-BR', () => {
+  for (const lang of ['en', 'pt-BR']) {
+    const h = createHarness({ initialProps: { OCR_UI_LANG: lang } });
+    const detailed = h.ctx.formatQuotaError_({
+      error_code: 'daily_limit',
+      error_details: { used: 50, max_daily: 50 },
+    });
+    const fallback = h.ctx.formatQuotaError_({ error_code: 'daily_limit' });
+
+    for (const msg of [detailed, fallback]) {
+      assert.match(msg, /24 horas|24 hours/);
+      assert.doesNotMatch(msg, /tomorrow|amanhã|in 24 hours|em 24 horas/i);
+    }
+    assert.match(detailed, /50/);
+  }
+});
+
+test('Concurrency notice counts only immediately runnable files when under capacity and hides when all files need permission', () => {
+  const health = () => ({
+    getResponseCode: () => 200,
+    getContentText: () => JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }),
+  });
+
+  // 1. All 4 files need_access while under capacity (1 of 2 active) -> runnableStart is 0 -> concurrency notice is hidden
+  const hAllLocked = createHarness({
+    onHealth: health,
+    initialProps: {
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j1', fileId: 'other1', title: 'Other1.pdf', action: 'replace', startedAt: 1700000000000 },
+      ]),
+    },
+  });
+  const lockedSel = [
+    pdfItem('l1', 'L1.pdf', false),
+    pdfItem('l2', 'L2.pdf', false),
+    pdfItem('l3', 'L3.pdf', false),
+    pdfItem('l4', 'L4.pdf', false),
+  ];
+  const lockedCard = hAllLocked.ctx.onDriveItemsSelected({ drive: { selectedItems: lockedSel } });
+  const lockedParas = allParagraphTexts(lockedCard);
+  assert.equal(lockedParas.some((t) => /can run at once/i.test(t)), false, 'concurrency notice must be hidden when 0 files are runnable and slots are available');
+
+  // 2. Mixed 2 ready + 3 need_access with 0 active -> runnableStart (2) <= max_active_jobs (2) -> no concurrency notice
+  const hMixedFit = createHarness({ onHealth: health });
+  const mixedFitSel = [
+    pdfItem('r1', 'R1.pdf', true),
+    pdfItem('r2', 'R2.pdf', true),
+    pdfItem('l1', 'L1.pdf', false),
+    pdfItem('l2', 'L2.pdf', false),
+    pdfItem('l3', 'L3.pdf', false),
+  ];
+  const mixedFitCard = hMixedFit.ctx.onDriveItemsSelected({ drive: { selectedItems: mixedFitSel } });
+  assert.equal(allParagraphTexts(mixedFitCard).some((t) => /can run at once/i.test(t)), false);
+  const startBtnFit = mixedFitCard.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtnFit.text, 'Start OCR (5)');
+
+  // 3. Mixed 3 ready + 2 need_access with 0 active -> notice counts only 3 runnable files and avoids meta-UI phrasing
+  const hMixedOver = createHarness({ onHealth: health });
+  const mixedOverSel = [
+    pdfItem('r1', 'R1.pdf', true),
+    pdfItem('r2', 'R2.pdf', true),
+    pdfItem('r3', 'R3.pdf', true),
+    pdfItem('l1', 'L1.pdf', false),
+    pdfItem('l2', 'L2.pdf', false),
+  ];
+  const mixedOverCard = hMixedOver.ctx.onDriveItemsSelected({ drive: { selectedItems: mixedOverSel } });
+  const noticeEn = allParagraphTexts(mixedOverCard).find((t) => /can run at once/i.test(t));
+  assert.ok(noticeEn, 'expected concurrency notice when 3 runnable files exceed max_active_jobs=2');
+  assert.match(noticeEn, /Starting 3 files will start 2 now/);
+  assert.doesNotMatch(noticeEn, /report an active job limit notice/i);
+
+  // 4. pt-BR concurrency notices also avoid meta-UI phrasing
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const ptNone = hPt.ctx.formatConcurrencyNotice_(4, 0, 2);
+  const ptSome = hPt.ctx.formatConcurrencyNotice_(3, 1, 2);
+  assert.doesNotMatch(ptNone, /aviso de limite de tarefas ativas/i);
+  assert.doesNotMatch(ptSome, /aviso de limite de tarefas ativas/i);
+});
+
+test('pt-BR batch summaries and row failure notes use grammatical gender agreement for replace, flatten, revert, and legacy fallback', () => {
+  const h = createHarness({
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_rep', fileId: 'f_rep', title: 'Rep.pdf', action: 'replace', status: 'error', error: 'invalid_pdf' },
+        { jobId: 'j_flat', fileId: 'f_flat', title: 'Flat.pdf', action: 'flatten', status: 'error', error: 'invalid_pdf' },
+        { jobId: 'j_rev', fileId: 'f_rev', title: 'Rev.pdf', action: 'revert', status: 'error', error: 'replace_failed' },
+        { jobId: 'j_leg', fileId: 'f_leg', title: 'Legacy.pdf', action: 'legacy_unknown', status: 'error', error: 'invalid_pdf' },
+        { jobId: 'j_miss', fileId: 'f_miss', title: 'Missing.pdf', status: 'error', error: 'invalid_pdf' },
+      ]),
+    },
+  });
+
+  // Batch summaries: singular and plural for replace, flatten, revert, and unknown/missing fallback
+  assert.equal(h.ctx.formatBatchSummary_('replace', { started: 1 }), 'OCR iniciado para 1 PDF.');
+  assert.equal(h.ctx.formatBatchSummary_('replace', { started: 2 }), 'OCR iniciado para 2 PDFs.');
+  assert.equal(h.ctx.formatBatchSummary_('flatten', { started: 1 }), 'Cópia pesquisável iniciada para 1 PDF.');
+  assert.equal(h.ctx.formatBatchSummary_('flatten', { started: 3 }), 'Cópia pesquisável iniciada para 3 PDFs.');
+  assert.equal(h.ctx.formatBatchSummary_('revert', { started: 1 }), 'Reversão iniciada para 1 PDF.');
+  assert.equal(h.ctx.formatBatchSummary_('revert', { started: 2 }), 'Reversão iniciada para 2 PDFs.');
+  assert.equal(h.ctx.formatBatchSummary_(undefined, { started: 1 }), 'OCR iniciado para 1 PDF.');
+  assert.equal(h.ctx.formatBatchSummary_('unknown_action', { started: 2 }), 'OCR iniciado para 2 PDFs.');
+
+  // Row failure notes on Drive card
+  const card = h.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f_rep', 'Rep.pdf', true),
+        pdfItem('f_flat', 'Flat.pdf', true),
+        pdfItem('f_rev', 'Rev.pdf', true),
+        pdfItem('f_leg', 'Legacy.pdf', true),
+        pdfItem('f_miss', 'Missing.pdf', true),
+      ],
+    },
+  });
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+  assert.equal(rows[0].bottomLabel, 'Último OCR falhou: PDF inválido');
+  assert.equal(rows[1].bottomLabel, 'Última cópia pesquisável falhou: PDF inválido');
+  assert.equal(rows[2].bottomLabel, 'Última reversão falhou: Falha ao substituir');
+  assert.equal(rows[3].bottomLabel, 'Último OCR falhou: PDF inválido');
+  assert.equal(rows[4].bottomLabel, 'Último OCR falhou: PDF inválido');
+});
+test('buildStatusCard_ renders Open link and direct-open copy for created_elsewhere with result_id, and omits link without result_id', () => {
+  for (const [locale, expectedWithLink, expectedFallback] of [
+    ['en', /Open it directly below/i, /Check My Drive/i],
+    ['pt-BR', /Abra o arquivo diretamente abaixo/i, /Verifique o Meu Drive/i],
+  ]) {
+    const h = createHarness();
+    h.propsStore.OCR_UI_LANG = locale;
+    h.propsStore.OCR_JOBS = JSON.stringify([
+      {
+        jobId: 'j_ce_with_id',
+        fileId: 'SRC_1',
+        title: 'ScanWithId.pdf',
+        action: 'flatten',
+        status: 'error',
+        error: 'created_elsewhere',
+        result_id: 'COPY_FILE_42',
+        finishedAt: Date.now() - 30_000,
+      },
+      {
+        jobId: 'j_ce_no_id',
+        fileId: 'SRC_2',
+        title: 'ScanNoId.pdf',
+        action: 'flatten',
+        status: 'error',
+        error: 'created_elsewhere',
+        finishedAt: Date.now() - 10_000,
+      },
+    ]);
+    const card = h.ctx.buildStatusCard_();
+    const recentSection = card.sections.find((s) => s.widgets.some((w) => w.type === 'TextParagraph' && /ScanWithId\.pdf/.test(w.text)));
+    assert.ok(recentSection, `expected recent jobs section for ${locale}`);
+
+    const withIdParagraph = recentSection.widgets.find((w) => w.type === 'TextParagraph' && /ScanWithId\.pdf/.test(w.text));
+    assert.match(withIdParagraph.text, expectedWithLink, `expected direct-open copy for ${locale}`);
+
+    const noIdParagraph = recentSection.widgets.find((w) => w.type === 'TextParagraph' && /ScanNoId\.pdf/.test(w.text));
+    assert.match(noIdParagraph.text, expectedFallback, `expected fallback copy for ${locale}`);
+
+    const openButtons = recentSection.widgets.filter((w) => w.type === 'TextButton' && w.openLink);
+    assert.equal(openButtons.length, 1, `expected exactly one Open link button for ${locale}`);
+    assert.equal(openButtons[0].openLink.url, 'https://drive.google.com/file/d/COPY_FILE_42/view');
+    assert.match(openButtons[0].text, /ScanWithId/);
+  }
+});
+
+test('buildDriveCard_ demotes primary Start OCR and promoted Flatten buttons to TEXT when activeJobCount >= maxActiveJobs', () => {
+  const now = Date.now();
+  const makeTwoActiveJobs = () => [
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ];
+
+  // 1. Start OCR demoted to TEXT at full capacity (2 of 2)
+  const hStartFull = createHarness();
+  hStartFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hStartFull.propsStore.OCR_JOBS = JSON.stringify(makeTwoActiveJobs());
+  const startFullCard = hStartFull.ctx.buildDriveCard_([
+    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ]);
+  const startFullButtons = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton');
+  const startBtnFull = startFullButtons.find((b) => b.action && b.action.functionName === 'onOcrStart');
+  assert.ok(startBtnFull);
+  assert.equal(startBtnFull.style, 'TEXT');
+  const fullTexts = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
+  assert.match(fullTexts, /Up to 2 PDFs can run at once \(2 already running\)\. Wait for a running job to finish before starting another\./);
+
+  // 2. Promoted Flatten demoted to TEXT at full capacity (2 of 2)
+  const hFlatFull = createHarness({
+    onDriveFetch() {
+      return [200, { id: 'FLAT_1', name: 'Already.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+    },
+  });
+  hFlatFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hFlatFull.propsStore.OCR_JOBS = JSON.stringify([
+    ...makeTwoActiveJobs(),
+    { jobId: 'err_1', fileId: 'FLAT_1', title: 'Already.pdf', action: 'replace', status: 'error', error: 'already_searchable', finishedAt: now - 10_000 },
+  ]);
+  const flatFullCard = hFlatFull.ctx.buildDriveCard_([
+    { id: 'FLAT_1', title: 'Already.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ]);
+  const flatBtnFull = flatFullCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrFlatten');
+  assert.ok(flatBtnFull);
+  assert.equal(flatBtnFull.style, 'TEXT');
+
+  // 3. Under capacity (1 of 2): Start OCR stays FILLED
+  const hUnder = createHarness();
+  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hUnder.propsStore.OCR_JOBS = JSON.stringify([makeTwoActiveJobs()[0]]);
+  const underCard = hUnder.ctx.buildDriveCard_([
+    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+  ]);
+  const startBtnUnder = underCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrStart');
+  assert.ok(startBtnUnder);
+  assert.equal(startBtnUnder.style, 'FILLED');
+});
+
+test('runAction_ gates requestFileScope when active capacity is full and unblocks after syncActiveJobs_ clears finished jobs', () => {
+  const now = Date.now();
+  const ungrantedItem = { id: 'UNGRANTED_1', title: 'Locked.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false };
+
+  // 1. Active slots still full after syncActiveJobs_: skip requestFileScope, do not save pending, push status card with active-limit notice
+  let statusPollsFull = 0;
+  const hFull = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        statusPollsFull++;
+        return [200, {
+          jobs: {
+            act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
+            act_2: { status: 'queued', action: 'replace', queue_pos: 1 },
+          },
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hFull.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ]);
+  const resFull = hFull.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
+  assert.equal(statusPollsFull, 1, 'should sync once and reuse synced state in buildStatusCard_');
+  assert.equal(resFull.requestedFileScopes, undefined, 'must not trigger requestFileScope when full');
+  assert.equal(hFull.propsStore.OCR_PENDING, undefined, 'must not save pending queue when blocked on capacity');
+  assert.ok(resFull.navigation && resFull.navigation.op === 'pushCard' && resFull.navigation.card, 'should push status card');
+  assert.equal(resFull.navigation.card.header.title, 'OCR status');
+  const noticeText = resFull.navigation.card.sections[0].widgets[0].text;
+  assert.match(noticeText, /Active job limit reached \(2 of 2 running\)/);
+
+  // 2. Local cache looked full (2 of 2), but syncActiveJobs_ sees 1 finished -> proceed to requestFileScope
+  let statusPollsStale = 0;
+  const hStale = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        statusPollsStale++;
+        return [200, {
+          jobs: {
+            act_1: { status: 'done', action: 'replace', result_id: 'OTHER_1', pages: 3, run_s: 4.2 },
+            act_2: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
+          },
+        }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hStale.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hStale.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 15_000 },
+    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
+  ]);
+  const resStale = hStale.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
+  assert.equal(statusPollsStale, 1);
+  assert.deepEqual(resStale.requestedFileScopes, ['UNGRANTED_1']);
+  const savedPending = JSON.parse(hStale.propsStore.OCR_PENDING);
+  assert.deepEqual(savedPending.ids, ['UNGRANTED_1']);
+
+  // 3. Mixed batch (1 eligible + 1 need_access) fills the last slot (1 prior + 1 started = 2): skips requestFileScope and pushes status card with notice
+  let polledIds = null;
+  const hMixed = createHarness({
+    onDriveFetch() {
+      return [200, { id: 'GRANTED_1', name: 'Ready.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        return [200, { results: [{ fileId: 'GRANTED_1', http: 202, jobId: 'new_2' }], queued: 1 }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        polledIds = JSON.parse(params.payload).jobIds;
+        return [200, { jobs: { act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2 } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hMixed.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hMixed.propsStore.OCR_JOBS = JSON.stringify([
+    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
+  ]);
+  const resMixed = hMixed.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        { id: 'GRANTED_1', title: 'Ready.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+        ungrantedItem,
+      ],
+    },
+  });
+  assert.deepEqual(polledIds, ['act_1'], 'should poll only prior active job and skip newly created job');
+  assert.equal(resMixed.requestedFileScopes, undefined);
+  assert.equal(hMixed.propsStore.OCR_PENDING, undefined);
+  assert.ok(resMixed.navigation && resMixed.navigation.op === 'pushCard' && resMixed.navigation.card);
+  assert.match(resMixed.navigation.card.sections[0].widgets[0].text, /Active job limit reached \(2 of 2 running\)/);
+});
+
+test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLangChange, explicit lang overrides, and resetUiLangCache_', () => {
+  function countUiLangGets(h) {
+    return h.stats.propGetKeys.filter((k) => k === 'OCR_UI_LANG').length;
+  }
+  function makePdfs(n) {
+    return Array.from({ length: n }, (_, i) => pdfItem('f' + i, 'Scan_' + i + '.pdf', true));
+  }
+  function makeFailedJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-err-' + i,
+      fileId: 'f' + i,
+      title: 'Scan_' + i + '.pdf',
+      action: 'replace',
+      status: 'error',
+      error: 'already_searchable',
+      finishedAt: now - 60000,
+    }));
+  }
+  function makeStatusJobs(n, now) {
+    return Array.from({ length: n }, (_, i) => ({
+      jobId: 'j-done-' + i,
+      fileId: 'f' + i,
+      title: 'Doc_' + i + '.pdf',
+      action: 'replace',
+      status: 'done',
+      pages: 4,
+      run_s: 12,
+      result_id: 'f' + i,
+      finishedAt: now - 60000,
+    }));
+  }
+
+  // Homepage (0 jobs): at most 1 OCR_UI_LANG read
+  const hHome = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const homeCard = hHome.ctx.buildHomepageCard_();
+  assert.equal(homeCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hHome), 1);
+
+  // Drive card (1, 5, 10 ready PDFs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hDrive = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+    const card = hDrive.ctx.buildDriveCard_(makePdfs(count));
+    assert.equal(card.header.title, 'OCR for Drive');
+    assert.equal(countUiLangGets(hDrive), 1, `expected 1 OCR_UI_LANG read for ${count} ready PDFs`);
+  }
+
+  // Drive card (10 failed jobs): at most 1 OCR_UI_LANG read
+  const now = 1700000000000;
+  const hDriveFailed = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'pt-BR',
+      OCR_JOBS: JSON.stringify(makeFailedJobs(10, now)),
+    },
+  });
+  const failedCard = hDriveFailed.ctx.buildDriveCard_(makePdfs(10));
+  assert.equal(failedCard.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hDriveFailed), 1);
+
+  // Status card (1, 5, 10 jobs): at most 1 OCR_UI_LANG read each
+  for (const count of [1, 5, 10]) {
+    const hStatus = createHarness({
+      nowMs: now,
+      initialProps: {
+        OCR_UI_LANG: 'pt-BR',
+        OCR_JOBS: JSON.stringify(makeStatusJobs(count, now)),
+      },
+    });
+    const statusCard = hStatus.ctx.buildStatusCard_();
+    assert.equal(statusCard.header.title, 'Status do OCR');
+    assert.equal(countUiLangGets(hStatus), 1, `expected 1 OCR_UI_LANG read for ${count} status jobs`);
+  }
+
+  // onUiLangChange updates OCR_UI_LANG and cache in place: 0 OCR_UI_LANG reads after setUiLang_()
+  const hSwitch = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const toPt = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(toPt.navigation.card.header.title, 'OCR para Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  const toEn = hSwitch.ctx.onUiLangChange({
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['en'] } } } },
+  });
+  assert.equal(hSwitch.propsStore.OCR_UI_LANG, 'en');
+  assert.equal(toEn.navigation.card.header.title, 'OCR for Drive');
+  assert.equal(countUiLangGets(hSwitch), 0);
+
+  // Explicit lang overrides bypass getUiLang_() with 0 OCR_UI_LANG reads
+  const hExplicit = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hExplicit.ctx.msg_('pt-BR').app_title, 'OCR para Drive');
+  assert.equal(hExplicit.ctx.t_('app_title', null, 'pt-BR'), 'OCR para Drive');
+  assert.equal(hExplicit.ctx.plural_(2, 'activity_active_one', 'activity_active_other', null, 'pt-BR'), '2 tarefas ativas');
+  assert.equal(hExplicit.ctx.getLangName_('por', 'pt-BR'), 'Português');
+  assert.equal(hExplicit.ctx.getActionLabel_('flatten', 'pt-BR'), 'Cópia pesquisável');
+  assert.equal(countUiLangGets(hExplicit), 0);
+
+  // resetUiLangCache_() clears cached value so direct propsStore mutation is re-read
+  const hReset = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.propsStore.OCR_UI_LANG = 'pt-BR';
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(countUiLangGets(hReset), 1);
+  hReset.ctx.resetUiLangCache_();
+  assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(countUiLangGets(hReset), 2);
+});
+
+test('isOurResultMeta_ validates OCR ownership metadata across match, mismatch, missing fields, and null input', () => {
+  const { ctx } = createHarness();
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    true
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_edited',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: '',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: '' },
+    }),
+    false
+  );
+  assert.equal(ctx.isOurResultMeta_({ md5Checksum: 'md5_match' }), false);
+  assert.equal(ctx.isOurResultMeta_({}), false);
+  assert.equal(ctx.isOurResultMeta_(null), false);
+  assert.equal(ctx.isOurResultMeta_(undefined), false);
+});
+
+test('resolveOurResults_ handles dual prefetch precedence, shouldFetch=false, startedIds, syncUnreachable, and sparse items', () => {
+  const fetchedIds = [];
+  const { ctx, stats } = createHarness({
+    forbidSerialDriveGet: true,
+    onDriveFetch(req) {
+      const m = req.url.match(/\/drive\/v3\/files\/([^?]+)/);
+      const id = m ? decodeURIComponent(m[1]) : '';
+      fetchedIds.push(id);
+      if (id === 'pdf_fetch_true' || id === 'pdf_active_replace') {
+        return [200, { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } }];
+      }
+      return [200, { md5Checksum: 'm0', appProperties: {} }];
+    },
+  });
+
+  const basePrefetch = { pdf_shared: false, pdf_base_only: true };
+  const overridePrefetch = { pdf_shared: true, pdf_override_only: false };
+  const items = [
+    null,
+    undefined,
+    { id: 'pdf_shared', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_started', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_no_perm', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+    { id: 'doc_1', mimeType: 'application/vnd.google-apps.document', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_replace', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_revert', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ];
+  const activeFiles = {
+    pdf_active_replace: { replace: true },
+    pdf_active_revert: { revert: true },
+  };
+
+  // 1. shouldFetch: false (flatten) merges prefetched maps in order without calling UrlFetchApp.fetchAll or mutating inputs.
+  const flatRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, null, overridePrefetch],
+    shouldFetch: false,
+  });
+  assert.equal(stats.fetchAllCalls, 0);
+  assert.deepEqual(Object.assign({}, flatRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+  });
+  flatRes.pdf_mutated = true;
+  assert.equal(Object.prototype.hasOwnProperty.call(basePrefetch, 'pdf_mutated'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(overridePrefetch, 'pdf_mutated'), false);
+  assert.equal(basePrefetch.pdf_shared, false);
+
+  // 2. syncUnreachable: false excludes startedIds, active replace, active revert, non-PDF, unpermitted, and prefetched IDs.
+  fetchedIds.length = 0;
+  const normalRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: false,
+  });
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true']);
+  assert.deepEqual(Object.assign({}, normalRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+  });
+
+  // 3. syncUnreachable: true fetches active replace alongside eligible PDFs, while still excluding active revert and startedIds.
+  fetchedIds.length = 0;
+  const unreachableRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: true,
+  });
+  assert.equal(stats.fetchAllCalls, 2);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true', 'pdf_active_replace']);
+  assert.deepEqual(Object.assign({}, unreachableRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+    pdf_active_replace: true,
+  });
+});
+
+test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelection in <=2 fetchAll waves for 10 shortcuts', () => {
+  function buildShortcutFixture(count) {
+    const items = [];
+    const driveFiles = {};
+    const pendingEntries = [];
+    for (let i = 1; i <= count; i++) {
+      const scId = `sc_${i}`;
+      const pdfId = `pdf_${i}`;
+      items.push({
+        id: scId,
+        title: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      });
+      driveFiles[scId] = {
+        id: scId,
+        name: `Shortcut_${i}.pdf`,
+        mimeType: 'application/vnd.google-apps.shortcut',
+        shortcutDetails: { targetId: pdfId, targetMimeType: 'application/pdf' },
+      };
+      driveFiles[pdfId] = {
+        id: pdfId,
+        name: `Target_${i}.pdf`,
+        mimeType: 'application/pdf',
+        md5Checksum: `md5_${i}`,
+        appProperties: {},
+      };
+      pendingEntries.push({ id: scId, title: `Shortcut_${i}.pdf`, source: 'selection' });
+    }
+    return {
+      items,
+      driveFiles,
+      pendingJson: JSON.stringify({
+        entries: pendingEntries,
+        action: 'replace',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    };
+  }
+
+  // 1. onDriveItemsSelected with pending queue and 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f1 = buildShortcutFixture(10);
+  let submitted1 = [];
+  const h1 = createHarness({
+    initialProps: { OCR_PENDING: f1.pendingJson },
+    driveFiles: f1.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted1 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h1.ctx.onDriveItemsSelected({ drive: { selectedItems: f1.items } });
+  assert.equal(h1.stats.fetchAllCalls, 2, 'onDriveItemsSelected must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h1.stats.fetchAllBatchSizes, [10, 10], 'onDriveItemsSelected must issue 20 Drive v3 GETs');
+  assert.equal(submitted1.length, 10);
+  assert.equal(h1.propsStore.OCR_PENDING, undefined);
+
+  // 2. onOcrContinue draining queue with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f2 = buildShortcutFixture(10);
+  let submitted2 = [];
+  const h2 = createHarness({
+    initialProps: { OCR_PENDING: f2.pendingJson },
+    driveFiles: f2.driveFiles,
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const batchItems = JSON.parse(params.payload).items;
+        submitted2 = batchItems.slice();
+        return [200, {
+          results: batchItems.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })),
+        }];
+      }
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const contRes = h2.ctx.onOcrContinue({ drive: { selectedItems: f2.items } });
+  assert.equal(contRes.navigation.op, 'updateCard');
+  assert.equal(h2.stats.fetchAllCalls, 2, 'onOcrContinue must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h2.stats.fetchAllBatchSizes, [10, 10], 'onOcrContinue must issue 20 Drive v3 GETs');
+  assert.equal(submitted2.length, 10);
+  assert.equal(h2.propsStore.OCR_PENDING, undefined);
+
+  // 3. runAction_ on batch start failure with 10 granted shortcuts -> 2 waves, 20 Drive GETs
+  const f3 = buildShortcutFixture(10);
+  const h3 = createHarness({
+    driveFiles: f3.driveFiles,
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [503, { error: 'queue_full' }];
+      if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const failRes = h3.ctx.onOcrStart({ drive: { selectedItems: f3.items } });
+  assert.equal(failRes.navigation.op, 'updateCard');
+  assert.equal(h3.stats.fetchAllCalls, 2, 'runAction_ batch failure must issue exactly 2 fetchAll waves');
+  assert.deepEqual(h3.stats.fetchAllBatchSizes, [10, 10], 'runAction_ batch failure must issue 20 Drive v3 GETs');
+  assert.match(failRes.navigation.card.sections[0].widgets[0].text, /queue is full/i);
+});
+
+test('buildDriveCard_ and renderCurrentCard_ fall back to resolveSelectedItems_ when resolvedSelection is omitted or null, and preserve 401 reauth', () => {
+  const shortcutItem = {
+    id: 'sc_fb',
+    title: 'Fallback.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  };
+  const driveFiles = {
+    sc_fb: {
+      id: 'sc_fb',
+      name: 'Fallback.pdf',
+      mimeType: 'application/vnd.google-apps.shortcut',
+      shortcutDetails: { targetId: 'pdf_fb', targetMimeType: 'application/pdf' },
+    },
+    pdf_fb: {
+      id: 'pdf_fb',
+      name: 'TargetFallback.pdf',
+      mimeType: 'application/pdf',
+      md5Checksum: 'm_fb',
+      appProperties: {},
+    },
+  };
+
+  // Early return from reconcilePendingQueue_ sets resolvedSelection to null
+  const hEarly = createHarness({ driveFiles });
+  const recEmpty = hEarly.ctx.reconcilePendingQueue_([shortcutItem]);
+  assert.equal(recEmpty.resolvedSelection, null);
+  assert.equal(hEarly.stats.fetchAllCalls, 0);
+
+  // buildDriveCard_ without resolvedSelection resolves once (2 waves)
+  hEarly.ctx.buildDriveCard_([shortcutItem]);
+  assert.equal(hEarly.stats.fetchAllCalls, 2);
+  assert.deepEqual(hEarly.stats.fetchAllBatchSizes, [1, 1]);
+
+  // renderCurrentCard_ with explicit null resolvedSelection resolves once (2 waves)
+  const hRender = createHarness({ driveFiles });
+  hRender.ctx.renderCurrentCard_([shortcutItem], [], {}, [], 'replace', null, null);
+  assert.equal(hRender.stats.fetchAllCalls, 2);
+  assert.deepEqual(hRender.stats.fetchAllBatchSizes, [1, 1]);
+
+  // 401 auth failure in resolveSelectedItems_ returns reauth card before buildDriveCard_
+  const pendingJson = JSON.stringify({
+    entries: [{ id: 'sc_fb', title: 'Fallback.pdf', source: 'selection' }],
+    action: 'replace',
+    lang: 'por+eng',
+    t: 1700000000000,
+  });
+  const hAuthSelect = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authSelectCard = hAuthSelect.ctx.onDriveItemsSelected({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(hAuthSelect.stats.fetchAllCalls, 1);
+  assert.equal(authSelectCard.header.title, hAuthSelect.ctx.t_('reauth_title'));
+
+  const hAuthCont = createHarness({
+    initialProps: { OCR_PENDING: pendingJson },
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authContRes = hAuthCont.ctx.onOcrContinue({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authContRes.navigation.op, 'pushCard');
+  assert.equal(authContRes.navigation.card.header.title, hAuthCont.ctx.t_('reauth_title'));
+  assert.equal(hAuthCont.stats.fetchAllCalls, 1);
+
+  const hAuthStart = createHarness({
+    onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+  });
+  const authStartRes = hAuthStart.ctx.onOcrStart({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(authStartRes.navigation.op, 'pushCard');
+  assert.equal(authStartRes.navigation.card.header.title, hAuthStart.ctx.t_('reauth_title'));
+  assert.equal(hAuthStart.stats.fetchAllCalls, 1);
+});
+
+test('Storage helpers memoize per execution with at most 1 read per key in runAction_ and onDriveItemsSelected', () => {
+  function countPropGets(h, key) {
+    return h.stats.propGetKeys.filter((k) => k === key).length;
+  }
+  function countCacheGets(h, key) {
+    return h.stats.cacheGetKeys.filter((k) => k === key).length;
+  }
+
+  // 1. onDriveItemsSelected with an active pending queue reads each storage key at most once
+  const now = 1700000000000;
+  const hSelect = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'por+eng',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_old', fileId: 'f_old', title: 'Old.pdf', action: 'replace', status: 'done', finishedAt: now - 60000 },
+      ]),
+      OCR_PENDING: JSON.stringify({
+        entries: [
+          { id: 'f1', title: 'One.pdf', source: 'selection' },
+          { id: 'f2', title: 'Two.pdf', source: 'selection' },
+        ],
+        action: 'replace',
+        lang: 'por+eng',
+        t: now,
+      }),
+    },
+    driveFiles: {
+      f1: { id: 'f1', name: 'One.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, { results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hSelect.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  hSelect.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f1', 'One.pdf', true),
+        pdfItem('f2', 'Two.pdf', false),
+      ],
+    },
+  });
+  assert.ok(countPropGets(hSelect, 'OCR_JOBS') <= 1, 'OCR_JOBS should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_PENDING') <= 1, 'OCR_PENDING should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_LANG') <= 1, 'OCR_LANG should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_UI_LANG') <= 1, 'OCR_UI_LANG should be read at most once in onDriveItemsSelected');
+  assert.ok(countCacheGets(hSelect, 'OCR_SERVER_HEALTH') <= 1, 'OCR_SERVER_HEALTH should be read at most once in onDriveItemsSelected');
+  assert.equal(JSON.parse(hSelect.propsStore.OCR_JOBS).length, 2);
+
+  // 2. runAction_ starting 1 permitted PDF + hitting active limit for 1 ungranted PDF -> buildStatusCard_
+  //    Exercises getUserLang_, loadJobs_, appendJobs_ (loadJobs_+saveJobs_), loadJobs_, getMaxActiveJobs_, buildStatusCard_
+  const hRun = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'por+eng',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_act', fileId: 'f_other', title: 'Other.pdf', action: 'replace', startedAt: now - 1000 },
+      ]),
+    },
+    driveFiles: {
+      f_ok: { id: 'f_ok', name: 'Ok.pdf', mimeType: 'application/pdf', md5Checksum: 'm_ok', appProperties: {} },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, { results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })) }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { j_act: { status: 'running', action: 'replace' } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hRun.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  const runRes = hRun.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('f_ok', 'Ok.pdf', true),
+        pdfItem('f_need', 'Need.pdf', false),
+      ],
+    },
+  });
+  assert.equal(runRes.navigation.op, 'pushCard');
+  assert.equal(countPropGets(hRun, 'OCR_JOBS'), 1, 'OCR_JOBS must be read exactly once across runAction_');
+  assert.equal(countPropGets(hRun, 'OCR_LANG'), 1, 'OCR_LANG must be read exactly once across runAction_');
+  assert.ok(countPropGets(hRun, 'OCR_PENDING') <= 1, 'OCR_PENDING must be read at most once across runAction_');
+  assert.ok(countPropGets(hRun, 'OCR_UI_LANG') <= 1, 'OCR_UI_LANG must be read at most once across runAction_');
+  assert.equal(countCacheGets(hRun, 'OCR_SERVER_HEALTH'), 1, 'OCR_SERVER_HEALTH must be read exactly once across runAction_');
+  assert.equal(JSON.parse(hRun.propsStore.OCR_JOBS).length, 2);
+});
+
+test('Storage memoization supports write-through, mutation isolation, pending TTL expiration, unsupported_language invalidation, and resetStorageCaches_', () => {
+  function countPropGets(h, key) {
+    return h.stats.propGetKeys.filter((k) => k === key).length;
+  }
+  function countCacheGets(h, key) {
+    return h.stats.cacheGetKeys.filter((k) => k === key).length;
+  }
+
+  // 1. loadJobs_ / saveJobs_: mutation isolation and write-through
+  const hJobs = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([{ jobId: 'j1', fileId: 'f1', title: 'A.pdf', action: 'replace' }]),
+    },
+  });
+  const loaded1 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  // Mutate returned record without saving; subsequent loadJobs_() must not observe the mutation
+  loaded1[0].status = 'error';
+  loaded1.push({ jobId: 'unsaved', fileId: 'f2' });
+  const loaded2 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  assert.equal(loaded2.length, 1);
+  assert.equal(loaded2[0].status, undefined);
+  // Write-through updates cache and isolates against post-save mutations
+  const toSave = [{ jobId: 'j2', fileId: 'f2', title: 'B.pdf', action: 'flatten' }];
+  hJobs.ctx.saveJobs_(toSave);
+  toSave[0].title = 'Mutated.pdf';
+  const loaded3 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  assert.equal(loaded3.length, 1);
+  assert.equal(loaded3[0].jobId, 'j2');
+  assert.equal(loaded3[0].title, 'B.pdf');
+
+  // 2. getUserLang_ / setUserLang_ / onOcrLangChange write-through with 0 reads on reset re-render
+  const hLang = createHarness({ initialProps: { OCR_LANG: 'fra' } });
+  hLang.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  const saveLangRes = hLang.ctx.onOcrLangChange({
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['eng', 'fra'] } } } },
+  });
+  assert.ok(saveLangRes.notification);
+  assert.equal(hLang.ctx.getUserLang_(), 'eng+fra');
+  assert.equal(countPropGets(hLang, 'OCR_LANG'), 0);
+  const resetLangRes = hLang.ctx.onOcrLangChange({
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: [] } } } },
+  });
+  assert.equal(resetLangRes.navigation.op, 'updateCard');
+  assert.equal(hLang.propsStore.OCR_LANG, 'por+eng');
+  assert.equal(hLang.ctx.getUserLang_(), 'por+eng');
+  assert.equal(countPropGets(hLang, 'OCR_LANG'), 0);
+
+  // 3. loadPending_ absent-key caching, write-through, mutation isolation, and TTL expiration on cached hits
+  const now = 1700000000000;
+  const hPend = createHarness({ nowMs: now });
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1, 'absent OCR_PENDING should be read only once');
+
+  hPend.ctx.savePending_([{ id: 'p1', title: 'P1.pdf', source: 'selection' }], 'replace', 'por+eng', 'Notice');
+  const p1 = hPend.ctx.loadPending_();
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+  assert.deepEqual(Array.from(p1.ids), ['p1']);
+  assert.equal(p1.batchNotice, 'Notice');
+  // Mutating returned pending object does not corrupt cached state
+  p1.ids.push('mutated');
+  p1.entries[0].title = 'Mutated';
+  const p2 = hPend.ctx.loadPending_();
+  assert.deepEqual(Array.from(p2.ids), ['p1']);
+  assert.equal(p2.entries[0].title, 'P1.pdf');
+
+  // Advance clock past PENDING_TTL_MS: cached hit must expire and delete OCR_PENDING
+  hPend.advanceTime(hPend.ctx.PENDING_TTL_MS + 1);
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.propsStore.OCR_PENDING, undefined);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+
+  // clearPending_ writes through null so subsequent loadPending_() does not re-read
+  hPend.ctx.savePending_(['p2'], 'flatten', 'eng');
+  assert.deepEqual(Array.from(hPend.ctx.loadPending_().ids), ['p2']);
+  hPend.ctx.clearPending_();
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.propsStore.OCR_PENDING, undefined);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+
+  // 4. getServerHealth_ memoization, clone isolation, and unsupported_language invalidation (even if ScriptCache.remove throws)
+  let healthCalls = 0;
+  const hHealth = createHarness({
+    cacheRemoveThrows: true,
+    onHealth() {
+      healthCalls++;
+      const payload = healthCalls === 1
+        ? { languages: ['por', 'eng', 'fra'], max_active_jobs: 3 }
+        : { languages: ['por', 'eng'], max_active_jobs: 4 };
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify(payload); },
+      };
+    },
+  });
+  const hh1 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 1);
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
+  hh1.languages.push('mutated');
+  hh1.maxActiveJobs = 99;
+  const hh2 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 1);
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
+  assert.deepEqual(Array.from(hh2.languages), ['por', 'eng', 'fra']);
+  assert.equal(hh2.maxActiveJobs, 3);
+
+  // unsupported_language clears serverHealthCache_ even when cache.remove throws
+  const classified = hHealth.ctx.classifySubmissionHttpError_(400, { error_code: 'unsupported_language' });
+  assert.equal(classified.isStaleLanguage, true);
+  // Clear ScriptCache manually here since cacheRemoveThrows prevented ScriptCache deletion in this harness
+  hHealth.scriptCache.delete('OCR_SERVER_HEALTH');
+  const hh3 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 2, 'unsupported_language must invalidate in-memory serverHealthCache_');
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 2);
+  assert.deepEqual(Array.from(hh3.languages), ['por', 'eng']);
+  assert.equal(hh3.maxActiveJobs, 4);
+
+  // 5. resetStorageCaches_() clears all 5 storage caches so direct store mutations are re-read
+  const hReset = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'eng',
+      OCR_JOBS: JSON.stringify([{ jobId: 'j0', fileId: 'f0', title: 'Zero.pdf' }]),
+      OCR_PENDING: JSON.stringify({ ids: ['p0'], action: 'replace', lang: 'eng', t: now }),
+    },
+  });
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['eng'], maxActiveJobs: 2 }));
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(hReset.ctx.getUserLang_(), 'eng');
+  assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j0');
+  assert.equal(hReset.ctx.loadPending_().ids[0], 'p0');
+  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 2);
+
+  hReset.propsStore.OCR_UI_LANG = 'pt-BR';
+  hReset.propsStore.OCR_LANG = 'por+fra';
+  hReset.propsStore.OCR_JOBS = JSON.stringify([{ jobId: 'j1', fileId: 'f1', title: 'One.pdf' }]);
+  hReset.propsStore.OCR_PENDING = JSON.stringify({ ids: ['p1'], action: 'flatten', lang: 'por', t: now });
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'fra'], maxActiveJobs: 5 }));
+
+  hReset.ctx.resetStorageCaches_();
+  assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(hReset.ctx.getUserLang_(), 'por+fra');
+  assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j1');
+  assert.equal(hReset.ctx.loadPending_().ids[0], 'p1');
+  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 5);
+  assert.equal(countPropGets(hReset, 'OCR_UI_LANG'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_LANG'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_JOBS'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_PENDING'), 2);
+  assert.equal(countCacheGets(hReset, 'OCR_SERVER_HEALTH'), 2);
+});
+
+test('buildReauthCard_ renders primary FILLED permissions OpenLink above secondary Back to OCR status button in en and pt-BR', () => {
+  const cases = [
+    {
+      lang: 'en',
+      title: 'Re-authorization required',
+      permsLabel: 'Manage Google permissions',
+      backLabel: 'Back to OCR status',
+    },
+    {
+      lang: 'pt-BR',
+      title: 'Reautorização necessária',
+      permsLabel: 'Gerenciar permissões do Google',
+      backLabel: 'Voltar para o status do OCR',
+    },
+  ];
+
+  for (const tc of cases) {
+    const h = createHarness({ initialProps: { OCR_UI_LANG: tc.lang } });
+    const card = h.ctx.buildReauthCard_();
+    assert.equal(card.header.title, tc.title);
+    assert.equal(card.sections.length, 1);
+    const buttons = card.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(buttons.length, 2, `${tc.lang}: expected 2 buttons on reauth card`);
+
+    assert.equal(buttons[0].text, tc.permsLabel);
+    assert.equal(buttons[0].style, 'FILLED');
+    assert.ok(buttons[0].openLink, `${tc.lang}: expected openLink on permissions button`);
+    assert.equal(buttons[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(buttons[0].action, null);
+
+    assert.equal(buttons[1].text, tc.backLabel);
+    assert.equal(buttons[1].style, 'TEXT');
+    assert.equal(buttons[1].openLink, null);
+    assert.equal(buttons[1].action.functionName, 'onOcrStatusRefresh');
+  }
+});
+
+test('syncActiveJobs_ sets sticky authFailed on HTTP 401 and renders permissions OpenLink in Drive and Status banners only on 401', () => {
+  const activeJob = { jobId: 'j_401', fileId: 'f_401', title: 'Locked.pdf', action: 'replace', startedAt: 1700000000000 };
+  const activeJob2 = { jobId: 'j_500', fileId: 'f_500', title: 'Other.pdf', action: 'replace', startedAt: 1700000000000 };
+  const locales = [
+    { lang: 'en', permsLabel: 'Manage Google permissions', refreshDrive: 'Refresh status', refreshStatus: 'Refresh' },
+    { lang: 'pt-BR', permsLabel: 'Gerenciar permissões do Google', refreshDrive: 'Atualizar status', refreshStatus: 'Atualizar' },
+  ];
+
+  for (const loc of locales) {
+    // 1. /jobs/status HTTP 401 -> authFailed: true, permissions OpenLink rendered in Drive and Status cards
+    const h401 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [401, { error: 'unauthorized' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const sync401 = h401.ctx.syncActiveJobs_(h401.ctx.loadJobs_());
+    assert.equal(sync401.authFailed, true, `${loc.lang}: expected authFailed=true on /jobs/status 401`);
+    assert.equal(sync401.unreachable, true);
+    assert.equal(sync401.banner, h401.ctx.t_('banner_auth_expired'));
+
+    const driveCard401 = h401.ctx.buildDriveCard_([pdfItem('f_401', 'Locked.pdf', true)]);
+    const driveBannerBtns401 = driveCard401.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(driveBannerBtns401.length, 2, `${loc.lang}: Drive 401 banner should include permissions link and refresh`);
+    assert.equal(driveBannerBtns401[0].text, loc.permsLabel);
+    assert.equal(driveBannerBtns401[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(driveBannerBtns401[1].text, loc.refreshDrive);
+    assert.equal(driveBannerBtns401[1].action.functionName, 'onOcrDriveRefresh');
+
+    const statusCard401 = h401.ctx.buildStatusCard_();
+    const statusBannerBtns401 = statusCard401.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(statusBannerBtns401.length, 2, `${loc.lang}: Status 401 banner should include permissions link and refresh`);
+    assert.equal(statusBannerBtns401[0].text, loc.permsLabel);
+    assert.equal(statusBannerBtns401[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(statusBannerBtns401[1].text, loc.refreshStatus);
+    assert.equal(statusBannerBtns401[1].action.functionName, 'onOcrStatusRefresh');
+
+    // 2. /jobs/<id> 404-fallback HTTP 401 stays sticky even when a later job returns HTTP 500
+    const hFallback401 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob, activeJob2]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [404, { error: 'not found' }];
+        if (url.endsWith('/jobs/j_401')) return [401, { error: 'unauthorized' }];
+        if (url.endsWith('/jobs/j_500')) return [500, { error: 'internal' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const syncFallback = hFallback401.ctx.syncActiveJobs_(hFallback401.ctx.loadJobs_());
+    assert.equal(syncFallback.authFailed, true, `${loc.lang}: authFailed must stay sticky across /jobs/<id> fallback loop`);
+    assert.ok(syncFallback.banner);
+
+    const statusFallbackCard = hFallback401.ctx.buildStatusCard_();
+    const fallbackPermsBtn = statusFallbackCard.sections[0].widgets.find((w) => w.type === 'TextButton' && w.openLink);
+    assert.ok(fallbackPermsBtn, `${loc.lang}: expected permissions link on sticky fallback 401 banner`);
+    assert.equal(fallbackPermsBtn.text, loc.permsLabel);
+    assert.equal(fallbackPermsBtn.openLink.url, 'https://myaccount.google.com/permissions');
+
+    // 3. Non-401 banner (HTTP 503) sets authFailed: false and omits permissions OpenLink
+    const h503 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [503, { error: 'unavailable' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const sync503 = h503.ctx.syncActiveJobs_(h503.ctx.loadJobs_());
+    assert.equal(sync503.authFailed, false, `${loc.lang}: expected authFailed=false on HTTP 503`);
+    assert.equal(sync503.unreachable, true);
+
+    const driveCard503 = h503.ctx.buildDriveCard_([pdfItem('f_401', 'Locked.pdf', true)]);
+    const driveBannerBtns503 = driveCard503.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(driveBannerBtns503.length, 1, `${loc.lang}: Drive non-401 banner must omit permissions link`);
+    assert.equal(driveBannerBtns503[0].openLink, null);
+    assert.equal(driveBannerBtns503[0].action.functionName, 'onOcrDriveRefresh');
+
+    const statusCard503 = h503.ctx.buildStatusCard_();
+    const statusBannerBtns503 = statusCard503.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(statusBannerBtns503.length, 1, `${loc.lang}: Status non-401 banner must omit permissions link`);
+    assert.equal(statusBannerBtns503[0].openLink, null);
+    assert.equal(statusBannerBtns503[0].action.functionName, 'onOcrStatusRefresh');
+  }
+
+  // 4. Pre-synced opts without authFailed safely default to false in buildStatusCard_
+  const hPreSynced = createHarness();
+  const preSyncedCard = hPreSynced.ctx.buildStatusCard_(null, {
+    jobs: [activeJob],
+    liveStates: {},
+    banner: 'Could not refresh job status right now. Click Refresh to try again.',
+    unreachable: true,
+    dirty: false,
+  });
+  const preSyncedBtns = preSyncedCard.sections[0].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(preSyncedBtns.length, 1, 'pre-synced opts without authFailed must omit permissions link');
+  assert.equal(preSyncedBtns[0].openLink, null);
+  assert.equal(preSyncedBtns[0].action.functionName, 'onOcrStatusRefresh');
 });
 
 let passed = 0;

@@ -4,7 +4,7 @@
 Outputs in OUTDIR: ar, he (pure RTL) and arm, hem (RTL with Latin text and numbers inline), each as
 <name>.png, <name>.pdf (image without text) and <name>_gt.txt (logical reference text).
 The text is made up and rendered with DejaVu Sans via Pillow+raqm; it is not a real scan.
-Uso: make_rtl_pages.py OUTDIR
+Usage: make_rtl_pages.py OUTDIR
 """
 import subprocess
 import sys

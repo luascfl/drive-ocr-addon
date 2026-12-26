@@ -23,10 +23,10 @@ From the repository root, run the idempotent setup wizard:
 The wizard will:
 
 1. Check required and optional local prerequisites (`python3`, `curl`, `clasp`, `ssh`).
-2. Detect any existing values in `/etc/ocr/env`, `~/.cache/ocr_host`, `~/.cache/ocr_micro_ip`, and `.clasp.json` and offer them as defaults.
-3. Prompt for your server IP, public HTTPS hostname, `OCR_MAX_PAGES`, `OCR_ALLOWED_AUD` (with optional discovery from `auth_rejected` logs), and Apps Script ID (`CLASP_SCRIPT_ID`).
+2. Detect any existing values in `.env`, `/etc/ocr/env`, legacy cache files (`~/.cache/ocr_host`, `~/.cache/ocr_micro_ip`), and `.clasp.json` and offer them as defaults.
+3. Prompt for your server IP, public HTTPS hostname, `OCR_MAX_PAGES`, `OCR_ALLOWED_AUD` (offering `placeholder.apps.googleusercontent.com` for initial server bootstrap or discovering it from `auth_rejected` logs), and Apps Script ID (`CLASP_SCRIPT_ID`).
 4. Validate all inputs before writing files.
-5. Write local deploy config (`~/.cache/ocr_host`, `~/.cache/ocr_micro_ip`, and `.clasp.json`), invoke `deploy/setup.sh`, and push the add-on via `deploy/push-addon.sh`.
+5. Write local deploy config to `.env` (mode `600`, gitignored — saving `OCR_HOST` and optional `OCR_PUBLIC_IP` / `CLASP_SCRIPT_ID`, never server secrets), keep legacy `~/.cache/*` files and `.clasp.json` in sync, invoke `deploy/setup.sh`, and push the add-on via `deploy/push-addon.sh`.
 
 Re-running `./deploy/init-self-host.sh` later (for example, to update `OCR_HOST`, `OCR_ALLOWED_AUD`, or `CLASP_SCRIPT_ID`) is safe and idempotent: it **preserves your existing `OCR_TOKEN`** in `/etc/ocr/env` and updates only the values you change.
 
@@ -119,13 +119,12 @@ curl -fsS https://<your-host>/health
    npm install -g @google/clasp
    clasp login
    ```
-3. Configure your host and Script ID either with `./deploy/init-self-host.sh --skip-server` or manually:
+3. Configure your host and Script ID in `.env` (mode `600`, gitignored; see `.env.example`) either with `./deploy/init-self-host.sh --skip-server` or manually:
    ```bash
-   mkdir -p ~/.cache
-   printf '%s\n' '<your-host>' > ~/.cache/ocr_host
-   printf '{"scriptId":"<your-script-id>","rootDir":"addon"}\n' > .clasp.json
+   install -m 600 /dev/null .env
+   printf 'OCR_HOST=%s\nCLASP_SCRIPT_ID=%s\n' '<your-host>' '<your-script-id>' > .env
    ```
-   `.clasp.json` is listed in `.gitignore` and stays local.
+   Both `.env` and `.clasp.json` are listed in `.gitignore` and stay local. `deploy/push-addon.sh` reads `OCR_HOST` and `CLASP_SCRIPT_ID` from `.env` automatically (falling back to `.clasp.json` for the Script ID).
 4. Preview and push the add-on:
    ```bash
    ./deploy/push-addon.sh --dry-run
@@ -180,6 +179,8 @@ If you prefer not to install `clasp`:
 
 ### Updating a deployed instance
 
+`deploy/update.sh` and `deploy/push-addon.sh` automatically load `OCR_HOST`, `OCR_PUBLIC_IP`, and `CLASP_SCRIPT_ID` from the local `.env` file written by `./deploy/init-self-host.sh` (if `OCR_SSH_KEY` is not yet set in `.env` or the environment, `deploy/update.sh` prompts once and offers to save it to `.env`).
+
 ```bash
 # 1. Update the server (waits until idle if --wait is passed)
 ./deploy/update.sh --check
@@ -199,6 +200,6 @@ If you prefer not to install `clasp`:
 | Caddy fails to obtain a TLS certificate / HTTPS timeout | Cloud firewall blocks TCP 80 or 443, or `OCR_HOST` DNS does not point to the VM's public IP. | Allow inbound TCP 80 and 443 in your cloud security list, verify `dig +short <host>`, and restart Caddy (`sudo systemctl restart caddy`). |
 | `clasp push` fails with Apps Script API error | Apps Script API is disabled or `clasp` is not logged in. | Enable the API at `https://script.google.com/home/usersettings` and run `clasp login`. |
 | `deploy/push-addon.sh` says `git working tree is dirty` | Uncommitted local changes exist in the repo. | Commit/stash your changes or run `./deploy/push-addon.sh --allow-dirty`. |
-| `overlay_unavailable` error on a PDF | The PDF has a CropBox different from its MediaBox or `qpdf` is missing on the server. | Use **Flatten and re-OCR** in the Drive sidebar, and verify `qpdf` is installed on the server. |
+| `overlay_unavailable` error on a PDF | The PDF has a CropBox different from its MediaBox or `qpdf` is missing on the server. | Use **Create searchable copy** in the Drive sidebar, and verify `qpdf` is installed on the server. |
 | `too_many_pages` error | The PDF exceeds `OCR_MAX_PAGES` (`60` by default in `deploy/setup.sh`, `100` when running `server/ocr_server.py` directly). | Re-run `sudo OCR_MAX_PAGES=100 OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh` if your VM has sufficient RAM/CPU. |
 | Server fails to start | Syntax error or missing env file. | Inspect `sudo systemctl status ocr` and `sudo journalctl -u ocr -n 100 --no-pager`. |

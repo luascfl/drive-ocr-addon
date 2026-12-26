@@ -42,29 +42,30 @@ def main():
     ap.add_argument("--pages", default="1-12"); ap.add_argument("--dpi", type=int, default=300)
     ap.add_argument("--variants", default=",".join(V)); ap.add_argument("--langs", default="por+eng")
     ap.add_argument("--best-tessdata-dir", help="Directory with the tessdata_best models")
-    ap.add_argument("--work-dir", default=".context/workflow/ralph",
-                    help="Parent directory of the temporaries, removed when finished")
+    ap.add_argument("--work-dir", default=None,
+                    help="Parent directory for temporary files (defaults to the system temp directory)")
     a = ap.parse_args()
     try:
         p1, p2 = (int(x) for x in a.pages.split("-"))
     except ValueError:
-        ap.error("--pages deve ter formato inicio-fim")
+        ap.error("--pages must use start-end format")
     if p1 < 1 or p2 < p1 or a.dpi < 1:
-        ap.error("Paginas e DPI devem ser positivos; fim >= inicio")
+        ap.error("Pages and DPI must be positive, and end >= start")
     names = a.variants.split(",")
     if any(name not in V for name in names):
-        ap.error("Variante desconhecida; opcoes: " + ",".join(V))
+        ap.error("Unknown variant; options: " + ",".join(V))
     if any(V[name][2] for name in names) and not a.best_tessdata_dir:
-        ap.error("Variantes best exigem --best-tessdata-dir")
+        ap.error("Best variants require --best-tessdata-dir")
     
     ref_raw = Path(a.ref).read_text(encoding="utf-8")
     ref_norm = ref_raw.lower()
     ref_clean = normalize_whitespace(ref_norm)
     ref_t = tokenize(ref_norm)
     if not ref_t:
-        ap.error("Referencia sem tokens")
+        ap.error("Reference text has no tokens")
         
-    Path(a.work_dir).mkdir(parents=True, exist_ok=True)
+    if a.work_dir:
+        Path(a.work_dir).mkdir(parents=True, exist_ok=True)
     w = Path(tempfile.mkdtemp(prefix="bench_", dir=a.work_dir))
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
     try:

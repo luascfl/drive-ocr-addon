@@ -16,6 +16,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=deploy/dotenv-helpers.sh
+source "$ROOT/deploy/dotenv-helpers.sh"
+# shellcheck source=deploy/i18n.sh
+. "$ROOT/deploy/i18n.sh"
+i18n_init ""
 SERVER_SRC="$ROOT/server/ocr_server.py"
 VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
@@ -24,116 +29,11 @@ CHECK_ONLY=0
 DRY_RUN=0
 WAIT_SECONDS=0
 ALLOW_DIRTY=0
+SHOW_HELP=0
+CLI_LANG=""
 
 usage() {
-  cat <<'EOF'
-usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
-
-  --check          inspect the release and server health; never uploads or restarts
-  --dry-run        validate local release files and print the deployment plan; no network action
-  --wait SECONDS   wait up to SECONDS for busy=false and queued=0 before deploying (default: fail immediately)
-  --allow-dirty    allow deploying from a dirty git working tree (prints a warning)
-EOF
-}
-
-expand_tilde() {
-  case "$1" in
-    '~') printf '%s\n' "$HOME" ;;
-    '~/'*) printf '%s\n' "$HOME/${1#~/}" ;;
-    *) printf '%s\n' "$1" ;;
-  esac
-}
-
-load_dotenv() {
-  local env_file="$1"
-  [ -f "$env_file" ] || return 0
-  local line key val
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "$line" in ''|'#'*) continue ;; esac
-    case "$line" in export\ *) line="${line#export }" ;; esac
-    case "$line" in *=*) ;; *) continue ;; esac
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
-    if [ -z "${!key:-}" ]; then
-      printf -v "$key" '%s' "$val"
-    fi
-  done < "$env_file"
-}
-
-save_dotenv_values() {
-  local env_file="$1"
-  shift
-  python3 - "$env_file" "$@" <<'PY'
-import os
-import pathlib
-import re
-import sys
-import tempfile
-
-env_path = pathlib.Path(sys.argv[1])
-args = sys.argv[2:]
-if len(args) % 2 != 0:
-    raise SystemExit("internal error: save_dotenv_values expects KEY VALUE pairs")
-
-updates = {}
-order = []
-for idx in range(0, len(args), 2):
-    key, value = args[idx], args[idx + 1]
-    if key not in updates:
-        order.append(key)
-    updates[key] = value
-
-
-def format_val(value: str) -> str:
-    if value == "" or any(ch.isspace() or ch in '#"\'$' for ch in value):
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return value
-
-
-lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-seen = set()
-key_re = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
-new_lines = []
-for line in lines:
-    match = key_re.match(line)
-    if match and match.group(2) in updates:
-        prefix, key = match.group(1), match.group(2)
-        if key not in seen:
-            new_lines.append(f"{prefix}{key}={format_val(updates[key])}")
-            seen.add(key)
-        continue
-    new_lines.append(line)
-
-for key in order:
-    if key not in seen:
-        new_lines.append(f"{key}={format_val(updates[key])}")
-
-env_path.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
-try:
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        if new_lines:
-            fh.write("\n".join(new_lines) + "\n")
-    os.replace(tmp_name, env_path)
-    os.chmod(env_path, 0o600)
-except Exception:
-    if os.path.exists(tmp_name):
-        os.unlink(tmp_name)
-    raise
-PY
+  printf '%s\n' "$(i18n_msg update_usage)"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -144,11 +44,30 @@ while [ "$#" -gt 0 ]; do
     --wait)
       [ "$#" -ge 2 ] || { echo "--wait needs a number of seconds" >&2; exit 2; }
       WAIT_SECONDS="$2"; shift ;;
-    --help|-h) usage; exit 0 ;;
-    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
+      CLI_LANG="$2"
+      shift
+      ;;
+    --lang=*)
+      CLI_LANG="${1#--lang=}"
+      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      ;;
+    --help|-h) SHOW_HELP=1 ;;
+    *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+i18n_init "$CLI_LANG" || exit $?
+if [ "$SHOW_HELP" = 1 ]; then
+  usage
+  exit 0
+fi
+
 case "$WAIT_SECONDS" in ''|*[!0-9]*) echo "--wait must be a non-negative integer" >&2; exit 2 ;; esac
 
 need() { command -v "$1" >/dev/null || { echo "missing required command: $1" >&2; exit 2; }; }
@@ -158,6 +77,7 @@ for command in curl python3 scp ssh; do need "$command"; done
 [ -f "$ADDON_SRC" ] || { echo "missing $ADDON_SRC" >&2; exit 2; }
 
 load_dotenv "$ENV_FILE"
+i18n_init "$CLI_LANG" || exit $?
 
 IP=""
 IP_FILE=""
@@ -190,7 +110,7 @@ PROMPTED_PAIRS=()
 if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$IP" ]; then
-      read -r -p "Public server IP (OCR_PUBLIC_IP): " IP
+      read -r -p "$(i18n_msg update_prompt_ip)" IP
       IP="${IP#"${IP%%[![:space:]]*}"}"
       IP="${IP%"${IP##*[![:space:]]}"}"
       [ -n "$IP" ] && PROMPTED_PAIRS+=(OCR_PUBLIC_IP "$IP")
@@ -199,10 +119,10 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       DEFAULT_HOST=""
       if [ -n "$IP" ]; then
         DEFAULT_HOST="${IP//./-}.nip.io"
-        read -r -p "Public HTTPS hostname (OCR_HOST) [$DEFAULT_HOST]: " HOST
+        read -r -p "$(i18n_msg update_prompt_host_default "$DEFAULT_HOST")" HOST
         HOST="${HOST:-$DEFAULT_HOST}"
       else
-        read -r -p "Public HTTPS hostname (OCR_HOST): " HOST
+        read -r -p "$(i18n_msg update_prompt_host)" HOST
       fi
       HOST="${HOST#"${HOST%%[![:space:]]*}"}"
       HOST="${HOST%"${HOST##*[![:space:]]}"}"
@@ -213,7 +133,7 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       if [ ! -r "$DEFAULT_KEY" ] && [ -r "$HOME/.ssh/id_rsa" ]; then
         DEFAULT_KEY="$HOME/.ssh/id_rsa"
       fi
-      read -r -p "SSH private key path (OCR_SSH_KEY) [$DEFAULT_KEY]: " RAW_SSH_KEY
+      read -r -p "$(i18n_msg update_prompt_ssh_key "$DEFAULT_KEY")" RAW_SSH_KEY
       RAW_SSH_KEY="${RAW_SSH_KEY:-$DEFAULT_KEY}"
       RAW_SSH_KEY="${RAW_SSH_KEY#"${RAW_SSH_KEY%%[![:space:]]*}"}"
       RAW_SSH_KEY="${RAW_SSH_KEY%"${RAW_SSH_KEY##*[![:space:]]}"}"
@@ -221,13 +141,10 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       [ -n "$SSH_KEY" ] && PROMPTED_PAIRS+=(OCR_SSH_KEY "$SSH_KEY")
     fi
     if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then
-      read -r -p "Save these values to $ENV_FILE (mode 600)? [Y/n]: " SAVE_REPLY
-      case "${SAVE_REPLY:-y}" in
-        y|Y|yes|YES)
-          save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
-          echo "Saved deploy configuration to $ENV_FILE (mode 600)."
-          ;;
-      esac
+      if prompt_yes_no "$(i18n_msg save_env_prompt "$ENV_FILE")" "y"; then
+        save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
+        printf '%s\n' "$(i18n_msg update_saved_env "$ENV_FILE")"
+      fi
     fi
   else
     MISSING_VARS=()
@@ -442,6 +359,9 @@ done
 [ -n "$STATUS" ] || { echo "service restarted but public health check failed; inspect systemctl status ocr" >&2; exit 1; }
 read -r BUSY QUEUED REMOTE_VERSION <<< "$(printf '%s' "$STATUS" | health_state)"
 [ "$REMOTE_VERSION" = "$VERSION" ] || { echo "deployed server reports version '$REMOTE_VERSION', expected '$VERSION'" >&2; exit 1; }
-[ "$BUSY" = false ] && [ "$QUEUED" = 0 ] || { echo "unexpected post-deploy health: $STATUS" >&2; exit 1; }
+if [ "$BUSY" != false ] || [ "$QUEUED" != 0 ]; then
+  echo "unexpected post-deploy health: $STATUS" >&2
+  exit 1
+fi
 echo "Server update complete: $REMOTE_VERSION, idle."
 print_addon_step

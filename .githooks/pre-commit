@@ -4,33 +4,10 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
-for cmd in ruff python3 bash node; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "pre-commit: required command '$cmd' not found in PATH" >&2
-    exit 1
-  fi
-done
-
-shopt -s nullglob
-
-py_files=(server/*.py scripts/*.py)
-sh_files=(deploy/*.sh scripts/*.sh .githooks/pre-commit)
-js_files=(web/*.mjs addon/test_addon.js)
-
-ruff check .
-
-if ((${#py_files[@]} > 0)); then
-  python3 -m py_compile "${py_files[@]}"
+if ! command -v ruff >/dev/null 2>&1; then
+  echo "pre-commit: required command 'ruff' not found in PATH" >&2
+  exit 1
 fi
 
-python3 scripts/bump_version.py --check
-
-for f in "${sh_files[@]}"; do
-  bash -n "$f"
-done
-
-python3 -m json.tool addon/appsscript.json > /dev/null
-
-for f in "${js_files[@]}"; do
-  node --check "$f"
-done
+ruff check .
+./scripts/check_static.sh

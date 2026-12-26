@@ -13,131 +13,51 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=deploy/dotenv-helpers.sh
+source "$ROOT/deploy/dotenv-helpers.sh"
+# shellcheck source=deploy/i18n.sh
+. "$ROOT/deploy/i18n.sh"
+i18n_init ""
 VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
 MANIFEST_SRC="$ROOT/addon/appsscript.json"
 ENV_FILE="${OCR_ENV_FILE:-$ROOT/.env}"
 DRY_RUN=0
 ALLOW_DIRTY=0
+SHOW_HELP=0
+CLI_LANG=""
 
 usage() {
-  cat <<'EOF'
-usage: ./deploy/push-addon.sh [--dry-run] [--allow-dirty]
-
-  --dry-run       validate release files and stage contents without calling clasp
-  --allow-dirty   allow pushing from a dirty git working tree (prints a warning)
-EOF
-}
-
-expand_tilde() {
-  case "$1" in
-    '~') printf '%s\n' "$HOME" ;;
-    '~/'*) printf '%s\n' "$HOME/${1#~/}" ;;
-    *) printf '%s\n' "$1" ;;
-  esac
-}
-
-load_dotenv() {
-  local env_file="$1"
-  [ -f "$env_file" ] || return 0
-  local line key val
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "$line" in ''|'#'*) continue ;; esac
-    case "$line" in export\ *) line="${line#export }" ;; esac
-    case "$line" in *=*) ;; *) continue ;; esac
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
-    if [ -z "${!key:-}" ]; then
-      printf -v "$key" '%s' "$val"
-    fi
-  done < "$env_file"
-}
-
-save_dotenv_values() {
-  local env_file="$1"
-  shift
-  python3 - "$env_file" "$@" <<'PY'
-import os
-import pathlib
-import re
-import sys
-import tempfile
-
-env_path = pathlib.Path(sys.argv[1])
-args = sys.argv[2:]
-if len(args) % 2 != 0:
-    raise SystemExit("internal error: save_dotenv_values expects KEY VALUE pairs")
-
-updates = {}
-order = []
-for idx in range(0, len(args), 2):
-    key, value = args[idx], args[idx + 1]
-    if key not in updates:
-        order.append(key)
-    updates[key] = value
-
-
-def format_val(value: str) -> str:
-    if value == "" or any(ch.isspace() or ch in '#"\'$' for ch in value):
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return value
-
-
-lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-seen = set()
-key_re = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
-new_lines = []
-for line in lines:
-    match = key_re.match(line)
-    if match and match.group(2) in updates:
-        prefix, key = match.group(1), match.group(2)
-        if key not in seen:
-            new_lines.append(f"{prefix}{key}={format_val(updates[key])}")
-            seen.add(key)
-        continue
-    new_lines.append(line)
-
-for key in order:
-    if key not in seen:
-        new_lines.append(f"{key}={format_val(updates[key])}")
-
-env_path.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp.", dir=str(env_path.parent))
-try:
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        if new_lines:
-            fh.write("\n".join(new_lines) + "\n")
-    os.replace(tmp_name, env_path)
-    os.chmod(env_path, 0o600)
-except Exception:
-    if os.path.exists(tmp_name):
-        os.unlink(tmp_name)
-    raise
-PY
+  printf '%s\n' "$(i18n_msg push_usage)"
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --help|-h) usage; exit 0 ;;
-    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
+      CLI_LANG="$2"
+      shift
+      ;;
+    --lang=*)
+      CLI_LANG="${1#--lang=}"
+      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      ;;
+    --help|-h) SHOW_HELP=1 ;;
+    *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+i18n_init "$CLI_LANG" || exit $?
+if [ "$SHOW_HELP" = 1 ]; then
+  usage
+  exit 0
+fi
 
 command -v python3 >/dev/null || { echo "missing required command: python3" >&2; exit 2; }
 [ -f "$VERSION_FILE" ] || { echo "missing $VERSION_FILE" >&2; exit 2; }
@@ -145,6 +65,7 @@ command -v python3 >/dev/null || { echo "missing required command: python3" >&2;
 [ -f "$MANIFEST_SRC" ] || { echo "missing $MANIFEST_SRC" >&2; exit 2; }
 
 load_dotenv "$ENV_FILE"
+i18n_init "$CLI_LANG" || exit $?
 CLASP_BIN="${CLASP_BIN:-clasp}"
 
 HOST=""
@@ -171,25 +92,22 @@ PROMPTED_PAIRS=()
 if [ -z "$HOST" ] || [ -z "$SCRIPT_ID" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$HOST" ]; then
-      read -r -p "Public HTTPS hostname (OCR_HOST): " HOST
+      read -r -p "$(i18n_msg push_prompt_host)" HOST
       HOST="${HOST#"${HOST%%[![:space:]]*}"}"
       HOST="${HOST%"${HOST##*[![:space:]]}"}"
       [ -n "$HOST" ] && PROMPTED_PAIRS+=(OCR_HOST "$HOST")
     fi
     if [ -z "$SCRIPT_ID" ]; then
-      read -r -p "Apps Script project ID (CLASP_SCRIPT_ID): " SCRIPT_ID
+      read -r -p "$(i18n_msg push_prompt_script_id)" SCRIPT_ID
       SCRIPT_ID="${SCRIPT_ID#"${SCRIPT_ID%%[![:space:]]*}"}"
       SCRIPT_ID="${SCRIPT_ID%"${SCRIPT_ID##*[![:space:]]}"}"
       [ -n "$SCRIPT_ID" ] && PROMPTED_PAIRS+=(CLASP_SCRIPT_ID "$SCRIPT_ID")
     fi
     if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then
-      read -r -p "Save these values to $ENV_FILE (mode 600)? [Y/n]: " SAVE_REPLY
-      case "${SAVE_REPLY:-y}" in
-        y|Y|yes|YES)
-          save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
-          echo "Saved add-on configuration to $ENV_FILE (mode 600)."
-          ;;
-      esac
+      if prompt_yes_no "$(i18n_msg save_env_prompt "$ENV_FILE")" "y"; then
+        save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
+        printf '%s\n' "$(i18n_msg push_saved_env "$ENV_FILE")"
+      fi
     fi
   else
     MISSING_VARS=()

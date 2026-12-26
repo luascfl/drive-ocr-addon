@@ -6,15 +6,17 @@ Instructions and guidelines for contributors and coding agents working in `drive
 
 - `server/`: Python standard-library OCR HTTP server (`ocr_server.py`) and offline unit/integration suite (`test_server.py`).
 - `web/`: In-browser searchable-PDF module (`searchable-pdf.mjs`) and Bun test suite (`searchable-pdf.test.mjs`).
-- `deploy/`: Server provisioning (`setup.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`).
+- `deploy/`: Server provisioning (`setup.sh`), self-host setup wizard and helpers (`init-self-host.sh`, `dotenv-helpers.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`, `test_setup_wizard.sh`).
 - `addon/`: Google Workspace Apps Script source (`Code.gs`), manifest (`appsscript.json`), and offline Node unit test suite (`test_addon.js`).
-- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), and accuracy tooling (`accuracy.py`, `test_accuracy.py`).
+- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), accuracy tooling (`accuracy.py`, `test_accuracy.py`), and docs accessibility tests (`test_docs_a11y.py`).
 
 ## Architecture constraints
 
 - `server/ocr_server.py` must stay **Python standard library only** — do not add third-party production dependencies.
 - Keep `VERSION`, `VERSION` in `server/ocr_server.py`, `OCR_VERSION` in `addon/Code.gs`, and `CHANGELOG.md` aligned when cutting a release (`server/test_server.py`, `scripts/bump_version.py --check`, and `deploy/update.sh --dry-run` verify version alignment).
-- Pushes to `main` touching runtime or deploy files trigger `.github/workflows/bump-version.yml`, which first runs reusable CI (`.github/workflows/ci.yml`) and lint (`.github/workflows/lint.yml`) verification under `contents: read`, then runs `scripts/bump_version.py --if-unchanged-since` to automatically bump the patch version across all four files unless the version was already changed in that push, and finally invokes `.github/workflows/deploy.yml` to deploy the OCR server (`deploy/update.sh` over Tailscale SSH) and push the Apps Script add-on (`deploy/push-addon.sh` via `clasp`). It also supports `workflow_dispatch` for an on-demand patch bump and deploy through the same verification gate.
+- Pushes to `main` touching runtime or deploy files trigger `.github/workflows/bump-version.yml`, which first runs reusable CI (`.github/workflows/ci.yml`) and lint (`.github/workflows/lint.yml`) verification under `contents: read`, then runs `scripts/bump_version.py --if-unchanged-since` to automatically bump the patch version across all four files unless the version was already changed in that push, and finally invokes `.github/workflows/release.yml` (when `v<VERSION>` does not yet exist on `origin`) to tag and publish the GitHub Release and `.github/workflows/deploy.yml` to deploy the OCR server (`deploy/update.sh` over Tailscale SSH) and push the Apps Script add-on (`deploy/push-addon.sh` via `clasp`). It passes `verified: true` only when `origin/main` (`FETCH_HEAD`) did not advance past the verified commit (`github.sha`), skipping redundant CI and lint; if concurrent merges advanced `origin/main`, it passes `verified: false` so `release.yml` and `deploy.yml` re-run CI and lint against `target_sha` before releasing or deploying. It also supports `workflow_dispatch` for an on-demand patch bump, release, and deploy through the same verification gate.
+- Direct `workflow_dispatch` runs (and `workflow_call` invocations that omit `verified` or pass `verified: false`) of `.github/workflows/deploy.yml` run reusable `.github/workflows/ci.yml` and `.github/workflows/lint.yml` gates against `inputs.ref || github.sha` before `deploy-server` and `deploy-addon`, blocking deployment if either check fails or is cancelled.
+- Tag pushes (`v*.*.*`) and `workflow_call` invocations from `.github/workflows/bump-version.yml` trigger `.github/workflows/release.yml`, which verifies version alignment, gates `publish` on `verify`, `.github/workflows/ci.yml`, and `.github/workflows/lint.yml` (skipping redundant CI/lint only when `inputs.verified == true`) under a non-canceling per-release concurrency group, idempotently creates and pushes the annotated `v<VERSION>` tag if missing remotely, attests build provenance, and creates or updates the GitHub Release.
 - Required GitHub Actions secrets for automated deployment:
   - Add-on (`deploy-addon`): `CLASP_RC_JSON`, `CLASP_SCRIPT_ID`, `OCR_HOST`.
   - Server (`deploy-server`): `OCR_SSH_KEY`, `OCR_PUBLIC_IP`, `OCR_HOST`, optional `OCR_SSH_HOST` / `OCR_SSH_JUMP` (for private VCN jump routing), and either `TS_AUTHKEY` or `TS_OAUTH_CLIENT_ID` + `TS_OAUTH_SECRET` (optional `TS_TAGS` repository variable, defaulting to `tag:ci`).
@@ -32,10 +34,18 @@ git config core.hooksPath .githooks
 
 ## Static lint and syntax checks (CI parity)
 
-Run the exact same strict checks enforced by `.githooks/pre-commit`, `.github/workflows/lint.yml`, and `.github/workflows/ci.yml`:
+Required tools in `PATH`: `ruff` (for `.githooks/pre-commit`), `python3`, `bash`, `shellcheck`, and `node`.
+
+Run the exact same strict checks enforced by `.githooks/pre-commit` and `.github/workflows/lint.yml` (runs `ruff check .` plus `./scripts/check_static.sh`):
 
 ```bash
 ./.githooks/pre-commit
+```
+
+Or run the shared static checks invoked by `.githooks/pre-commit`, `.github/workflows/lint.yml`, and the `syntax-checks` job in `.github/workflows/ci.yml` directly (does not require `ruff`):
+
+```bash
+./scripts/check_static.sh
 ```
 
 Or run each check individually:
@@ -43,14 +53,18 @@ Or run each check individually:
 ```bash
 ruff check .
 python3 -m py_compile server/*.py scripts/*.py
-for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+python3 scripts/bump_version.py --check
 python3 -m json.tool addon/appsscript.json > /dev/null
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+shellcheck -S style deploy/*.sh scripts/*.sh .githooks/pre-commit
 for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
+node -e "const fs = require('node:fs'); const vm = require('node:vm'); new vm.Script(fs.readFileSync('addon/Code.gs', 'utf8'), { filename: 'addon/Code.gs' });"
 ```
 
 Notes:
 - Ruff rules are configured strictly in `pyproject.toml`. Do not disable or ignore rules to silence violations.
-- `addon/Code.gs` is intentionally excluded from `node --check` because Node rejects the `.gs` extension.
+- `shellcheck` runs in strict mode (`-S style`); do not add global rule exclusions or ignore non-zero exit codes.
+- `addon/Code.gs` is syntax-checked using Node.js `node:vm` (`new vm.Script(..., { filename: 'addon/Code.gs' })`) because `node --check` rejects the `.gs` extension.
 
 ## Local verification (CI parity)
 
@@ -111,6 +125,7 @@ bun test web/searchable-pdf.test.mjs
 ```bash
 bash deploy/test_update.sh
 bash deploy/test_push_addon.sh
+bash deploy/test_setup_wizard.sh
 ```
 
 ### 4. Apps Script add-on tests (`addon-tests`)
@@ -121,7 +136,7 @@ node addon/test_addon.js
 
 ### 5. Python script tests (`script-tests`)
 
-Run the accuracy script test suite with the same fail-on-skip guard used in CI:
+Run the accuracy and docs accessibility script test suites with the same fail-on-skip guard used in CI:
 
 ```bash
 python3 - <<'PY'
@@ -130,7 +145,7 @@ import unittest
 
 program = unittest.main(
     module=None,
-    argv=["unittest", "scripts.test_accuracy", "-v"],
+    argv=["unittest", "scripts.test_accuracy", "scripts.test_docs_a11y", "-v"],
     exit=False,
 )
 result = program.result
@@ -142,7 +157,7 @@ PY
 For quick local runs without the fail-on-skip wrapper:
 
 ```bash
-python3 -m unittest scripts.test_accuracy -v
+python3 -m unittest scripts.test_accuracy scripts.test_docs_a11y -v
 ```
 
 ### 6. Version bump tests (`syntax-checks`)

@@ -26,7 +26,7 @@ live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
 OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
-OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_PARALLEL_BATCHES (auto, 1 on 1-core, up to 4), OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.28"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.33"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -62,6 +62,24 @@ MAX_PIXELS = int(os.environ.get("OCR_MAX_PIXELS", "40000000"))  # max rendered p
 CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout in seconds for external CLI tools
 DPI = int(os.environ.get("OCR_DPI", "300"))
 OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per pdftoppm/tesseract chunk
+OCR_PARALLEL_BATCHES_MIN = 1
+OCR_PARALLEL_BATCHES_MAX = 4
+
+
+def _parse_ocr_parallel_batches(raw, cpu_count=None):
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    cap = min(OCR_PARALLEL_BATCHES_MAX, cpus)
+    default = cap
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = default
+    return max(OCR_PARALLEL_BATCHES_MIN, min(cap, n))
+
+
+OCR_PARALLEL_BATCHES = _parse_ocr_parallel_batches(os.environ.get("OCR_PARALLEL_BATCHES"))
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
 THRESHOLDING_METHOD = os.environ.get("OCR_THRESHOLDING_METHOD", "2").strip()  # 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
@@ -81,6 +99,7 @@ OCR_WORKERS = _parse_ocr_workers(os.environ.get("OCR_WORKERS", "2"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
+PROBE_INSPECT_MAX = 9  # max pages inspected during probe selection (3 initial samples + up to 6 fallback pages)
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
 CHUNK_SIZE = 65536
@@ -423,25 +442,18 @@ def is_suspicious_ocr_text(text, *, page_height_pt=0.0, doc_median_chars=0):
     return False
 
 
+_TEXT_SHOW_OPS = (b"Tj", b"TJ", b"'", b'"')
+
+
 def _deref(obj):
     return obj.get_object() if hasattr(obj, "get_object") else obj
 
 
-def _analyze_content_stream(stream_obj, resources, pdf, visited):
-    """Returns (has_img, has_vis_text, has_invis_text) for a page or Form XObject stream."""
-    from pypdf.generic import ContentStream
-
-    has_img = False
-    has_vis_text = False
-    has_invis_text = False
-    if stream_obj is None:
-        return has_img, has_vis_text, has_invis_text
-    res = _deref(resources) if resources is not None else {}
-    xobjs = _deref(res.get("/XObject")) if isinstance(res, dict) and "/XObject" in res else None
-    cs = ContentStream(stream_obj, pdf)
+def _iter_ops_with_text_mode(operations):
+    """Yields (operands, op, tr) while tracking q/Q graphics state and Tr rendering mode."""
     tr_stack = [0]
     tr = 0
-    for operands, op in cs.operations:
+    for operands, op in operations:
         if op == b"q":
             tr_stack.append(tr)
         elif op == b"Q":
@@ -451,33 +463,77 @@ def _analyze_content_stream(stream_obj, resources, pdf, visited):
                 tr = int(operands[0])
             except (TypeError, ValueError):
                 pass
-        elif op in (b"Tj", b"TJ", b"'", b'"'):
+        yield operands, op, tr
+
+
+def _get_resource_xobjects(resources):
+    """Dereferences /Resources and returns its /XObject dictionary, or None."""
+    res = _deref(resources) if resources is not None else None
+    if not isinstance(res, dict) or "/XObject" not in res:
+        return None
+    xobjs = _deref(res.get("/XObject"))
+    return xobjs if isinstance(xobjs, dict) else None
+
+
+def _claim_form_xobject(xobj, visited):
+    """Returns True if xobj is an unvisited Form XObject, recording its id in visited."""
+    if not hasattr(xobj, "get") or xobj.get("/Subtype") != "/Form":
+        return False
+    oid = id(xobj)
+    if oid in visited:
+        return False
+    visited.add(oid)
+    return True
+
+
+def _analyze_content_stream(stream_obj, resources, pdf, visited, require_invis=False):
+    """Returns (has_img, has_vis_text, has_invis_text) for a page or Form XObject stream."""
+    from pypdf.generic import ContentStream
+
+    has_img = False
+    has_vis_text = False
+    has_invis_text = False
+    if stream_obj is None:
+        return has_img, has_vis_text, has_invis_text
+    res = _deref(resources) if resources is not None else {}
+    xobjs = _get_resource_xobjects(res)
+    if require_invis and hasattr(stream_obj, "get_data"):
+        has_form_xobj = False
+        if xobjs is not None:
+            for xobj_ref in xobjs.values():
+                xobj = _deref(xobj_ref)
+                if hasattr(xobj, "get") and xobj.get("/Subtype") == "/Form":
+                    has_form_xobj = True
+                    break
+        if not has_form_xobj:
+            raw = stream_obj.get_data()
+            if isinstance(raw, (bytes, bytearray)) and b"Tr" not in raw:
+                return False, False, False
+    cs = ContentStream(stream_obj, pdf)
+    for operands, op, tr in _iter_ops_with_text_mode(cs.operations):
+        if op in _TEXT_SHOW_OPS:
             if tr == 3:
                 has_invis_text = True
             else:
                 return has_img, True, has_invis_text
         elif op == b"BI":
             has_img = True
-        elif op == b"Do" and operands and isinstance(xobjs, dict):
+        elif op == b"Do" and operands and xobjs is not None:
             name = operands[0]
             if name in xobjs:
                 xobj = _deref(xobjs[name])
                 if not hasattr(xobj, "get"):
                     continue
-                subtype = xobj.get("/Subtype")
-                if subtype == "/Image":
+                if xobj.get("/Subtype") == "/Image":
                     has_img = True
-                elif subtype == "/Form":
-                    oid = id(xobj)
-                    if oid not in visited:
-                        visited.add(oid)
-                        sub_res = xobj.get("/Resources") or res
-                        si, sv, sn = _analyze_content_stream(xobj, sub_res, pdf, visited)
-                        has_img |= si
-                        has_vis_text |= sv
-                        has_invis_text |= sn
-                        if has_vis_text:
-                            return has_img, True, has_invis_text
+                elif _claim_form_xobject(xobj, visited):
+                    sub_res = xobj.get("/Resources") or res
+                    si, sv, sn = _analyze_content_stream(xobj, sub_res, pdf, visited)
+                    has_img |= si
+                    has_vis_text |= sv
+                    has_invis_text |= sn
+                    if has_vis_text:
+                        return has_img, True, has_invis_text
     return has_img, has_vis_text, has_invis_text
 
 
@@ -489,7 +545,7 @@ def _is_page_replaceable_ocr(reader, page_num):
     if contents is None:
         return False
     res = page.get("/Resources")
-    has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set())
+    has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set(), require_invis=True)
     return has_img and has_invis and not has_vis
 
 
@@ -521,24 +577,6 @@ class _ReplaceableOcrInspector:
         return result
 
 
-def inspect_replaceable_ocr_pages(src, candidate_pages):
-    """Returns candidate pages whose text is strictly invisible OCR (Tr 3) over raster images.
-
-    Born-digital pages containing visible text (Tr != 3) or lacking raster images are excluded so
-    their content is never stripped or altered.
-    """
-    if not candidate_pages:
-        return set()
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(src)
-        return {n for n in candidate_pages if _is_page_replaceable_ocr(reader, n)}
-    except Exception as e:  # noqa: BLE001
-        log(ev="prep_error", step="inspect_ocr", type=type(e).__name__)
-        return set()
-
-
 def _strip_invisible_ops(cs):
     """Removes BT..ET blocks whose text-drawing operators all use rendering mode 3."""
     new_ops = []
@@ -547,18 +585,7 @@ def _strip_invisible_ops(cs):
     bt_buf = []
     bt_has_invis = False
     bt_has_vis = False
-    tr_stack = [0]
-    tr = 0
-    for operands, op in cs.operations:
-        if op == b"q":
-            tr_stack.append(tr)
-        elif op == b"Q":
-            tr = tr_stack.pop() if len(tr_stack) > 1 else 0
-        elif op == b"Tr" and operands:
-            try:
-                tr = int(operands[0])
-            except (TypeError, ValueError):
-                pass
+    for operands, op, tr in _iter_ops_with_text_mode(cs.operations):
         if op == b"BT":
             in_bt = True
             bt_buf = [(operands, op)]
@@ -567,7 +594,7 @@ def _strip_invisible_ops(cs):
             continue
         if in_bt:
             bt_buf.append((operands, op))
-            if op in (b"Tj", b"TJ", b"'", b'"'):
+            if op in _TEXT_SHOW_OPS:
                 if tr == 3:
                     bt_has_invis = True
                 else:
@@ -592,21 +619,14 @@ def _strip_form_xobjects(resources, writer, visited):
     """Clones and strips invisible OCR text inside Form XObjects without mutating shared streams."""
     from pypdf.generic import ContentStream, DecodedStreamObject, DictionaryObject
 
-    res = _deref(resources) if resources is not None else None
-    if not isinstance(res, dict) or "/XObject" not in res:
-        return False
-    xobjs = _deref(res.get("/XObject"))
-    if not isinstance(xobjs, dict):
+    xobjs = _get_resource_xobjects(resources)
+    if xobjs is None:
         return False
     changed = False
     for name in list(xobjs.keys()):
         xobj = _deref(xobjs[name])
-        if not hasattr(xobj, "get") or xobj.get("/Subtype") != "/Form":
+        if not _claim_form_xobject(xobj, visited):
             continue
-        oid = id(xobj)
-        if oid in visited:
-            continue
-        visited.add(oid)
         cs = ContentStream(xobj, writer)
         stream_removed = _strip_invisible_ops(cs)
         sub_res = _deref(xobj.get("/Resources")) if "/Resources" in xobj else None
@@ -955,7 +975,11 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
 
 
 def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, env, prefix, on_progress=None, done_offset=0, total_pages=0):
-    """Renders and runs Tesseract on page_nums in contiguous chunks.
+    """Renders and runs Tesseract on page_nums in batches of up to OCR_BATCH_SIZE pages.
+
+    When OCR_PARALLEL_BATCHES > 1 and more than one batch is scheduled, independent batches run
+    concurrently in a bounded ThreadPoolExecutor while preserving deterministic output order,
+    thread-safe monotonic progress updates, and guaranteed temporary file cleanup.
 
     Returns (parts, page_map, per_page, done_pages) where page_map maps each 1-based source page
     number to (batch_pdf_path, 1_based_index_inside_batch_pdf).
@@ -963,42 +987,123 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
     parts, per_page = [], []
     page_map = {}
     done_pages = done_offset
-    for idx, (start, end) in enumerate(_contiguous_chunks(sorted(page_nums), OCR_BATCH_SIZE)):
+    batch_size = max(1, int(OCR_BATCH_SIZE))
+    sorted_pages = sorted(page_nums)
+    batches = [
+        (idx, sorted_pages[batch_start:batch_start + batch_size])
+        for idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size))
+    ]
+    if not batches:
+        return parts, page_map, per_page, done_pages
+
+    def _run_batch(idx, batch_pages, stop_event=None):
+        if stop_event is not None and stop_event.is_set():
+            return None
         list_path = os.path.join(work, f"{prefix}{idx:04d}.txt")
         out_base = os.path.join(work, f"{prefix}{idx:04d}")
+        batch_pgm_prefix = f"{prefix}p{idx:04d}_"
         pgms = {}
+        pgm_paths = []
         try:
             t0 = time.time()
-            rc, pgms = _render_pgms(src, work, f"{prefix}p{idx:04d}", dpi, start, end)
-            if rc != 0 or any(n not in pgms for n in range(start, end + 1)):
-                raise RuntimeError("pdftoppm failed")
+            for sub_idx, (start, end) in enumerate(_contiguous_chunks(batch_pages, batch_size)):
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                rc, sub_pgms = _render_pgms(src, work, f"{batch_pgm_prefix}{sub_idx:04d}", dpi, start, end)
+                pgm_paths.extend(sub_pgms.values())
+                pgms.update(sub_pgms)
+                if rc != 0 or any(n not in sub_pgms for n in range(start, end + 1)):
+                    raise RuntimeError("pdftoppm failed")
+            if stop_event is not None and stop_event.is_set():
+                return None
             with open(list_path, "w") as f:
-                for n in range(start, end + 1):
+                for n in batch_pages:
                     f.write(pgms[n] + "\n")
             t1 = time.time()
             cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3", *_thresholding_args()]
-            batch_timeout = CMD_TIMEOUT * max(1.0, (end - start + 1) / 4.0)
+            batch_timeout = CMD_TIMEOUT * max(1.0, len(batch_pages) / 4.0)
             r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env, timeout=batch_timeout)
             if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
                 raise RuntimeError("tesseract failed")
             batch_pdf = out_base + ".pdf"
-            parts.append(batch_pdf)
-            for offset, n in enumerate(range(start, end + 1), 1):
-                page_map[n] = (batch_pdf, offset)
-            per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
-            done_pages += end - start + 1
-            if on_progress:
-                on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+            timing = {"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)}
+            return batch_pdf, timing
         finally:
-            for p in pgms.values():
+            for p in pgm_paths:
                 try:
                     os.remove(p)
                 except FileNotFoundError:
                     pass
             try:
+                for name in os.listdir(work):
+                    if name.startswith(batch_pgm_prefix) and name.endswith(".pgm"):
+                        try:
+                            os.remove(os.path.join(work, name))
+                        except FileNotFoundError:
+                            pass
+            except OSError:
+                pass
+            try:
                 os.remove(list_path)
             except FileNotFoundError:
                 pass
+
+    parallel_batches = max(1, int(OCR_PARALLEL_BATCHES))
+    if parallel_batches == 1 or len(batches) <= 1:
+        for idx, batch_pages in batches:
+            batch_pdf, timing = _run_batch(idx, batch_pages)
+            parts.append(batch_pdf)
+            for offset, n in enumerate(batch_pages, 1):
+                page_map[n] = (batch_pdf, offset)
+            per_page.append(timing)
+            done_pages += len(batch_pages)
+            if on_progress:
+                on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+        return parts, page_map, per_page, done_pages
+
+    max_workers = min(parallel_batches, len(batches))
+    results = [None] * len(batches)
+    stop_event = threading.Event()
+    first_exc = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_batch = {
+            pool.submit(_run_batch, idx, batch_pages, stop_event): (idx, batch_pages)
+            for idx, batch_pages in batches
+        }
+        try:
+            for fut in concurrent.futures.as_completed(future_to_batch):
+                if fut.cancelled():
+                    continue
+                idx, batch_pages = future_to_batch[fut]
+                try:
+                    res = fut.result()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                        stop_event.set()
+                        for pending in future_to_batch:
+                            pending.cancel()
+                    continue
+                if res is None:
+                    continue
+                batch_pdf, timing = res
+                results[idx] = (batch_pages, batch_pdf, timing)
+                done_pages += len(batch_pages)
+                if on_progress and first_exc is None:
+                    on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+        finally:
+            if first_exc is not None:
+                stop_event.set()
+                for pending in future_to_batch:
+                    pending.cancel()
+    if first_exc is not None:
+        raise first_exc
+
+    for batch_pages, batch_pdf, timing in results:
+        parts.append(batch_pdf)
+        for offset, n in enumerate(batch_pages, 1):
+            page_map[n] = (batch_pdf, offset)
+        per_page.append(timing)
     return parts, page_map, per_page, done_pages
 
 
@@ -1014,6 +1119,25 @@ def _extract_batch_page_texts(page_map):
         for pdf_idx, page_num in items:
             extracted[page_num] = batch_texts.get(pdf_idx, "")
     return extracted
+
+
+def _apply_spread_splits(out, work, pages, cuts, prep_info):
+    """Splits double-page spreads in `out` when `cuts` is non-empty, returning `(pdf_path, pages)`."""
+    if not cuts:
+        return out, pages
+    split = os.path.join(work, "split.pdf")
+    try:
+        rewrite_pages(out, split, cuts)
+        if page_count(split) != pages + len(cuts):
+            raise RuntimeError("unexpected page count")
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(ev="prep_error", step="split", type=type(e).__name__)
+        return out, pages
+    if prep_info is not None:
+        prep_info["split"] = len(cuts)
+    return split, pages + len(cuts)
 
 
 def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_info=None, on_progress=None):
@@ -1119,14 +1243,18 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 for n in initial_probe:
                     if inspector.is_replaceable(n):
                         probe.append(n)
-                if len(probe) < 3:
+                inspected = len(initial_probe)
+                if len(probe) < 3 and inspected < PROBE_INSPECT_MAX:
                     for n in probe_pool:
                         if n in initial_set:
                             continue
+                        inspected += 1
                         if inspector.is_replaceable(n):
                             probe.append(n)
                             if len(probe) == 3:
                                 break
+                        if inspected >= PROBE_INSPECT_MAX:
+                            break
                 probe.sort()
             if probe:
                 if on_progress:
@@ -1182,19 +1310,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     overlay_pages = sorted(set(missing_pages) | set(upgraded_pages))
     if not overlay_pages:
         if prep_info is not None and (prep_info.get("rotated") or cuts):
-            out = src
-            if cuts:
-                split = os.path.join(work, "split.pdf")
-                try:
-                    rewrite_pages(out, split, cuts)
-                    if page_count(split) != pages + len(cuts):
-                        raise RuntimeError("unexpected page count")
-                except subprocess.TimeoutExpired:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    log(ev="prep_error", step="split", type=type(e).__name__)
-                else:
-                    out, pages, prep_info["split"] = split, pages + len(cuts), len(cuts)
+            out, pages = _apply_spread_splits(src, work, pages, cuts, prep_info)
             if prep_info.get("rotated") or prep_info.get("split"):
                 return out, pages, per_page, "overlay", pages - prep_info.get("split", 0)
         raise PdfRejected("already_searchable", "PDF already has text on every page")
@@ -1245,18 +1361,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
         if action == "replace":
             raise PdfRejected("overlay_unavailable", "adding the text layer failed")
         return ocr_pdf(src, work, langs, dpi, psm, overlay=False, action=action, on_progress=on_progress)
-    if cuts:
-        split = os.path.join(work, "split.pdf")
-        try:
-            rewrite_pages(out, split, cuts)
-            if page_count(split) != pages + len(cuts):
-                raise RuntimeError("unexpected page count")
-        except subprocess.TimeoutExpired:
-            raise
-        except Exception as e:  # noqa: BLE001
-            log(ev="prep_error", step="split", type=type(e).__name__)
-        else:
-            out, pages, prep_info["split"] = split, pages + len(cuts), len(cuts)
+    out, pages = _apply_spread_splits(out, work, pages, cuts, prep_info)
     if prep_info is not None:
         prep_info["upgraded"] = len(upgraded_pages)
     return out, pages, per_page, "overlay", skipped
@@ -1674,6 +1779,11 @@ def process_job(job):
             suffix = FLATTEN_SUFFIXES.get(job.get("ui_lang"), FLATTEN_SUFFIXES[DEFAULT_UI_LANG])
             created, size_out = drive_upload(base + suffix, parents, out, token)
             if created.get("parents") != parents:
+                with JOBS_LOCK:
+                    if created.get("id"):
+                        job["result_id"] = created["id"]
+                    job["upload_s"] = round(time.time() - t_up, 2)
+                    job["bytes_out"] = size_out
                 raise JobError("created_elsewhere")
             result_id = created["id"]
         with JOBS_LOCK:
@@ -1813,7 +1923,12 @@ def _public_state_locked(job, queued_positions=None):
 
 
 def _normalize_ui_lang(raw):
-    return raw if isinstance(raw, str) and raw in FLATTEN_SUFFIXES else DEFAULT_UI_LANG
+    if not isinstance(raw, str):
+        return DEFAULT_UI_LANG
+    tag = raw.strip().replace("_", "-").lower()
+    if tag in ("pt", "pt-br"):
+        return "pt-BR"
+    return DEFAULT_UI_LANG
 
 
 def _validate_job_params(payload, *, missing_error):

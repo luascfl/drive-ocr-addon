@@ -4,22 +4,44 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_call:
+    inputs:
+      version:
+        description: Semantic version (X.Y.Z) to tag and release
+        required: true
+        type: string
+      target_sha:
+        description: Commit SHA to tag and release
+        required: true
+        type: string
+      verified:
+        description: Skip CI and lint gates when caller already verified this commit
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ inputs.version && format('v{0}', inputs.version) || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Checkout tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Checkout target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Verify tag matches VERSION, server, and add-on
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
         run: |
+          python3 scripts/bump_version.py --check
           python3 - "$RELEASE_TAG" VERSION server/ocr_server.py addon/Code.gs <<'PY'
           import re
           import sys
@@ -47,10 +69,24 @@ jobs:
           PY
 
   ci:
+    if: ${{ inputs.verified != true }}
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.target_sha || github.sha }}
+
+  lint:
+    if: ${{ inputs.verified != true }}
+    uses: ./.github/workflows/lint.yml
+    with:
+      ref: ${{ inputs.target_sha || github.sha }}
 
   publish:
-    needs: [verify, ci]
+    needs: [verify, ci, lint]
+    if: >-
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      (needs.ci.result == 'success' || needs.ci.result == 'skipped') &&
+      (needs.lint.result == 'success' || needs.lint.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -58,11 +94,14 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Checkout tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Checkout target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Stage release artifacts and SHA256SUMS
         run: |
+          rm -rf dist
           mkdir -p dist
           cp server/ocr_server.py dist/ocr_server.py
           (cd dist && sha256sum ocr_server.py > SHA256SUMS)
@@ -75,15 +114,24 @@ jobs:
             dist/ocr_server.py
             dist/SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Tag and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
         run: |
+          TAG_MATCH="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")"
+          if [ -z "$TAG_MATCH" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$RELEASE_TAG" "$TARGET_SHA" -m "Release ${RELEASE_TAG}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/ocr_server.py dist/SHA256SUMS --clobber
           else
             gh release create "$RELEASE_TAG" dist/ocr_server.py dist/SHA256SUMS \
+              --target "$TARGET_SHA" \
               --title "$RELEASE_TAG" \
               --generate-notes
           fi
