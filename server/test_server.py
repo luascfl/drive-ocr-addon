@@ -5272,6 +5272,184 @@ class LazyPageInspectionTests(unittest.TestCase):
         # Born-digital pages 1 and 2 are never stripped.
         self.assertEqual(sorted(stripped_pages), [3, 4, 5, 6, 7, 8, 9, 10])
 
+    def test_text_mode_helper_handles_q_underflow_and_invalid_tr(self):
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import (
+            ContentStream,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+        )
+
+        # Direct state-machine checks: q/Q nesting, Q underflow fallback to 0, and invalid Tr operands.
+        ops = [
+            ([3], b"Tr"),
+            ([], b"q"),
+            ([0], b"Tr"),
+            ([], b"Q"),        # restores 3
+            ([b"bad"], b"Tr"), # ValueError -> ignored, stays 3
+            ([None], b"Tr"),   # TypeError -> ignored, stays 3
+            ([], b"Tr"),       # empty operands -> ignored, stays 3
+            ([b"invis"], b"Tj"),
+            ([], b"Q"),        # stack underflow -> resets to 0
+            ([], b"Q"),        # repeated underflow -> stays 0
+            ([b"vis"], b"Tj"),
+        ]
+        modes = [(op, tr) for _operands, op, tr in S._iter_ops_with_text_mode(ops)]
+        self.assertEqual(
+            modes,
+            [
+                (b"Tr", 3),
+                (b"q", 3),
+                (b"Tr", 0),
+                (b"Q", 3),
+                (b"Tr", 3),
+                (b"Tr", 3),
+                (b"Tr", 3),
+                (b"Tj", 3),
+                (b"Q", 0),
+                (b"Q", 0),
+                (b"Tj", 0),
+            ],
+        )
+
+        # Verify _analyze_content_stream and _strip_invisible_ops agree on Q underflow and invalid Tr.
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        img_ref = self._add_image(writer)
+
+        # Page 1: invalid Tr after 3 Tr keeps text invisible (both analysis and stripping agree).
+        p1 = writer.add_blank_page(width=612, height=792)
+        p1[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img_ref}),
+        })
+        s1 = DecodedStreamObject()
+        s1.set_data(b"q /Im1 Do Q\n3 Tr /bad Tr BT /F1 12 Tf (Hidden OCR) Tj ET\n")
+        p1[NameObject("/Contents")] = writer._add_object(s1)
+
+        # Page 2: Q underflow resets mode to 0, making subsequent text visible (neither replaceable nor stripped).
+        p2 = writer.add_blank_page(width=612, height=792)
+        p2[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img_ref}),
+        })
+        s2 = DecodedStreamObject()
+        s2.set_data(b"q /Im1 Do Q\n3 Tr Q BT /F1 12 Tf (Visible after underflow) Tj ET\n")
+        p2[NameObject("/Contents")] = writer._add_object(s2)
+
+        pdf_path = os.path.join(self.tmp, "tr_edge_cases.pdf")
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        reader = PdfReader(pdf_path)
+        self.assertEqual(
+            S._analyze_content_stream(reader.pages[0].get_contents(), reader.pages[0].get("/Resources"), reader, set()),
+            (True, False, True),
+        )
+        self.assertEqual(
+            S._analyze_content_stream(reader.pages[1].get_contents(), reader.pages[1].get("/Resources"), reader, set()),
+            (True, True, False),
+        )
+
+        cs1 = ContentStream(reader.pages[0].get_contents(), reader)
+        self.assertTrue(S._strip_invisible_ops(cs1))
+        self.assertNotIn(b"Tj", [op for _operands, op in cs1.operations])
+
+        cs2 = ContentStream(reader.pages[1].get_contents(), reader)
+        self.assertFalse(S._strip_invisible_ops(cs2))
+        self.assertIn(b"Tj", [op for _operands, op in cs2.operations])
+
+    def test_form_xobject_cycle_terminates_in_analysis_and_stripping(self):
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            ContentStream,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+        )
+
+        # Helper edge cases: non-dict resources, non-Form XObjects, and duplicate Form claims.
+        self.assertIsNone(S._get_resource_xobjects(None))
+        self.assertIsNone(S._get_resource_xobjects({}))
+        self.assertIsNone(S._get_resource_xobjects({"/XObject": "not-a-dict"}))
+        visited = set()
+        self.assertFalse(S._claim_form_xobject("not-a-dict", visited))
+        self.assertFalse(S._claim_form_xobject({"/Subtype": "/Image"}, visited))
+        fake_form = {"/Subtype": "/Form"}
+        self.assertTrue(S._claim_form_xobject(fake_form, visited))
+        self.assertFalse(S._claim_form_xobject(fake_form, visited))
+
+        # Build a cyclic Form XObject graph: page -> /Fm1 (image + /Fm2) -> /Fm2 (3 Tr OCR + /Fm1).
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        img_ref = self._add_image(writer)
+        bbox = ArrayObject([NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792)])
+
+        fm1 = DecodedStreamObject()
+        fm1[NameObject("/Type")] = NameObject("/XObject")
+        fm1[NameObject("/Subtype")] = NameObject("/Form")
+        fm1[NameObject("/BBox")] = bbox
+        fm1.set_data(b"q /Im1 Do /Fm2 Do Q\n")
+
+        fm2 = DecodedStreamObject()
+        fm2[NameObject("/Type")] = NameObject("/XObject")
+        fm2[NameObject("/Subtype")] = NameObject("/Form")
+        fm2[NameObject("/BBox")] = bbox
+        fm2.set_data(b"q BT 3 Tr /F1 12 Tf 10 10 Td (Cyclic OCR) Tj ET /Fm1 Do Q\n")
+
+        fm1_ref = writer._add_object(fm1)
+        fm2_ref = writer._add_object(fm2)
+
+        fm1[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/XObject"): DictionaryObject({
+                NameObject("/Im1"): img_ref,
+                NameObject("/Fm2"): fm2_ref,
+            }),
+        })
+        fm2[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/Fm1"): fm1_ref}),
+        })
+
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/XObject"): DictionaryObject({NameObject("/Fm1"): fm1_ref}),
+        })
+        page_stream = DecodedStreamObject()
+        page_stream.set_data(b"q /Fm1 Do Q\n")
+        page[NameObject("/Contents")] = writer._add_object(page_stream)
+
+        pdf_path = os.path.join(self.tmp, "cyclic_forms.pdf")
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        reader = PdfReader(pdf_path)
+        self.assertEqual(
+            S._analyze_content_stream(
+                reader.pages[0].get_contents(),
+                reader.pages[0].get("/Resources"),
+                reader,
+                set(),
+            ),
+            (True, False, True),
+        )
+        self.assertTrue(S._is_page_replaceable_ocr(reader, 1))
+
+        strip_writer = PdfWriter()
+        strip_writer.append(reader)
+        strip_res = strip_writer.pages[0].get("/Resources")
+        self.assertTrue(S._strip_form_xobjects(strip_res, strip_writer, set()))
+
+        # Confirm the invisible text inside /Fm2 was removed without infinite recursion.
+        fm1_after = S._get_resource_xobjects(strip_res)["/Fm1"].get_object()
+        fm2_after = S._get_resource_xobjects(fm1_after.get("/Resources"))["/Fm2"].get_object()
+        fm2_ops = [op for _operands, op in ContentStream(fm2_after, strip_writer).operations]
+        self.assertNotIn(b"Tj", fm2_ops)
+        self.assertIn(b"Do", fm2_ops)
+
 
 class DetectRotationTests(unittest.TestCase):
     """Unit tests for detect_rotation early-exit strict majority voting (no external OCR binaries needed)."""
