@@ -18,6 +18,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=deploy/dotenv-helpers.sh
 source "$ROOT/deploy/dotenv-helpers.sh"
+# shellcheck source=deploy/i18n.sh
+. "$ROOT/deploy/i18n.sh"
+i18n_init ""
 SERVER_SRC="$ROOT/server/ocr_server.py"
 VERSION_FILE="$ROOT/VERSION"
 ADDON_SRC="$ROOT/addon/Code.gs"
@@ -26,16 +29,11 @@ CHECK_ONLY=0
 DRY_RUN=0
 WAIT_SECONDS=0
 ALLOW_DIRTY=0
+SHOW_HELP=0
+CLI_LANG=""
 
 usage() {
-  cat <<'EOF'
-usage: ./deploy/update.sh [--check] [--dry-run] [--wait SECONDS] [--allow-dirty]
-
-  --check          inspect the release and server health; never uploads or restarts
-  --dry-run        validate local release files and print the deployment plan; no network action
-  --wait SECONDS   wait up to SECONDS for busy=false and queued=0 before deploying (default: fail immediately)
-  --allow-dirty    allow deploying from a dirty git working tree (prints a warning)
-EOF
+  printf '%s\n' "$(i18n_msg update_usage)"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -46,11 +44,30 @@ while [ "$#" -gt 0 ]; do
     --wait)
       [ "$#" -ge 2 ] || { echo "--wait needs a number of seconds" >&2; exit 2; }
       WAIT_SECONDS="$2"; shift ;;
-    --help|-h) usage; exit 0 ;;
-    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        exit 2
+      fi
+      CLI_LANG="$2"
+      shift
+      ;;
+    --lang=*)
+      CLI_LANG="${1#--lang=}"
+      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+      ;;
+    --help|-h) SHOW_HELP=1 ;;
+    *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+i18n_init "$CLI_LANG" || exit $?
+if [ "$SHOW_HELP" = 1 ]; then
+  usage
+  exit 0
+fi
+
 case "$WAIT_SECONDS" in ''|*[!0-9]*) echo "--wait must be a non-negative integer" >&2; exit 2 ;; esac
 
 need() { command -v "$1" >/dev/null || { echo "missing required command: $1" >&2; exit 2; }; }
@@ -60,6 +77,7 @@ for command in curl python3 scp ssh; do need "$command"; done
 [ -f "$ADDON_SRC" ] || { echo "missing $ADDON_SRC" >&2; exit 2; }
 
 load_dotenv "$ENV_FILE"
+i18n_init "$CLI_LANG" || exit $?
 
 IP=""
 IP_FILE=""
@@ -92,7 +110,7 @@ PROMPTED_PAIRS=()
 if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$IP" ]; then
-      read -r -p "Public server IP (OCR_PUBLIC_IP): " IP
+      read -r -p "$(i18n_msg update_prompt_ip)" IP
       IP="${IP#"${IP%%[![:space:]]*}"}"
       IP="${IP%"${IP##*[![:space:]]}"}"
       [ -n "$IP" ] && PROMPTED_PAIRS+=(OCR_PUBLIC_IP "$IP")
@@ -101,10 +119,10 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       DEFAULT_HOST=""
       if [ -n "$IP" ]; then
         DEFAULT_HOST="${IP//./-}.nip.io"
-        read -r -p "Public HTTPS hostname (OCR_HOST) [$DEFAULT_HOST]: " HOST
+        read -r -p "$(i18n_msg update_prompt_host_default "$DEFAULT_HOST")" HOST
         HOST="${HOST:-$DEFAULT_HOST}"
       else
-        read -r -p "Public HTTPS hostname (OCR_HOST): " HOST
+        read -r -p "$(i18n_msg update_prompt_host)" HOST
       fi
       HOST="${HOST#"${HOST%%[![:space:]]*}"}"
       HOST="${HOST%"${HOST##*[![:space:]]}"}"
@@ -115,7 +133,7 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       if [ ! -r "$DEFAULT_KEY" ] && [ -r "$HOME/.ssh/id_rsa" ]; then
         DEFAULT_KEY="$HOME/.ssh/id_rsa"
       fi
-      read -r -p "SSH private key path (OCR_SSH_KEY) [$DEFAULT_KEY]: " RAW_SSH_KEY
+      read -r -p "$(i18n_msg update_prompt_ssh_key "$DEFAULT_KEY")" RAW_SSH_KEY
       RAW_SSH_KEY="${RAW_SSH_KEY:-$DEFAULT_KEY}"
       RAW_SSH_KEY="${RAW_SSH_KEY#"${RAW_SSH_KEY%%[![:space:]]*}"}"
       RAW_SSH_KEY="${RAW_SSH_KEY%"${RAW_SSH_KEY##*[![:space:]]}"}"
@@ -123,13 +141,10 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       [ -n "$SSH_KEY" ] && PROMPTED_PAIRS+=(OCR_SSH_KEY "$SSH_KEY")
     fi
     if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then
-      read -r -p "Save these values to $ENV_FILE (mode 600)? [Y/n]: " SAVE_REPLY
-      case "${SAVE_REPLY:-y}" in
-        y|Y|yes|YES)
-          save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
-          echo "Saved deploy configuration to $ENV_FILE (mode 600)."
-          ;;
-      esac
+      if prompt_yes_no "$(i18n_msg save_env_prompt "$ENV_FILE")" "y"; then
+        save_dotenv_values "$ENV_FILE" "${PROMPTED_PAIRS[@]}"
+        printf '%s\n' "$(i18n_msg update_saved_env "$ENV_FILE")"
+      fi
     fi
   else
     MISSING_VARS=()

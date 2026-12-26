@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.29"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.31"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -423,8 +423,48 @@ def is_suspicious_ocr_text(text, *, page_height_pt=0.0, doc_median_chars=0):
     return False
 
 
+_TEXT_SHOW_OPS = (b"Tj", b"TJ", b"'", b'"')
+
+
 def _deref(obj):
     return obj.get_object() if hasattr(obj, "get_object") else obj
+
+
+def _iter_ops_with_text_mode(operations):
+    """Yields (operands, op, tr) while tracking q/Q graphics state and Tr rendering mode."""
+    tr_stack = [0]
+    tr = 0
+    for operands, op in operations:
+        if op == b"q":
+            tr_stack.append(tr)
+        elif op == b"Q":
+            tr = tr_stack.pop() if len(tr_stack) > 1 else 0
+        elif op == b"Tr" and operands:
+            try:
+                tr = int(operands[0])
+            except (TypeError, ValueError):
+                pass
+        yield operands, op, tr
+
+
+def _get_resource_xobjects(resources):
+    """Dereferences /Resources and returns its /XObject dictionary, or None."""
+    res = _deref(resources) if resources is not None else None
+    if not isinstance(res, dict) or "/XObject" not in res:
+        return None
+    xobjs = _deref(res.get("/XObject"))
+    return xobjs if isinstance(xobjs, dict) else None
+
+
+def _claim_form_xobject(xobj, visited):
+    """Returns True if xobj is an unvisited Form XObject, recording its id in visited."""
+    if not hasattr(xobj, "get") or xobj.get("/Subtype") != "/Form":
+        return False
+    oid = id(xobj)
+    if oid in visited:
+        return False
+    visited.add(oid)
+    return True
 
 
 def _analyze_content_stream(stream_obj, resources, pdf, visited):
@@ -437,47 +477,32 @@ def _analyze_content_stream(stream_obj, resources, pdf, visited):
     if stream_obj is None:
         return has_img, has_vis_text, has_invis_text
     res = _deref(resources) if resources is not None else {}
-    xobjs = _deref(res.get("/XObject")) if isinstance(res, dict) and "/XObject" in res else None
+    xobjs = _get_resource_xobjects(res)
     cs = ContentStream(stream_obj, pdf)
-    tr_stack = [0]
-    tr = 0
-    for operands, op in cs.operations:
-        if op == b"q":
-            tr_stack.append(tr)
-        elif op == b"Q":
-            tr = tr_stack.pop() if len(tr_stack) > 1 else 0
-        elif op == b"Tr" and operands:
-            try:
-                tr = int(operands[0])
-            except (TypeError, ValueError):
-                pass
-        elif op in (b"Tj", b"TJ", b"'", b'"'):
+    for operands, op, tr in _iter_ops_with_text_mode(cs.operations):
+        if op in _TEXT_SHOW_OPS:
             if tr == 3:
                 has_invis_text = True
             else:
                 return has_img, True, has_invis_text
         elif op == b"BI":
             has_img = True
-        elif op == b"Do" and operands and isinstance(xobjs, dict):
+        elif op == b"Do" and operands and xobjs is not None:
             name = operands[0]
             if name in xobjs:
                 xobj = _deref(xobjs[name])
                 if not hasattr(xobj, "get"):
                     continue
-                subtype = xobj.get("/Subtype")
-                if subtype == "/Image":
+                if xobj.get("/Subtype") == "/Image":
                     has_img = True
-                elif subtype == "/Form":
-                    oid = id(xobj)
-                    if oid not in visited:
-                        visited.add(oid)
-                        sub_res = xobj.get("/Resources") or res
-                        si, sv, sn = _analyze_content_stream(xobj, sub_res, pdf, visited)
-                        has_img |= si
-                        has_vis_text |= sv
-                        has_invis_text |= sn
-                        if has_vis_text:
-                            return has_img, True, has_invis_text
+                elif _claim_form_xobject(xobj, visited):
+                    sub_res = xobj.get("/Resources") or res
+                    si, sv, sn = _analyze_content_stream(xobj, sub_res, pdf, visited)
+                    has_img |= si
+                    has_vis_text |= sv
+                    has_invis_text |= sn
+                    if has_vis_text:
+                        return has_img, True, has_invis_text
     return has_img, has_vis_text, has_invis_text
 
 
@@ -529,18 +554,7 @@ def _strip_invisible_ops(cs):
     bt_buf = []
     bt_has_invis = False
     bt_has_vis = False
-    tr_stack = [0]
-    tr = 0
-    for operands, op in cs.operations:
-        if op == b"q":
-            tr_stack.append(tr)
-        elif op == b"Q":
-            tr = tr_stack.pop() if len(tr_stack) > 1 else 0
-        elif op == b"Tr" and operands:
-            try:
-                tr = int(operands[0])
-            except (TypeError, ValueError):
-                pass
+    for operands, op, tr in _iter_ops_with_text_mode(cs.operations):
         if op == b"BT":
             in_bt = True
             bt_buf = [(operands, op)]
@@ -549,7 +563,7 @@ def _strip_invisible_ops(cs):
             continue
         if in_bt:
             bt_buf.append((operands, op))
-            if op in (b"Tj", b"TJ", b"'", b'"'):
+            if op in _TEXT_SHOW_OPS:
                 if tr == 3:
                     bt_has_invis = True
                 else:
@@ -574,21 +588,14 @@ def _strip_form_xobjects(resources, writer, visited):
     """Clones and strips invisible OCR text inside Form XObjects without mutating shared streams."""
     from pypdf.generic import ContentStream, DecodedStreamObject, DictionaryObject
 
-    res = _deref(resources) if resources is not None else None
-    if not isinstance(res, dict) or "/XObject" not in res:
-        return False
-    xobjs = _deref(res.get("/XObject"))
-    if not isinstance(xobjs, dict):
+    xobjs = _get_resource_xobjects(resources)
+    if xobjs is None:
         return False
     changed = False
     for name in list(xobjs.keys()):
         xobj = _deref(xobjs[name])
-        if not hasattr(xobj, "get") or xobj.get("/Subtype") != "/Form":
+        if not _claim_form_xobject(xobj, visited):
             continue
-        oid = id(xobj)
-        if oid in visited:
-            continue
-        visited.add(oid)
         cs = ContentStream(xobj, writer)
         stream_removed = _strip_invisible_ops(cs)
         sub_res = _deref(xobj.get("/Resources")) if "/Resources" in xobj else None
