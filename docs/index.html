@@ -72,8 +72,8 @@
 <ul>
   <li>Recognizes text with Tesseract. You can choose one or more OCR languages directly in the Drive sidebar (Portuguese and English are selected by default, and Arabic and Hebrew are also available), and your selection is remembered for future scans.</li>
   <li>Keeps the PDF's original images and adds only an invisible text layer, so the new file is about 1% larger than the original.</li>
-  <li>Works only on the files you grant, one at a time. If you have not granted a file yet, Start OCR asks for permission and then starts by itself.</li>
-  <li>"Flatten and re-OCR" saves a separate copy named <code>&lt;name&gt; (flatten).pdf</code>, so you can compare an OCR that already existed with ours.</li>
+  <li>Works only on the files you grant. You can select up to 10 PDFs at a time. If you have not granted a file yet, Start OCR asks for permission and then starts by itself.</li>
+  <li>"Create searchable copy" saves a separate copy named <code>&lt;name&gt; (flatten).pdf</code>, so you can compare an OCR that already existed with ours.</li>
   <li>PDFs that already have text on every page are refused, and nothing is changed.</li>
 </ul>
 
@@ -81,16 +81,16 @@
 <ul>
   <li>This project is in a <strong>testing phase</strong>: it has not been verified by Google yet, so Google shows an "unverified app" warning.</li>
   <li>Each user can run at most 2 jobs at once and 30 per day. The server is small: a 51-page PDF takes about 13 minutes.</li>
-  <li>PDFs up to 50 MB and 60 pages on the default deployment (<code>OCR_MAX_PAGES=60</code> in <code>deploy/setup.sh</code>; running <code>server/ocr_server.py</code> directly defaults to 100 pages).</li>
+  <li>PDFs up to 50 MB and 60 pages.</li>
 </ul>
 
 <h2>Privacy</h2>
 <p>The content of your documents is not stored. Read the <a href="privacy.html">privacy policy</a>.</p>
 
 <h2>Support and source</h2>
-<p>Questions and problems: open an issue in the project's GitHub repository. The server code and its tests are public in that repository.</p>
+<p>Questions and problems: <a href="https://github.com/luascfl/drive-ocr-addon/issues">open an issue on GitHub</a>. The server code and its tests are public in the <a href="https://github.com/luascfl/drive-ocr-addon">project repository</a>.</p>
 
-<footer>Last updated: 2026-10-16.</footer>
+<footer>Last updated: 2026-12-26.</footer>
 </main>
 
 <main data-lang-block="pt-BR" hidden>
@@ -101,8 +101,8 @@
 <ul>
   <li>Reconhece texto com o Tesseract. Você pode escolher um ou mais idiomas de OCR diretamente no painel lateral do Drive (Português e Inglês vêm selecionados por padrão, e Árabe e Hebraico também estão disponíveis), e sua escolha fica salva para os próximos arquivos.</li>
   <li>Mantém as imagens originais do PDF e adiciona apenas uma camada de texto invisível, fazendo o novo arquivo ficar cerca de 1% maior que o original.</li>
-  <li>Funciona apenas nos arquivos que você autorizar, um de cada vez. Se você ainda não autorizou um arquivo, o botão Iniciar OCR pede permissão e inicia automaticamente em seguida.</li>
-  <li>"Achatar e refazer OCR" salva uma cópia separada chamada <code>&lt;nome&gt; (achatado).pdf</code> (ou <code>&lt;name&gt; (flatten).pdf</code> em inglês), para você comparar um OCR que já existia com o nosso.</li>
+  <li>Funciona apenas nos arquivos que você autorizar. Você pode selecionar até 10 PDFs por vez. Se você ainda não autorizou um arquivo, o botão Iniciar OCR pede permissão e inicia automaticamente em seguida.</li>
+  <li>"Criar cópia pesquisável" salva uma cópia separada chamada <code>&lt;nome&gt; (achatado).pdf</code> (ou <code>&lt;name&gt; (flatten).pdf</code> em inglês), para você comparar um OCR que já existia com o nosso.</li>
   <li>PDFs que já possuem texto em todas as páginas são recusados, e nada é alterado.</li>
 </ul>
 
@@ -110,16 +110,16 @@
 <ul>
   <li>Este projeto está em <strong>fase de testes</strong>: ele ainda não foi verificado pelo Google, portanto o Google exibe um aviso de "app não verificado".</li>
   <li>Cada usuário pode executar no máximo 2 tarefas ao mesmo tempo e 30 por dia. O servidor é pequeno: um PDF de 51 páginas leva cerca de 13 minutos.</li>
-  <li>PDFs de até 50 MB e 60 páginas na implantação padrão (<code>OCR_MAX_PAGES=60</code> em <code>deploy/setup.sh</code>; executar <code>server/ocr_server.py</code> diretamente usa 100 páginas por padrão).</li>
+  <li>PDFs de até 50 MB e 60 páginas.</li>
 </ul>
 
 <h2>Privacidade</h2>
 <p>O conteúdo dos seus documentos não é armazenado. Leia a <a href="privacy.html">política de privacidade</a>.</p>
 
 <h2>Suporte e código-fonte</h2>
-<p>Dúvidas e problemas: abra uma issue no repositório do projeto no GitHub. O código do servidor e seus testes são públicos nesse repositório.</p>
+<p>Dúvidas e problemas: <a href="https://github.com/luascfl/drive-ocr-addon/issues">abra uma issue no GitHub</a>. O código do servidor e seus testes são públicos no <a href="https://github.com/luascfl/drive-ocr-addon">repositório do projeto</a>.</p>
 
-<footer>Última atualização: 16/10/2026.</footer>
+<footer>Última atualização: 26/12/2026.</footer>
 </main>
 
 <script>
