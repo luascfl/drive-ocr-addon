@@ -7420,6 +7420,135 @@ test('syncActiveJobs_ sets sticky authFailed on HTTP 401 and renders permissions
   assert.equal(preSyncedBtns[0].action.functionName, 'onOcrStatusRefresh');
 });
 
+test('onOpenSettings renders trash_shortcut checkbox defaulting to off in en and pt-BR, and onTrashShortcutChange persists and memoizes', () => {
+  const hEn = createHarness();
+  assert.equal(hEn.ctx.getTrashShortcut_(), false, 'trash shortcut must default to false');
+
+  const cardEn = hEn.ctx.onOpenSettings({}).cards[0];
+  const widgetsEn = cardEn.sections.flatMap((s) => s.widgets);
+  const checkboxEn = widgetsEn.find((w) => w.type === 'SelectionInput' && w.fieldName === 'trash_shortcut');
+  assert.ok(checkboxEn, 'expected trash_shortcut checkbox on EN settings card');
+  assert.equal(checkboxEn.inputType, 'CHECK_BOX');
+  assert.equal(checkboxEn.title, 'Drive shortcuts');
+  assert.equal(checkboxEn.action.functionName, 'onTrashShortcutChange');
+  assert.deepEqual(checkboxEn.items, [
+    { text: 'Move shortcut to trash after OCR', value: 'true', selected: false },
+  ]);
+  const helperEn = widgetsEn.find((w) => w.type === 'TextParagraph' && w.text.includes('Google Drive shortcut'));
+  assert.ok(helperEn, 'expected EN helper text explaining shortcut trashing');
+
+  // Enable via commonEventObject.formInputs
+  const resEnableEn = hEn.ctx.onTrashShortcutChange({
+    commonEventObject: { formInputs: { trash_shortcut: { stringInputs: { value: ['true'] } } } },
+  });
+  assert.equal(hEn.propsStore.OCR_TRASH_SHORTCUT, 'true');
+  assert.equal(hEn.ctx.getTrashShortcut_(), true);
+  assert.equal(resEnableEn.notification.text, 'Shortcuts will be moved to trash after OCR finishes.');
+
+  // Settings card now renders checked
+  const cardEnChecked = hEn.ctx.onOpenSettings({}).cards[0];
+  const checkboxEnChecked = cardEnChecked.sections.flatMap((s) => s.widgets)
+    .find((w) => w.type === 'SelectionInput' && w.fieldName === 'trash_shortcut');
+  assert.equal(checkboxEnChecked.items[0].selected, true);
+
+  // Disable via absent formInputs (Google Apps Script omits unchecked checkboxes)
+  const resDisableEn = hEn.ctx.onTrashShortcutChange({ commonEventObject: { formInputs: {} } });
+  assert.equal(hEn.propsStore.OCR_TRASH_SHORTCUT, 'false');
+  assert.equal(hEn.ctx.getTrashShortcut_(), false);
+  assert.equal(resDisableEn.notification.text, 'Shortcuts will be kept after OCR finishes.');
+
+  // Legacy formInputs array & string forms + cache reset
+  hEn.ctx.onTrashShortcutChange({ formInputs: { trash_shortcut: ['true'] } });
+  assert.equal(hEn.ctx.getTrashShortcut_(), true);
+  hEn.ctx.onTrashShortcutChange({ formInputs: { trash_shortcut: '' } });
+  assert.equal(hEn.ctx.getTrashShortcut_(), false);
+  hEn.propsStore.OCR_TRASH_SHORTCUT = 'true';
+  assert.equal(hEn.ctx.getTrashShortcut_(), false, 'cached value persists until resetStorageCaches_');
+  hEn.ctx.resetStorageCaches_();
+  assert.equal(hEn.ctx.getTrashShortcut_(), true, 'resetStorageCaches_ reloads OCR_TRASH_SHORTCUT');
+
+  // pt-BR rendering and notifications
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const cardPt = hPt.ctx.onOpenSettings({}).cards[0];
+  const widgetsPt = cardPt.sections.flatMap((s) => s.widgets);
+  const checkboxPt = widgetsPt.find((w) => w.type === 'SelectionInput' && w.fieldName === 'trash_shortcut');
+  assert.ok(checkboxPt, 'expected trash_shortcut checkbox on pt-BR settings card');
+  assert.equal(checkboxPt.title, 'Atalhos do Drive');
+  assert.deepEqual(checkboxPt.items, [
+    { text: 'Mover atalho para a lixeira após o OCR', value: 'true', selected: false },
+  ]);
+  const resEnablePt = hPt.ctx.onTrashShortcutChange({
+    commonEventObject: { formInputs: { trash_shortcut: { stringInputs: { value: ['true'] } } } },
+  });
+  assert.equal(resEnablePt.notification.text, 'Atalhos serão movidos para a lixeira após o OCR.');
+  const resDisablePt = hPt.ctx.onTrashShortcutChange({ commonEventObject: { formInputs: {} } });
+  assert.equal(resDisablePt.notification.text, 'Atalhos serão mantidos após o OCR.');
+});
+
+test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHORTCUT is enabled, item has _shortcutId, and action is replace/flatten', () => {
+  const shortcutPdf = { id: 'TARGET_PDF_0001', title: 'Book.pdf', _shortcutId: 'SHORTCUT_ID_0001' };
+  const regularPdf = { id: 'REGULAR_PDF_001', title: 'Direct.pdf' };
+
+  function runPayloadCapture(initialProps, mode) {
+    const sent = [];
+    const h = createHarness({
+      initialProps,
+      onFetch(url, params) {
+        if (mode === 'fallback' && url.endsWith('/jobs/batch')) {
+          return [404, { error: 'not found' }];
+        }
+        const body = JSON.parse(params.payload);
+        sent.push({ url, body });
+        if (url.endsWith('/jobs/batch')) {
+          return [200, { results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'jb_' + idx })) }];
+        }
+        if (url.endsWith('/jobs')) {
+          return [202, { jobId: 'js_' + sent.length }];
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    return { h, sent };
+  }
+
+  // 1. Default (disabled): shortcutId must be absent on startJob_, /jobs/batch, and 404 fallback
+  const disabled = runPayloadCapture({}, 'batch');
+  disabled.h.ctx.startJob_(shortcutPdf, 'replace');
+  disabled.h.ctx.startJob_(shortcutPdf, 'flatten');
+  disabled.h.ctx.startJobsBatch_([shortcutPdf, regularPdf], 'replace');
+  assert.equal('shortcutId' in disabled.sent[0].body, false);
+  assert.equal('shortcutId' in disabled.sent[1].body, false);
+  assert.equal('shortcutId' in disabled.sent[2].body.items[0], false);
+  assert.equal('shortcutId' in disabled.sent[2].body.items[1], false);
+
+  // 2. Enabled: shortcutId included on replace & flatten for shortcut items, omitted for regular items and revert
+  const enabled = runPayloadCapture({ OCR_TRASH_SHORTCUT: 'true' }, 'batch');
+  enabled.h.ctx.startJob_(shortcutPdf, 'replace');
+  enabled.h.ctx.startJob_(shortcutPdf, 'flatten');
+  enabled.h.ctx.startJob_(shortcutPdf, 'revert');
+  enabled.h.ctx.startJob_(regularPdf, 'replace');
+  assert.equal(enabled.sent[0].body.shortcutId, 'SHORTCUT_ID_0001');
+  assert.equal(enabled.sent[1].body.shortcutId, 'SHORTCUT_ID_0001');
+  assert.equal('shortcutId' in enabled.sent[2].body, false, 'revert must not propagate shortcutId');
+  assert.equal('shortcutId' in enabled.sent[3].body, false, 'regular PDF must not propagate shortcutId');
+
+  enabled.h.ctx.startJobsBatch_([shortcutPdf, regularPdf], 'replace');
+  enabled.h.ctx.startJobsBatch_([shortcutPdf, regularPdf], 'flatten');
+  enabled.h.ctx.startJobsBatch_([shortcutPdf, regularPdf], 'revert');
+  assert.equal(enabled.sent[4].body.items[0].shortcutId, 'SHORTCUT_ID_0001');
+  assert.equal('shortcutId' in enabled.sent[4].body.items[1], false);
+  assert.equal(enabled.sent[5].body.items[0].shortcutId, 'SHORTCUT_ID_0001');
+  assert.equal('shortcutId' in enabled.sent[5].body.items[1], false);
+  assert.equal('shortcutId' in enabled.sent[6].body.items[0], false, 'batch revert must not propagate shortcutId');
+
+  // 3. Enabled + /jobs/batch 404 fallback to serial /jobs
+  const fallback = runPayloadCapture({ OCR_TRASH_SHORTCUT: 'true' }, 'fallback');
+  fallback.h.ctx.startJobsBatch_([shortcutPdf, regularPdf], 'replace');
+  assert.equal(fallback.sent.length, 2);
+  assert.equal(fallback.sent[0].body.shortcutId, 'SHORTCUT_ID_0001');
+  assert.equal('shortcutId' in fallback.sent[1].body, false);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

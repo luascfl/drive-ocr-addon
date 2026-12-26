@@ -2,7 +2,7 @@
 """Add-on OCR service.
 
 Routes:
-- POST /jobs      Authorization: Bearer <user's OAuth token, drive.file scope>; JSON {"fileId", "action"?, "lang"?, "psm"?}.
+- POST /jobs      Authorization: Bearer <user's OAuth token, drive.file scope>; JSON {"fileId", "action"?, "lang"?, "psm"?, "shortcutId"?}.
                   The token is validated (aud = OCR_ALLOWED_AUD, drive.file scope) and the user is identified by the
                   Drive permissionId (only an in-memory HMAC). Queues the job and answers 202 right away.
                   action "replace" (default): downloads the PDF, straightens sideways pages, runs OCR on each intact
@@ -11,7 +11,7 @@ Routes:
                   revision, only while the file still equals our result. action "flatten": ignores existing text,
                   re-runs OCR on every page and writes a NEW "<name> (flatten).pdf" in the original's folder (it needs
                   confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
-- POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?}, ...]} (up to 10 items).
+- POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?, "shortcutId"?}, ...]} (up to 10 items).
                   Validates the token once and atomically enforces instance queue limits, returning per-item results.
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
                   (with a short code, no document text), plus live stage, page progress, and queue position.
@@ -1491,6 +1491,46 @@ def drive_revision_pin(file_id, revision, token, keep):
         return json.loads(r.read())
 
 
+def drive_trash_shortcut(shortcut_id, token):
+    """Verifies shortcut_id is a Google Drive shortcut and moves it to the trash.
+
+    Best-effort helper called after OCR completes: logs a warning and returns a short status string
+    without raising so a completed OCR job is never marked as failed.
+    """
+    try:
+        meta_url = f"{DRIVE_API}/files/{quote(shortcut_id, safe='')}?fields=id,mimeType,trashed&supportsAllDrives=true"
+        with _drive(meta_url, token, timeout=30) as r:
+            meta = json.loads(r.read())
+    except JobError as e:
+        log(ev="shortcut_trash_skipped", reason=e.code)
+        return e.code
+    except Exception as e:  # noqa: BLE001
+        log(ev="shortcut_trash_skipped", reason="error", type=type(e).__name__)
+        return "error"
+    if not isinstance(meta, dict) or meta.get("mimeType") != SHORTCUT_MIME:
+        log(ev="shortcut_trash_skipped", reason="not_shortcut")
+        return "not_shortcut"
+    try:
+        patch_url = f"{DRIVE_API}/files/{quote(shortcut_id, safe='')}?supportsAllDrives=true"
+        with _drive(
+            patch_url,
+            token,
+            method="PATCH",
+            data=json.dumps({"trashed": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=30,
+        ) as r:
+            r.read()
+    except JobError as e:
+        log(ev="shortcut_trash_failed", reason=e.code)
+        return e.code
+    except Exception as e:  # noqa: BLE001
+        log(ev="shortcut_trash_failed", reason="error", type=type(e).__name__)
+        return "error"
+    log(ev="shortcut_trashed")
+    return "trashed"
+
+
 class AuthError(Exception):
     def __init__(self, http, retry_after=None):
         super().__init__(http)
@@ -1827,7 +1867,15 @@ def _run_worker(job_queue):
             try:
                 process_job(job)
                 with JOBS_LOCK:
-                    job["status"] = "done"
+                    still_running = job.get("status") == "running"
+                if still_running:
+                    shortcut_id = job.get("_shortcut_id")
+                    if shortcut_id and job.get("action") in ("replace", "flatten"):
+                        trash_result = drive_trash_shortcut(shortcut_id, job["_token"])
+                        with JOBS_LOCK:
+                            job["shortcut_trashed"] = trash_result == "trashed"
+                    with JOBS_LOCK:
+                        job["status"] = "done"
             except JobError as e:
                 with JOBS_LOCK:
                     job["status"], job["error"] = "error", e.code
@@ -1841,6 +1889,7 @@ def _run_worker(job_queue):
                 with JOBS_LOCK:
                     job["finished"] = time.time()
                     job["_token"] = None  # the user's token does not outlive the job
+                    job["_shortcut_id"] = None
         log(ev="job", status=job["status"], error=job.get("error"), pages=job.get("pages"), skipped=job.get("skipped"), mode=job.get("mode"), bytes_in=job.get("bytes_in"),
             bytes_out=job.get("bytes_out"), download_s=job.get("download_s"), ocr_s=job.get("ocr_s"), upload_s=job.get("upload_s"),
             wait_s=round(job["started"] - job["created"], 2), total_s=round(job["finished"] - job["created"], 2))
@@ -1899,7 +1948,7 @@ def _public_state_locked(job, queued_positions=None):
     """Serializes public job state; caller must hold JOBS_LOCK."""
     keys = (
         "status", "error", "error_details", "action", "stage", "pages_done", "pages_total",
-        "pages", "skipped", "rotated", "split", "upgraded", "mode", "result_id",
+        "pages", "skipped", "rotated", "split", "upgraded", "mode", "result_id", "shortcut_trashed",
         "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s",
     )
     out = {k: job[k] for k in keys if k in job}
@@ -1926,7 +1975,7 @@ def _normalize_ui_lang(raw):
 
 
 def _validate_job_params(payload, *, missing_error):
-    """Validates and normalizes job submission parameters; returns ((file_id, langs, psm, action, ui_lang), err_msg, err_code)."""
+    """Validates and normalizes job submission parameters; returns ((file_id, langs, psm, action, ui_lang, shortcut_id), err_msg, err_code)."""
     if not isinstance(payload, dict) or "fileId" not in payload:
         return None, missing_error, "missing_file_id"
     file_id = payload["fileId"]
@@ -1934,18 +1983,21 @@ def _validate_job_params(payload, *, missing_error):
     psm = payload.get("psm")
     action = payload.get("action", "replace")
     ui_lang = _normalize_ui_lang(payload.get("uiLang"))
+    shortcut_id = payload.get("shortcutId")
     if not isinstance(file_id, str) or not ID_RE.match(file_id):
         return None, "invalid fileId", "invalid_file_id"
+    if shortcut_id is not None and (not isinstance(shortcut_id, str) or not ID_RE.match(shortcut_id)):
+        return None, "invalid shortcutId", "invalid_shortcut_id"
     if not LANG_RE.match(langs) or (psm is not None and str(psm) not in {"3", "4", "6"}):
         return None, "invalid lang or psm", "invalid_lang_or_psm"
     if not langs_installed(langs):
         return None, "unsupported language", "unsupported_language"
     if action not in ("replace", "flatten", "revert"):
         return None, "invalid action: use replace, flatten or revert", "invalid_action"
-    return (file_id, langs, str(psm) if psm is not None else None, action, ui_lang), None, None
+    return (file_id, langs, str(psm) if psm is not None else None, action, ui_lang, shortcut_id), None, None
 
 
-def _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=DEFAULT_UI_LANG):
+def _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=DEFAULT_UI_LANG, shortcut_id=None):
     """Builds a new queued job dictionary."""
     return {
         "id": secrets.token_urlsafe(9),
@@ -1956,6 +2008,7 @@ def _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=DE
         "psm": psm,
         "ui_lang": _normalize_ui_lang(ui_lang),
         "_file_id": file_id,
+        "_shortcut_id": shortcut_id,
         "_token": utoken,
         "_user": user,
     }
@@ -2153,9 +2206,9 @@ class Handler(BaseHTTPRequestHandler):
         params, param_err, param_code = _validate_job_params(req, missing_error="invalid JSON: fileId is required")
         if param_err:
             return self._json(400, {"error": param_err, "error_code": param_code})
-        file_id, langs, psm, action, ui_lang = params
+        file_id, langs, psm, action, ui_lang, shortcut_id = params
         now = time.time()
-        job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
+        job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang, shortcut_id=shortcut_id)
         prune_jobs()
         with JOBS_LOCK:
             JOBS[job["id"]] = job
@@ -2230,8 +2283,8 @@ class Handler(BaseHTTPRequestHandler):
         prune_jobs()
         results = []
         with JOBS_LOCK:
-            for file_id, langs, psm, action, ui_lang in validated:
-                job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
+            for file_id, langs, psm, action, ui_lang, shortcut_id in validated:
+                job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang, shortcut_id=shortcut_id)
                 JOBS[job["id"]] = job
                 try:
                     _job_queue(action).put_nowait(job)

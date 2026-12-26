@@ -138,6 +138,8 @@ The installed add-on version appears below the title on the home, selected-file 
 
 Languages: choose one or more installed OCR languages in the Drive sidebar (Portuguese and English by default, plus Arabic and Hebrew). Your selection is saved per user and validated against the languages reported by the server at `/health`.
 
+Drive shortcuts: in **Language and settings**, you can optionally enable **Move shortcut to trash after OCR** (off by default). When enabled and you run OCR (`Start OCR` or `Create searchable copy`) on a PDF opened through a Google Drive shortcut, the shortcut is moved to the trash after OCR succeeds while the target PDF remains untouched.
+
 ## How to Contribute
 
 Contributions are welcome! To propose a fix or improvement:
