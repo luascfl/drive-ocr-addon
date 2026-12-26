@@ -169,12 +169,23 @@ function createHarness(options) {
       };
     },
     newNavigation() {
-      const nav = { op: null, card: null };
+      const nav = { op: null, card: null, poppedToRoot: false, ops: [] };
       return {
-        pushCard(c) { nav.op = 'pushCard'; nav.card = c; return this; },
-        updateCard(c) { nav.op = 'updateCard'; nav.card = c; return this; },
+        popToRoot() { nav.poppedToRoot = true; nav.ops.push('popToRoot'); return this; },
+        pushCard(c) { nav.op = 'pushCard'; nav.card = c; nav.ops.push('pushCard'); return this; },
+        updateCard(c) { nav.op = 'updateCard'; nav.card = c; nav.ops.push('updateCard'); return this; },
         get op() { return nav.op; },
         get card() { return nav.card; },
+        get poppedToRoot() { return nav.poppedToRoot; },
+        get ops() { return nav.ops; },
+      };
+    },
+    newUniversalActionResponseBuilder() {
+      const r = { type: 'UniversalActionResponse', cards: [], openLink: null };
+      return {
+        displayAddOnCards(cards) { r.cards = Array.isArray(cards) ? cards.slice() : [cards]; return this; },
+        setOpenLink(l) { r.openLink = l; return this; },
+        build() { return r; },
       };
     },
     newActionResponseBuilder() {
@@ -6646,6 +6657,149 @@ test('buildDriveCard_ and renderCurrentCard_ fall back to resolveSelectedItems_ 
   assert.equal(authStartRes.navigation.op, 'pushCard');
   assert.equal(authStartRes.navigation.card.header.title, hAuthStart.ctx.t_('reauth_title'));
   assert.equal(hAuthStart.stats.fetchAllCalls, 1);
+});
+
+test('appsscript.json defines universalActions for Language and settings, Help, and Privacy without adding OAuth scopes', () => {
+  const manifestPath = path.join(__dirname, 'appsscript.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.deepEqual(manifest.oauthScopes, [
+    'https://www.googleapis.com/auth/drive.addons.metadata.readonly',
+    'https://www.googleapis.com/auth/drive.file',
+    'https://www.googleapis.com/auth/script.external_request',
+  ]);
+  assert.deepEqual(manifest.addOns.common.universalActions, [
+    { label: 'Language and settings', runFunction: 'onOpenSettings' },
+    { label: 'Help', runFunction: 'onOpenHelp' },
+    { label: 'Privacy', runFunction: 'onOpenPrivacy' },
+  ]);
+});
+
+test('onOpenSettings returns buildSettingsCard_ with active UI language, OCR defaults, and language-aware Help/Privacy links', () => {
+  const hEn = createHarness();
+  const resEn = hEn.ctx.onOpenSettings({});
+  assert.equal(resEn.type, 'UniversalActionResponse');
+  assert.equal(resEn.cards.length, 1);
+  const cardEn = resEn.cards[0];
+  assert.equal(cardEn.header.title, 'Language and settings');
+  assert.match(cardEn.header.subtitle, /^Version /);
+
+  const widgetsEn = cardEn.sections.flatMap((s) => s.widgets);
+  const uiInputEn = widgetsEn.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.ok(uiInputEn, 'expected ui_lang selector on settings card');
+  assert.equal(uiInputEn.inputType, 'DROPDOWN');
+  assert.equal(uiInputEn.action.functionName, 'onUiLangChange');
+  assert.deepEqual(
+    uiInputEn.items.map((it) => ({ value: it.value, selected: it.selected })),
+    [
+      { value: 'en', selected: true },
+      { value: 'pt-BR', selected: false },
+    ],
+  );
+
+  const ocrInputEn = widgetsEn.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.ok(ocrInputEn, 'expected ocr_lang checkboxes on settings card');
+  assert.equal(ocrInputEn.inputType, 'CHECK_BOX');
+  assert.equal(ocrInputEn.action.functionName, 'onOcrLangChange');
+
+  const linkButtonsEn = widgetsEn.filter((w) => w.type === 'TextButton' && w.openLink);
+  assert.deepEqual(
+    linkButtonsEn.map((b) => ({ text: b.text, url: b.openLink.url })),
+    [
+      { text: 'Help', url: 'https://luascfl.github.io/drive-ocr-addon/index.html' },
+      { text: 'Privacy policy', url: 'https://luascfl.github.io/drive-ocr-addon/privacy.html' },
+    ],
+  );
+
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const resPt = hPt.ctx.onOpenSettings({});
+  assert.equal(resPt.type, 'UniversalActionResponse');
+  const cardPt = resPt.cards[0];
+  assert.equal(cardPt.header.title, 'Idioma e configurações');
+  const widgetsPt = cardPt.sections.flatMap((s) => s.widgets);
+  const uiInputPt = widgetsPt.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.deepEqual(
+    uiInputPt.items.map((it) => ({ value: it.value, selected: it.selected })),
+    [
+      { value: 'en', selected: false },
+      { value: 'pt-BR', selected: true },
+    ],
+  );
+  const linkButtonsPt = widgetsPt.filter((w) => w.type === 'TextButton' && w.openLink);
+  assert.deepEqual(
+    linkButtonsPt.map((b) => ({ text: b.text, url: b.openLink.url })),
+    [
+      { text: 'Ajuda', url: 'https://luascfl.github.io/drive-ocr-addon/index.html?lang=pt-BR' },
+      { text: 'Política de privacidade', url: 'https://luascfl.github.io/drive-ocr-addon/privacy.html?lang=pt-BR' },
+    ],
+  );
+});
+
+test('onUiLangChange pops card stack to root and re-renders active Drive selection card without losing selected files', () => {
+  const h = createHarness();
+  const selected = [pdfItem('pdf-sel-1', 'Scan.pdf', true)];
+
+  const resPt = h.ctx.onUiLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } } },
+  });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(resPt.navigation.poppedToRoot, true);
+  assert.deepEqual(resPt.navigation.ops, ['popToRoot', 'updateCard']);
+  assert.equal(resPt.navigation.op, 'updateCard');
+  assert.equal(resPt.navigation.card.header.title, 'OCR para Drive');
+  assert.equal(resPt.navigation.card.sections[0].header, 'Arquivos selecionados (1)');
+  const startBtnPt = resPt.navigation.card.sections
+    .flatMap((s) => s.widgets)
+    .find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrStart');
+  assert.equal(startBtnPt.text, 'Iniciar OCR (1)');
+
+  const resEn = h.ctx.onUiLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: { formInputs: { ui_lang: { stringInputs: { value: ['en'] } } } },
+  });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'en');
+  assert.equal(resEn.navigation.poppedToRoot, true);
+  assert.deepEqual(resEn.navigation.ops, ['popToRoot', 'updateCard']);
+  assert.equal(resEn.navigation.card.header.title, 'OCR for Drive');
+  assert.equal(resEn.navigation.card.sections[0].header, 'Selected files (1)');
+});
+
+test('onOpenHelp and onOpenPrivacy return language-aware UniversalActionResponse openLink and respect custom OCR_DOCS_URL', () => {
+  const hEn = createHarness();
+  const helpEn = hEn.ctx.onOpenHelp();
+  const privEn = hEn.ctx.onOpenPrivacy();
+  assert.equal(helpEn.type, 'UniversalActionResponse');
+  assert.equal(helpEn.openLink.url, 'https://luascfl.github.io/drive-ocr-addon/index.html');
+  assert.equal(privEn.type, 'UniversalActionResponse');
+  assert.equal(privEn.openLink.url, 'https://luascfl.github.io/drive-ocr-addon/privacy.html');
+
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  assert.equal(hPt.ctx.onOpenHelp().openLink.url, 'https://luascfl.github.io/drive-ocr-addon/index.html?lang=pt-BR');
+  assert.equal(hPt.ctx.onOpenPrivacy().openLink.url, 'https://luascfl.github.io/drive-ocr-addon/privacy.html?lang=pt-BR');
+
+  // Custom self-hosted docs URL with trailing slashes
+  hPt.ctx.OCR_DOCS_URL = 'https://docs.example.test/ocr///';
+  assert.equal(hPt.ctx.onOpenHelp().openLink.url, 'https://docs.example.test/ocr/index.html?lang=pt-BR');
+  assert.equal(hPt.ctx.onOpenPrivacy().openLink.url, 'https://docs.example.test/ocr/privacy.html?lang=pt-BR');
+
+  hEn.ctx.OCR_DOCS_URL = 'https://docs.example.test/ocr/';
+  assert.equal(hEn.ctx.onOpenHelp().openLink.url, 'https://docs.example.test/ocr/index.html');
+  assert.equal(hEn.ctx.onOpenPrivacy().openLink.url, 'https://docs.example.test/ocr/privacy.html');
+});
+
+test('buildDriveCard_ and buildStatusCard_ stay free of extra UI language settings sections', () => {
+  const h = createHarness();
+  const driveCard = h.ctx.buildDriveCard_([pdfItem('pdf-1', 'Doc.pdf', true)]);
+  const driveUiInputs = driveCard.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.equal(driveUiInputs.length, 0);
+
+  const statusCard = h.ctx.buildStatusCard_();
+  const statusUiInputs = statusCard.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.equal(statusUiInputs.length, 0);
 });
 
 let passed = 0;

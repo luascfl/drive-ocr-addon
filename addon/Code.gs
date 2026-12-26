@@ -22,6 +22,8 @@
  * a placeholder replaced locally when the code is pasted into the editor; the repository does not hold the real value.
  */
 var OCR_URL = '__OCR_URL__';
+var OCR_DOCS_URL = '__OCR_DOCS_URL__';
+var DEFAULT_DOCS_URL = 'https://luascfl.github.io/drive-ocr-addon';
 var OCR_VERSION = '0.1.31';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
@@ -326,7 +328,11 @@ var I18N = {
     active_jobs_refresh_hint: 'Status updates when you click Refresh.',
     section_recent_jobs: 'Recent jobs',
     btn_open_file: 'Open {title}',
-    btn_clear_finished: 'Clear finished'
+    btn_clear_finished: 'Clear finished',
+    settings_title: 'Language and settings',
+    section_help_privacy: 'Help & privacy',
+    btn_open_help: 'Help',
+    btn_open_privacy: 'Privacy policy'
   },
   'pt-BR': {
     langNames: {
@@ -606,7 +612,11 @@ var I18N = {
     active_jobs_refresh_hint: 'O status \u00e9 atualizado quando voc\u00ea clica em Atualizar.',
     section_recent_jobs: 'Tarefas recentes',
     btn_open_file: 'Abrir {title}',
-    btn_clear_finished: 'Limpar conclu\u00eddas'
+    btn_clear_finished: 'Limpar conclu\u00eddas',
+    settings_title: 'Idioma e configura\u00e7\u00f5es',
+    section_help_privacy: 'Ajuda e privacidade',
+    btn_open_help: 'Ajuda',
+    btn_open_privacy: 'Pol\u00edtica de privacidade'
   }
 };
 
@@ -1235,6 +1245,62 @@ function onHomepage() {
   return [buildHomepageCard_(rec.startedMessages, rec.remainingQueue)];
 }
 
+function getDocsBaseUrl_() {
+  var configured = (typeof OCR_DOCS_URL === 'string') ? OCR_DOCS_URL.trim() : '';
+  if (!configured || !/^https?:\/\//i.test(configured)) {
+    configured = DEFAULT_DOCS_URL;
+  }
+  return configured.replace(/\/+$/, '');
+}
+
+function buildDocsUrl_(page, lang) {
+  var cleanPage = String(page || 'index.html').replace(/^\/+/, '');
+  var url = getDocsBaseUrl_() + '/' + cleanPage;
+  var activeLang = normalizeUiLang_(lang || getUiLang_());
+  if (activeLang === 'pt-BR') {
+    url += '?lang=pt-BR';
+  }
+  return url;
+}
+
+function buildSettingsCard_() {
+  return CardService.newCardBuilder()
+    .setHeader(CardService.newCardHeader()
+      .setTitle(t_('settings_title'))
+      .setSubtitle(t_('card_subtitle', { version: OCR_VERSION })))
+    .addSection(buildUiLangSection_())
+    .addSection(buildLangSection_())
+    .addSection(CardService.newCardSection()
+      .setHeader(t_('section_help_privacy'))
+      .addWidget(CardService.newTextButton()
+        .setText(t_('btn_open_help'))
+        .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+        .setOpenLink(CardService.newOpenLink().setUrl(buildDocsUrl_('index.html'))))
+      .addWidget(CardService.newTextButton()
+        .setText(t_('btn_open_privacy'))
+        .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+        .setOpenLink(CardService.newOpenLink().setUrl(buildDocsUrl_('privacy.html')))))
+    .build();
+}
+
+function onOpenSettings(e) {
+  return CardService.newUniversalActionResponseBuilder()
+    .displayAddOnCards([buildSettingsCard_()])
+    .build();
+}
+
+function onOpenHelp() {
+  return CardService.newUniversalActionResponseBuilder()
+    .setOpenLink(CardService.newOpenLink().setUrl(buildDocsUrl_('index.html')))
+    .build();
+}
+
+function onOpenPrivacy() {
+  return CardService.newUniversalActionResponseBuilder()
+    .setOpenLink(CardService.newOpenLink().setUrl(buildDocsUrl_('privacy.html')))
+    .build();
+}
+
 function onUiLangChange(e) {
   var selected = extractUiLangSelection_(e);
   var lang = setUiLang_(selected);
@@ -1244,7 +1310,7 @@ function onUiLangChange(e) {
     .setNotification(CardService.newNotification().setText(
       t_('ui_lang_saved_notice', { name: UI_LANG_LABELS[lang] || lang }, lang)
     ))
-    .setNavigation(CardService.newNavigation().updateCard(card))
+    .setNavigation(CardService.newNavigation().popToRoot().updateCard(card))
     .build();
 }
 

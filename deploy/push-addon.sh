@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Stages addon/Code.gs (with __OCR_URL__ replaced by https://$HOST) and addon/appsscript.json
+# Stages addon/Code.gs (with __OCR_URL__ replaced by https://$HOST and __OCR_DOCS_URL__ replaced by $OCR_DOCS_URL) and addon/appsscript.json
 # in a temporary directory and pushes them to Google Apps Script via clasp.
 # Never modifies addon/Code.gs in the working tree and never stages test files.
 #
 # usage: ./deploy/push-addon.sh [--dry-run] [--allow-dirty]
 #
 # Configuration resolution order:
-#   1. Environment variables (OCR_HOST, CLASP_SCRIPT_ID, CLASP_BIN)
+#   1. Environment variables (OCR_HOST, OCR_DOCS_URL, CLASP_SCRIPT_ID, CLASP_BIN)
 #   2. Local .env file (or OCR_ENV_FILE; see .env.example)
 #   3. Explicit file overrides (OCR_HOST_FILE, CLASP_CONFIG_FILE) or repo-root .clasp.json
 #   4. Interactive prompt when running in a terminal (with optional idempotent save to .env, mode 600)
@@ -67,6 +67,11 @@ command -v python3 >/dev/null || { echo "missing required command: python3" >&2;
 load_dotenv "$ENV_FILE"
 i18n_init "$CLI_LANG" || exit $?
 CLASP_BIN="${CLASP_BIN:-clasp}"
+DEFAULT_DOCS_URL="https://luascfl.github.io/drive-ocr-addon"
+DOCS_URL="${OCR_DOCS_URL:-$DEFAULT_DOCS_URL}"
+while [[ "$DOCS_URL" == */ ]]; do
+  DOCS_URL="${DOCS_URL%/}"
+done
 
 HOST=""
 if [ -n "${OCR_HOST:-}" ]; then
@@ -124,6 +129,11 @@ if ! [[ "$HOST" =~ ^[A-Za-z0-9._-]+(:[0-9]+)?$ ]]; then
   exit 2
 fi
 
+if ! [[ "$DOCS_URL" =~ ^https://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._~/%-]*)?$ ]]; then
+  echo "invalid OCR_DOCS_URL (must be an https:// URL): $DOCS_URL" >&2
+  exit 2
+fi
+
 if [ -z "$SCRIPT_ID" ] || ! [[ "$SCRIPT_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "invalid clasp scriptId" >&2
   exit 2
@@ -143,6 +153,8 @@ if not re.search(rf"^var OCR_VERSION = '{re.escape(version)}';[ \t]*$", addon, r
     raise SystemExit(f"add-on OCR_VERSION does not equal VERSION ({version})")
 if "__OCR_URL__" not in addon:
     raise SystemExit("addon/Code.gs does not contain __OCR_URL__ placeholder")
+if "__OCR_DOCS_URL__" not in addon:
+    raise SystemExit("addon/Code.gs does not contain __OCR_DOCS_URL__ placeholder")
 json.load(open(manifest_path, encoding="utf-8"))
 PY
 
@@ -164,15 +176,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$ADDON_SRC" "$STAGE_DIR/Code.gs" "https://$HOST" "$SCRIPT_ID" "$STAGE_DIR/.clasp.json" <<'PY'
+python3 - "$ADDON_SRC" "$STAGE_DIR/Code.gs" "https://$HOST" "$DOCS_URL" "$SCRIPT_ID" "$STAGE_DIR/.clasp.json" <<'PY'
 import json
 import sys
 
-src_path, dst_path, ocr_url, script_id, clasp_path = sys.argv[1:]
+src_path, dst_path, ocr_url, docs_url, script_id, clasp_path = sys.argv[1:]
 contents = open(src_path, encoding="utf-8").read()
-replaced = contents.replace("__OCR_URL__", ocr_url)
+replaced = contents.replace("__OCR_URL__", ocr_url).replace("__OCR_DOCS_URL__", docs_url)
 if "__OCR_URL__" in replaced:
     raise SystemExit("failed to replace all __OCR_URL__ placeholders")
+if "__OCR_DOCS_URL__" in replaced:
+    raise SystemExit("failed to replace all __OCR_DOCS_URL__ placeholders")
 with open(dst_path, "w", encoding="utf-8") as fh:
     fh.write(replaced)
 with open(clasp_path, "w", encoding="utf-8") as fh:

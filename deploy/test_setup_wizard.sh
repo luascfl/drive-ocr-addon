@@ -30,7 +30,7 @@ chmod +x "$MINI/deploy/setup.sh" "$MINI/deploy/init-self-host.sh" "$MINI/deploy/
 
 printf '0.1.22\n' > "$MINI/VERSION"
 printf '#!/usr/bin/env python3\nVERSION = "0.1.22"\n' > "$MINI/server/ocr_server.py"
-printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.22';\n" > "$MINI/addon/Code.gs"
+printf "var OCR_URL = '__OCR_URL__';\nvar OCR_DOCS_URL = '__OCR_DOCS_URL__';\nvar OCR_VERSION = '0.1.22';\n" > "$MINI/addon/Code.gs"
 printf '{"timeZone":"America/Bahia","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
 printf '.env\n.clasp.json\n' > "$MINI/.gitignore"
 
