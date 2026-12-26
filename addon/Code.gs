@@ -37,7 +37,6 @@ var UI_LANG_LABELS = {
   'pt-BR': 'Portugu\u00eas (Brasil)'
 };
 var FALLBACK_LANGS = ['por', 'eng', 'ara', 'heb'];
-var FALLBACK_MAX_ACTIVE_JOBS = 2;
 var HEALTH_CACHE_KEY = 'OCR_SERVER_HEALTH';
 var LANG_CACHE_TTL_S = 6 * 60 * 60;
 var MAX_JOBS = 10;
@@ -178,12 +177,8 @@ var I18N = {
     time_hour_ago_other: '{n} hours ago',
     time_day_ago_one: '{n} day ago',
     time_day_ago_other: '{n} days ago',
-    quota_active_limit_detail: 'Active job limit reached ({active} of {max_active} running). Wait for a job to finish before starting another.',
-    quota_active_limit: 'Active job limit reached. Wait for a running job to finish before starting another.',
-    quota_daily_limit_detail: 'Daily job limit reached ({used} of {max_daily} used in the last 24 hours). Slots free up as older jobs pass 24 hours; try again later.',
-    quota_daily_limit: 'Daily job limit reached for the last 24 hours. Slots free up as older jobs pass 24 hours; try again later.',
     quota_rate_limited: 'Too many requests. Try again shortly.',
-    quota_generic: 'Usage limit reached. Try again later.',
+    quota_generic: 'Too many requests. Try again later.',
     error_fallback_title: 'Error',
     error_fallback_detail: 'An error occurred while processing this file.',
     error_too_many_pages_detail: '{pages} pages exceeds the {max_pages}-page limit. Split the PDF and try again.',
@@ -233,13 +228,6 @@ var I18N = {
     batch_select_pdf_first: 'Select a PDF first.',
     batch_fail_prefix_one: '{n} PDF could not be started',
     batch_fail_prefix_other: '{n} PDFs could not be started',
-    cap_pdf_one: '{n} PDF',
-    cap_pdf_other: '{n} PDFs',
-    file_count_one: '{n} file',
-    file_count_other: '{n} files',
-    concurrency_none_active: 'Up to {cap} can run at once. Starting {files} will start {max} now; start the rest after they finish.',
-    concurrency_some_available: 'Up to {cap} can run at once ({active} already running). Starting {files} will start {available} now; start the rest after a running job finishes.',
-    concurrency_none_available: 'Up to {cap} can run at once ({active} already running). Wait for a running job to finish before starting another.',
     err_server_not_configured: 'The OCR server is not configured. Check the add-on server URL and try again.',
     err_stale_language: 'Selected OCR language is no longer available on the server. Review the updated OCR languages and try again.',
     err_bad_request: 'The request was rejected by the OCR server. Check your selection and try again.',
@@ -458,12 +446,8 @@ var I18N = {
     time_hour_ago_other: 'h\u00e1 {n} horas',
     time_day_ago_one: 'h\u00e1 {n} dia',
     time_day_ago_other: 'h\u00e1 {n} dias',
-    quota_active_limit_detail: 'Limite de tarefas ativas atingido ({active} de {max_active} em execu\u00e7\u00e3o). Aguarde uma tarefa terminar antes de iniciar outra.',
-    quota_active_limit: 'Limite de tarefas ativas atingido. Aguarde uma tarefa em execu\u00e7\u00e3o terminar antes de iniciar outra.',
-    quota_daily_limit_detail: 'Limite di\u00e1rio de tarefas atingido ({used} de {max_daily} usadas nas \u00faltimas 24 horas). Novas vagas abrem conforme tarefas antigas completam 24 horas; tente novamente mais tarde.',
-    quota_daily_limit: 'Limite di\u00e1rio de tarefas atingido nas \u00faltimas 24 horas. Novas vagas abrem conforme tarefas antigas completam 24 horas; tente novamente mais tarde.',
     quota_rate_limited: 'Muitas solicita\u00e7\u00f5es. Tente novamente em breve.',
-    quota_generic: 'Limite de uso atingido. Tente novamente mais tarde.',
+    quota_generic: 'Muitas solicita\u00e7\u00f5es. Tente novamente mais tarde.',
     error_fallback_title: 'Erro',
     error_fallback_detail: 'Ocorreu um erro ao processar este arquivo.',
     error_too_many_pages_detail: '{pages} p\u00e1ginas excedem o limite de {max_pages} p\u00e1ginas. Divida o PDF e tente novamente.',
@@ -513,13 +497,6 @@ var I18N = {
     batch_select_pdf_first: 'Selecione um PDF primeiro.',
     batch_fail_prefix_one: '{n} PDF n\u00e3o p\u00f4de ser iniciado',
     batch_fail_prefix_other: '{n} PDFs n\u00e3o puderam ser iniciados',
-    cap_pdf_one: '{n} PDF',
-    cap_pdf_other: '{n} PDFs',
-    file_count_one: '{n} arquivo',
-    file_count_other: '{n} arquivos',
-    concurrency_none_active: 'At\u00e9 {cap} podem rodar ao mesmo tempo. Iniciar {files} iniciar\u00e1 {max} agora; inicie o restante quando terminarem.',
-    concurrency_some_available: 'At\u00e9 {cap} podem rodar ao mesmo tempo ({active} j\u00e1 em execu\u00e7\u00e3o). Iniciar {files} iniciar\u00e1 {available} agora; inicie o restante quando uma tarefa em execu\u00e7\u00e3o terminar.',
-    concurrency_none_available: 'At\u00e9 {cap} podem rodar ao mesmo tempo ({active} j\u00e1 em execu\u00e7\u00e3o). Aguarde uma tarefa em execu\u00e7\u00e3o terminar antes de iniciar outra.',
     err_server_not_configured: 'O servidor de OCR n\u00e3o est\u00e1 configurado. Verifique a URL do servidor do complemento e tente novamente.',
     err_stale_language: 'O idioma de OCR selecionado n\u00e3o est\u00e1 mais dispon\u00edvel no servidor. Revise os idiomas de OCR atualizados e tente novamente.',
     err_bad_request: 'A solicita\u00e7\u00e3o foi rejeitada pelo servidor de OCR. Verifique sua sele\u00e7\u00e3o e tente novamente.',
@@ -1220,20 +1197,7 @@ function parseJsonSafe_(text) {
 }
 
 function formatQuotaError_(body) {
-  var d = (body && body.error_details) || {};
   var errCode = (body && (body.error_code || body.error)) || '';
-  if (errCode === 'active_limit') {
-    if (d.active !== undefined && d.max_active !== undefined) {
-      return t_('quota_active_limit_detail', { active: d.active, max_active: d.max_active });
-    }
-    return t_('quota_active_limit');
-  }
-  if (errCode === 'daily_limit') {
-    if (d.used !== undefined && d.max_daily !== undefined) {
-      return t_('quota_daily_limit_detail', { used: d.used, max_daily: d.max_daily });
-    }
-    return t_('quota_daily_limit');
-  }
   if (errCode === 'rate_limited') {
     return t_('quota_rate_limited');
   }
@@ -1302,8 +1266,7 @@ var serverHealthCache_ = null;
 
 function cloneServerHealth_(health) {
   return {
-    languages: health.languages.slice(),
-    maxActiveJobs: health.maxActiveJobs
+    languages: health.languages.slice()
   };
 }
 
@@ -1314,8 +1277,7 @@ function readCachedServerHealth_() {
     var cached = cache.get(HEALTH_CACHE_KEY);
     if (cached) {
       var parsed = JSON.parse(cached);
-      if (parsed && Array.isArray(parsed.languages) && parsed.languages.length &&
-          typeof parsed.maxActiveJobs === 'number' && parsed.maxActiveJobs >= 1) {
+      if (parsed && Array.isArray(parsed.languages) && parsed.languages.length) {
         serverHealthCache_ = cloneServerHealth_(parsed);
         return cloneServerHealth_(serverHealthCache_);
       }
@@ -1326,27 +1288,18 @@ function readCachedServerHealth_() {
 
 function parseServerHealthResponse_(res) {
   var result = {
-    languages: FALLBACK_LANGS.slice(),
-    maxActiveJobs: FALLBACK_MAX_ACTIVE_JOBS
+    languages: FALLBACK_LANGS.slice()
   };
   if (!res) return result;
   try {
     if (res.getResponseCode() === 200) {
       var body = JSON.parse(res.getContentText());
-      var gotAny = false;
       if (Array.isArray(body.languages) && body.languages.length) {
         var cleaned = orderLangs_(body.languages.filter(function (c) { return typeof c === 'string' && c && c !== 'osd'; }));
         if (cleaned.length) {
           result.languages = cleaned;
-          gotAny = true;
+          try { CacheService.getScriptCache().put(HEALTH_CACHE_KEY, JSON.stringify(result), LANG_CACHE_TTL_S); } catch (err) { /* ignore */ }
         }
-      }
-      if (typeof body.max_active_jobs === 'number' && isFinite(body.max_active_jobs) && body.max_active_jobs >= 1) {
-        result.maxActiveJobs = Math.floor(body.max_active_jobs);
-        gotAny = true;
-      }
-      if (gotAny) {
-        try { CacheService.getScriptCache().put(HEALTH_CACHE_KEY, JSON.stringify(result), LANG_CACHE_TTL_S); } catch (err) { /* ignore */ }
       }
     }
   } catch (err) { /* fall back to default server settings */ }
@@ -1354,7 +1307,7 @@ function parseServerHealthResponse_(res) {
   return cloneServerHealth_(serverHealthCache_);
 }
 
-/** Fetches and caches server languages and active-job limit from GET /health. */
+/** Fetches and caches server languages from GET /health. */
 function getServerHealth_() {
   var cached = readCachedServerHealth_();
   if (cached) return cached;
@@ -1369,11 +1322,6 @@ function getServerHealth_() {
 /** Returns installed server language codes, cached in ScriptCache with a 4-language fallback. */
 function getAvailableLangs_() {
   return getServerHealth_().languages;
-}
-
-/** Returns the server per-user active job limit, cached in ScriptCache with a fallback of 2. */
-function getMaxActiveJobs_() {
-  return getServerHealth_().maxActiveJobs;
 }
 
 var userLangCache_ = null;
@@ -1465,44 +1413,6 @@ function buildUiLangSection_() {
     .addWidget(CardService.newTextParagraph().setText(t_('ui_lang_helper')));
 }
 
-function checkActiveCapacity_(opts) {
-  var o = opts || {};
-  var currentJobs = o.jobs || loadJobs_();
-  var activeCount = countActiveJobs_(currentJobs);
-  if (activeCount <= 0) {
-    return { exhausted: false, activeCount: 0, maxActiveJobs: null, sync: null, message: '' };
-  }
-  var maxActiveJobs = getMaxActiveJobs_();
-  if (activeCount < maxActiveJobs) {
-    return { exhausted: false, activeCount: activeCount, maxActiveJobs: maxActiveJobs, sync: null, message: '' };
-  }
-  var sync;
-  if (o.mergedSync) {
-    sync = o.mergedSync;
-  } else if (o.initialSync && !(o.createdJobs && o.createdJobs.length)) {
-    sync = o.initialSync;
-  } else {
-    var syncOpts = (o.createdJobs && o.createdJobs.length) ? buildFreshStatusOpts_(o.createdJobs) : undefined;
-    sync = syncActiveJobs_(currentJobs, syncOpts);
-  }
-  currentJobs = sync.jobs;
-  activeCount = countActiveJobs_(currentJobs);
-  var exhausted = activeCount >= maxActiveJobs;
-  var message = exhausted
-    ? formatQuotaError_({
-      error_code: 'active_limit',
-      error_details: { active: activeCount, max_active: maxActiveJobs }
-    })
-    : '';
-  return {
-    exhausted: exhausted,
-    activeCount: activeCount,
-    maxActiveJobs: maxActiveJobs,
-    sync: sync,
-    message: message
-  };
-}
-
 function buildHomepageCard_(notices, remainingQueue) {
   notices = notices || [];
   remainingQueue = remainingQueue || [];
@@ -1518,8 +1428,6 @@ function buildHomepageCard_(notices, remainingQueue) {
       recentCount++;
     }
   });
-  var maxActiveJobs = (remainingQueue.length > 0 && activeCount > 0) ? getMaxActiveJobs_() : null;
-  var atCapacity = maxActiveJobs !== null && activeCount >= maxActiveJobs;
 
   var card = CardService.newCardBuilder()
     .setHeader(CardService.newCardHeader().setTitle(t_('app_title')).setSubtitle(t_('card_subtitle', { version: OCR_VERSION })));
@@ -1529,14 +1437,9 @@ function buildHomepageCard_(notices, remainingQueue) {
       noticeSection.addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(m) + '</b>'));
     });
     if (remainingQueue.length > 0) {
-      if (atCapacity) {
-        noticeSection.addWidget(CardService.newTextParagraph().setText(
-          escapeHtml_(formatConcurrencyNotice_(remainingQueue.length, activeCount, maxActiveJobs))
-        ));
-      }
       noticeSection.addWidget(CardService.newTextButton()
         .setText(t_('btn_grant_next', { count: remainingQueue.length }))
-        .setTextButtonStyle(atCapacity ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+        .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
       noticeSection.addWidget(CardService.newTextButton()
         .setText(t_('btn_cancel'))
@@ -2214,7 +2117,6 @@ function reconcilePendingQueue_(allItems, options) {
     remainingQueue: [],
     counts: { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '' },
     authFailed: false,
-    activeLimit: false,
     newJobs: [],
     resolvedSelection: null
   };
@@ -2394,29 +2296,11 @@ function reconcilePendingQueue_(allItems, options) {
     result.counts.failed += batch.failed;
     if (batch.lastError) result.counts.lastError = batch.lastError;
     if (batch.authFailed) result.authFailed = true;
-    if (batch.activeLimit) result.activeLimit = true;
     var prefix = actionStartedLabel_(pending.action) + ': ';
     batch.newJobs.forEach(function (job) {
       result.startedIds[job.fileId] = pending.action;
       result.startedMessages.push(prefix + job.title);
     });
-    if (batch.activeLimit && !batch.authFailed) {
-      var retainedEntries = [];
-      var retainedQueue = [];
-      for (var ei = 0; ei < eligible.length; ei++) {
-        var eligItem = eligible[ei];
-        var eligEntry = eligibleEntries[ei];
-        if (eligItem && !result.startedIds[eligItem.id] &&
-            (!batch.activeLimitIds || batch.activeLimitIds[eligItem.id])) {
-          retainedEntries.push(eligEntry);
-          retainedQueue.push(eligEntry.id);
-        }
-      }
-      if (retainedEntries.length) {
-        result.remainingEntries = retainedEntries.concat(result.remainingEntries);
-        result.remainingQueue = retainedQueue.concat(result.remainingQueue);
-      }
-    }
     if (batch.failed > 0) {
       var failNotice = formatBatchFailureNotice_(batch);
       if (failNotice) result.startedMessages.push(failNotice);
@@ -2522,19 +2406,6 @@ function formatBatchFailureNotice_(counts) {
   return counts.lastError ? prefix + ': ' + counts.lastError : prefix + '.';
 }
 
-function formatConcurrencyNotice_(toStart, activeJobCount, maxActiveJobs) {
-  var capLabel = plural_(maxActiveJobs, 'cap_pdf_one', 'cap_pdf_other');
-  var filesLabel = plural_(toStart, 'file_count_one', 'file_count_other');
-  var available = Math.max(0, maxActiveJobs - activeJobCount);
-  if (activeJobCount === 0) {
-    return t_('concurrency_none_active', { cap: capLabel, files: filesLabel, max: maxActiveJobs });
-  }
-  if (available > 0) {
-    return t_('concurrency_some_available', { cap: capLabel, active: activeJobCount, files: filesLabel, available: available });
-  }
-  return t_('concurrency_none_available', { cap: capLabel, active: activeJobCount });
-}
-
 function formatTransportError_(err) {
   var raw = String((err && err.message) || err || '');
   if (raw.indexOf('__OCR_URL__') !== -1 || /invalid (argument|url)/i.test(raw)) {
@@ -2549,7 +2420,6 @@ function makeSubmissionError_(message, flags) {
   if (flags) {
     if (flags.isAuthError) err.isAuthError = true;
     if (flags.isStaleLanguage) err.isStaleLanguage = true;
-    if (flags.isActiveLimit) err.isActiveLimit = true;
   }
   return err;
 }
@@ -2571,7 +2441,6 @@ function classifySubmissionHttpError_(code, body) {
         message: t_('err_stale_language'),
         isAuthError: false,
         isStaleLanguage: true,
-        isActiveLimit: false,
         stopBatch: true
       };
     }
@@ -2580,7 +2449,6 @@ function classifySubmissionHttpError_(code, body) {
       message: t_('err_bad_request'),
       isAuthError: false,
       isStaleLanguage: false,
-      isActiveLimit: false,
       stopBatch: false
     };
   }
@@ -2590,20 +2458,17 @@ function classifySubmissionHttpError_(code, body) {
       message: t_('err_auth'),
       isAuthError: true,
       isStaleLanguage: false,
-      isActiveLimit: false,
       stopBatch: true
     };
   }
   if (code === 429) {
     var quotaCode = structuredCode || legacyError;
     var quotaBody = { error_code: quotaCode, error: legacyError, error_details: body && body.error_details };
-    var isActiveLimit = quotaCode === 'active_limit';
     return {
-      kind: isActiveLimit ? 'active_limit' : 'quota',
+      kind: 'rate_limit',
       message: formatQuotaError_(quotaBody),
       isAuthError: false,
       isStaleLanguage: false,
-      isActiveLimit: isActiveLimit,
       stopBatch: true
     };
   }
@@ -2613,7 +2478,6 @@ function classifySubmissionHttpError_(code, body) {
       message: t_('err_queue_full'),
       isAuthError: false,
       isStaleLanguage: false,
-      isActiveLimit: false,
       stopBatch: true
     };
   }
@@ -2622,7 +2486,6 @@ function classifySubmissionHttpError_(code, body) {
     message: t_('err_server_http'),
     isAuthError: false,
     isStaleLanguage: false,
-    isActiveLimit: false,
     stopBatch: false
   };
 }
@@ -2677,7 +2540,6 @@ function applyBatchSubmissionError_(out, httpCode, body) {
   if (httpCode === 429) out.rateLimited = true;
   if (httpCode === 503) out.queueFull = true;
   if (classified.isStaleLanguage) out.staleLanguage = true;
-  if (classified.isActiveLimit) out.activeLimit = true;
   out.lastError = classified.message;
   return classified;
 }
@@ -2691,8 +2553,6 @@ function startJobsBatch_(items, action, lang) {
     lastError: '',
     authFailed: false,
     staleLanguage: false,
-    activeLimit: false,
-    activeLimitIds: {},
     rateLimited: false,
     queueFull: false
   };
@@ -2724,7 +2584,6 @@ function startJobsBatch_(items, action, lang) {
         } else {
           var itemErr = applyBatchSubmissionError_(out, r.http || code, r);
           if (itemErr.isAuthError) return out;
-          if (itemErr.isActiveLimit) out.activeLimitIds[it.id] = true;
           out.failed++;
         }
       }
@@ -2753,11 +2612,6 @@ function startJobsBatch_(items, action, lang) {
           var sErr = applyBatchSubmissionError_(out, scode, sbody);
           if (sErr.isAuthError) break;
           if (sErr.stopBatch) {
-            if (sErr.isActiveLimit) {
-              for (var ak = j; ak < items.length; ak++) {
-                out.activeLimitIds[items[ak].id] = true;
-              }
-            }
             out.failed += items.length - j;
             break;
           }
@@ -2769,9 +2623,6 @@ function startJobsBatch_(items, action, lang) {
     var errBody = parseJsonSafe_(res.getContentText());
     var batchErr = applyBatchSubmissionError_(out, code, errBody);
     if (batchErr.isAuthError) return out;
-    if (batchErr.isActiveLimit) {
-      items.forEach(function (it) { out.activeLimitIds[it.id] = true; });
-    }
     out.failed = items.length;
   } catch (err) {
     out.failed = items.length - out.started;
@@ -3081,26 +2932,15 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 
   // Section 3: Primary Actions
   var actionsSection = CardService.newCardSection();
-  var maxActiveJobs = serverHealth.maxActiveJobs;
   var hasActions = false;
 
   if (startInPrimary || (remainingQueue.length > 0 && pendingAction === 'replace')) {
     actionsSection.addWidget(CardService.newTextParagraph().setText(replaceNoticeText));
   }
-  var primaryTotalCount = startInPrimary ? toStart : (promoteFlatten ? toFlatten : 0);
-  var primaryJobCount = startInPrimary ? runnableStart : (promoteFlatten ? runnableFlatten : 0);
-  var atCapacity = activeJobCount >= maxActiveJobs;
-  var showConcurrencyNotice = (atCapacity && (primaryTotalCount > 0 || remainingQueue.length > 0)) ||
-    (primaryJobCount > 0 && (primaryJobCount + activeJobCount) > maxActiveJobs);
-  if (showConcurrencyNotice) {
-    actionsSection.addWidget(CardService.newTextParagraph().setText(
-      escapeHtml_(formatConcurrencyNotice_(primaryJobCount || primaryTotalCount || remainingQueue.length, activeJobCount, maxActiveJobs))
-    ));
-  }
   if (startInPrimary) {
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_start_ocr_count', { count: toStart }))
-      .setTextButtonStyle(atCapacity ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrStart')));
     hasActions = true;
   }
@@ -3110,14 +2950,14 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     }
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_flatten_count', { count: toFlatten }))
-      .setTextButtonStyle((startInPrimary || atCapacity) ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setTextButtonStyle(startInPrimary ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrFlatten')));
     hasActions = true;
   }
   if (remainingQueue.length > 0) {
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_grant_next', { count: remainingQueue.length }))
-      .setTextButtonStyle(atCapacity ? CardService.TextButtonStyle.TEXT : CardService.TextButtonStyle.FILLED)
+      .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
     actionsSection.addWidget(CardService.newTextButton()
       .setText(t_('btn_cancel'))
@@ -3307,7 +3147,7 @@ function runAction_(e, action) {
     activeFiles = activeFileActions_(jobs);
   }
 
-  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
+  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false };
   var needAccessEntries = [];
   var wave1OurResults = {};
   for (var po = 0; po < permittedIds.length; po++) {
@@ -3342,7 +3182,6 @@ function runAction_(e, action) {
     counts.failed += batch.failed;
     if (batch.lastError) counts.lastError = batch.lastError;
     if (batch.staleLanguage) counts.staleLanguage = true;
-    if (batch.activeLimit) counts.activeLimit = true;
     authFailed = batch.authFailed;
     capacityLimited = !!(batch.rateLimited || batch.queueFull);
     createdJobs = batch.newJobs || [];
@@ -3355,22 +3194,6 @@ function runAction_(e, action) {
   }
   var currentJobs = createdJobs.length ? loadJobs_() : jobs;
   var mergedSync = initialSync ? mergeSyncSnapshotWithNewJobs_(initialSync, createdJobs, currentJobs) : null;
-  var activeLimitSync = null;
-  if (needAccessEntries.length && !capacityLimited) {
-    var cap = checkActiveCapacity_({
-      jobs: currentJobs,
-      initialSync: initialSync,
-      mergedSync: mergedSync,
-      createdJobs: createdJobs
-    });
-    activeLimitSync = cap.sync;
-    if (cap.exhausted) {
-      capacityLimited = true;
-      counts.activeLimit = true;
-      counts.failed += needAccessEntries.length;
-      counts.lastError = cap.message;
-    }
-  }
   if (needAccessEntries.length && !capacityLimited) {
     counts.queued = needAccessEntries.length;
     var batchNotice = (counts.started > 0 || counts.failed > 0)
@@ -3385,10 +3208,9 @@ function runAction_(e, action) {
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(needAccessEntries[0].id).build();
   }
   var summary = formatBatchSummary_(action, counts);
-  var reusableSync = activeLimitSync || mergedSync;
   if (counts.started > 0) {
     var statusNotice = counts.failed > 0 ? formatBatchFailureNotice_(counts) : null;
-    var freshOpts = reusableSync || buildFreshStatusOpts_(createdJobs);
+    var freshOpts = mergedSync || buildFreshStatusOpts_(createdJobs);
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice, freshOpts)))
@@ -3396,16 +3218,10 @@ function runAction_(e, action) {
   }
   if (counts.failed > 0) {
     var failureNotice = formatBatchFailureNotice_(counts);
-    if (counts.activeLimit) {
-      return CardService.newActionResponseBuilder()
-        .setNotification(CardService.newNotification().setText(summary))
-        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice, reusableSync)))
-        .build();
-    }
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().updateCard(
-        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice, resolved, reusableSync)
+        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice, resolved, mergedSync)
       ))
       .build();
   }
@@ -3440,21 +3256,6 @@ function onOcrContinue(e) {
       .build();
   }
   if (rec.remainingQueue.length) {
-    var cap = rec.activeLimit ? null : checkActiveCapacity_({ createdJobs: rec.newJobs });
-    if (rec.activeLimit || (cap && cap.exhausted)) {
-      var limitMsg = (cap && cap.message) || rec.counts.lastError || formatQuotaError_({ error_code: 'active_limit' });
-      var notificationText = (rec.counts.started > 0 || rec.counts.failed > 0)
-        ? formatBatchSummary_(rec.pendingAction, rec.counts)
-        : limitMsg;
-      var statusNotice = (rec.counts.failed > 0)
-        ? (formatBatchFailureNotice_(rec.counts) || limitMsg)
-        : limitMsg;
-      var statusOpts = (cap && cap.sync) ? cap.sync : buildFreshStatusOpts_(rec.newJobs);
-      return CardService.newActionResponseBuilder()
-        .setNotification(CardService.newNotification().setText(notificationText))
-        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice, statusOpts)))
-        .build();
-    }
     if (!allItems.length && rec.remainingEntries.length && rec.remainingEntries[0].source !== 'recovery') {
       rec.remainingEntries[0].source = 'recovery';
       savePending_(rec.remainingEntries, rec.pendingAction, rec.pendingLang, rec.batchNotice);

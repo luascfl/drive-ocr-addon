@@ -66,7 +66,7 @@ If you are provisioning the server directly on the Ubuntu 24.04 VM (without the 
 - Installs Tesseract (`por`, `eng`, `ara`, `heb`, `osd`), `poppler-utils`, `qpdf`, `python3-pypdf`, and Caddy.
 - Creates a 2 GB swap file if no swap is active (important on 1 GB RAM VMs).
 - Installs `server/ocr_server.py` to `/usr/local/bin/ocr_server.py` and writes `/etc/ocr/env` (`chmod 600`) with `OCR_TOKEN` (generated once and preserved on re-runs) and `OCR_ALLOWED_AUD`.
-- Configures `/etc/systemd/system/ocr.service` with `OCR_MAX_PAGES=60` by default (running `server/ocr_server.py` directly without `deploy/setup.sh` defaults `OCR_MAX_PAGES` to `100`). Override with `OCR_MAX_PAGES=<N>`.
+- Configures `/etc/systemd/system/ocr.service` by auto-tuning `OCR_MAX_PAGES`, `OCR_PARALLEL_BATCHES`, and `OCR_QUEUE_MAX` from the OCI host's detected CPU count and RAM (for example, `60` / `1` / `5` on a 1 GB Always Free VM, scaling up to `300` / `4` / `20` on 16+ GB / 4+ CPU shapes; running `server/ocr_server.py` directly defaults `OCR_MAX_PAGES` to `100`). Override any limit explicitly via environment variables (`OCR_MAX_PAGES=<N>`, `OCR_PARALLEL_BATCHES=<N>`, `OCR_QUEUE_MAX=<N>`).
 - Configures 14-day systemd journal retention and Caddy reverse proxy for `OCR_HOST` (defaults to `<public-ip-with-dashes>.nip.io`).
 
 Verify the server responds locally and over HTTPS:
@@ -201,5 +201,5 @@ If you prefer not to install `clasp`:
 | `clasp push` fails with Apps Script API error | Apps Script API is disabled or `clasp` is not logged in. | Enable the API at `https://script.google.com/home/usersettings` and run `clasp login`. |
 | `deploy/push-addon.sh` says `git working tree is dirty` | Uncommitted local changes exist in the repo. | Commit/stash your changes or run `./deploy/push-addon.sh --allow-dirty`. |
 | `overlay_unavailable` error on a PDF | The PDF has a CropBox different from its MediaBox or `qpdf` is missing on the server. | Use **Create searchable copy** in the Drive sidebar, and verify `qpdf` is installed on the server. |
-| `too_many_pages` error | The PDF exceeds `OCR_MAX_PAGES` (`60` by default in `deploy/setup.sh`, `100` when running `server/ocr_server.py` directly). | Re-run `sudo OCR_MAX_PAGES=100 OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh` if your VM has sufficient RAM/CPU. |
+| `too_many_pages` error | The PDF exceeds `OCR_MAX_PAGES` (auto-tuned from host RAM in `deploy/setup.sh` starting at `60` on 1 GB VMs; `100` when running `server/ocr_server.py` directly). | Re-run `sudo OCR_MAX_PAGES=100 OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh` if your VM has sufficient RAM/CPU. |
 | Server fails to start | Syntax error or missing env file. | Inspect `sudo systemctl status ocr` and `sudo journalctl -u ocr -n 100 --no-pager`. |

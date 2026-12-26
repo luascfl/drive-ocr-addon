@@ -38,7 +38,7 @@ O conteúdo do documento nunca é armazenado pelo servidor: o PDF e as páginas 
 
 ## Limites
 
-Por usuário: 2 jobs ativos e 30 jobs a cada 24 horas. Por arquivo: 50 MB e **60 páginas** na configuração padrão implantada (`deploy/setup.sh` define `OCR_MAX_PAGES=60` na unidade systemd para manter memória e tempo previsíveis em VMs pequenas; ao executar `server/ocr_server.py` diretamente, o padrão de `OCR_MAX_PAGES` é **100** páginas). Apenas um job roda por vez e até 5 aguardam na fila. Medido na menor VM Oracle Always Free (1/8 OCPU, 1 GB): cerca de 15 s por página, 51 páginas em 12,6 minutos, usando cerca de 550 MB de RAM.
+Cada instância auto-hospedada é projetada para um único usuário, portanto não há cotas ativas ou diárias por usuário — os limites refletem a capacidade de hardware da própria instância. Por arquivo: 50 MB e um limite de páginas ajustado automaticamente (`deploy/setup.sh` detecta a quantidade de CPUs e RAM da VM OCI e ajusta `OCR_MAX_PAGES` de **60 páginas** em VMs Always Free de 1 GB até **300 páginas** em VMs de 16+ GB, `OCR_PARALLEL_BATCHES` de `1` a `4` e `OCR_QUEUE_MAX` de `5` a `20`; todos podem ser sobrescritos por variáveis de ambiente; ao executar `server/ocr_server.py` diretamente, o padrão de `OCR_MAX_PAGES` é **100** páginas e `OCR_QUEUE_MAX` é **5**). Apenas um job de OCR roda por vez enquanto os demais aguardam na fila. Medido na menor VM Oracle Always Free (1/8 OCPU, 1 GB): cerca de 15 s por página, 51 páginas em 12,6 minutos, usando cerca de 550 MB de RAM.
 
 ## Estrutura do repositório
 
@@ -92,7 +92,7 @@ sudo ./deploy/setup.sh
 sudo OCR_ALLOWED_AUD=<oauth-client-id> ./deploy/setup.sh
 ```
 
-O `deploy/setup.sh` instala os quatro pacotes de idioma do Tesseract (`por`, `eng`, `ara`, `heb`) mais `osd`, Poppler, `qpdf`, `python3-pypdf`, um arquivo de swap de 2 GB, a unidade systemd (`OCR_MAX_PAGES=60` por padrão), retenção de 14 dias no journal e Caddy com HTTPS automático (`OCR_HOST` sobrescreve o padrão `<ip-com-hifens>.nip.io`). Pode ser executado novamente com segurança: preserva o `OCR_TOKEN` existente. Para contêineres ou testes offline, `SETUP_SKIP_SYSTEMD=1` e `SETUP_SKIP_CADDY=1` são suportados.
+O `deploy/setup.sh` instala os quatro pacotes de idioma do Tesseract (`por`, `eng`, `ara`, `heb`) mais `osd`, Poppler, `qpdf`, `python3-pypdf`, um arquivo de swap de 2 GB, a unidade systemd (ajustando automaticamente `OCR_MAX_PAGES`, `OCR_PARALLEL_BATCHES` e `OCR_QUEUE_MAX` conforme CPU/RAM detectadas do host OCI, salvo sobrescrita explícita), retenção de 14 dias no journal e Caddy com HTTPS automático (`OCR_HOST` sobrescreve o padrão `<ip-com-hifens>.nip.io`). Pode ser executado novamente com segurança: preserva o `OCR_TOKEN` existente. Para contêineres ou testes offline, `SETUP_SKIP_SYSTEMD=1` e `SETUP_SKIP_CADDY=1` são suportados.
 
 ## Atualizando o servidor e o complemento implantados
 
@@ -120,9 +120,9 @@ OCR_ALLOWED_AUD=<ID do cliente OAuth do projeto Cloud do complemento> \
 python3 server/ocr_server.py
 ```
 
-Coloque um proxy reverso HTTPS na frente dele. Ao executar diretamente, `OCR_MAX_PAGES` tem padrão `100` (enquanto `deploy/setup.sh` configura `60` no systemd). Tokens rejeitados são registrados como `auth_rejected` com o `aud` público e os nomes de escopo (nunca o token); extraia candidatos com `sudo journalctl -u ocr | ./deploy/init-self-host.sh --extract-aud -`.
+Coloque um proxy reverso HTTPS na frente dele. Ao executar diretamente, `OCR_MAX_PAGES` tem padrão `100` (enquanto `deploy/setup.sh` ajusta automaticamente conforme a RAM do host OCI, começando em `60` em VMs de 1 GB). Tokens rejeitados são registrados como `auth_rejected` com o `aud` público e os nomes de escopo (nunca o token); extraia candidatos com `sudo journalctl -u ocr | ./deploy/init-self-host.sh --extract-aud -`.
 
-Para a referência completa de todas as 35 variáveis de ambiente `OCR_*` do servidor e seus padrões, consulte **[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)** (em inglês; também espelhadas em [`.env.example`](.env.example)).
+Para a referência completa de todas as 34 variáveis de ambiente `OCR_*` do servidor e seus padrões, consulte **[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)** (em inglês; também espelhadas em [`.env.example`](.env.example)).
 
 ## Configurando o complemento
 

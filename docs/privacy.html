@@ -78,7 +78,7 @@
 <ul>
   <li><strong>The content of your documents is not stored.</strong> The PDF and the page images stay in a temporary directory on the server only while the job runs, and are deleted when it finishes, including on error. The deletion is a plain delete, not a secure overwrite of the disk.</li>
   <li><strong>Your authorization (access token) is not stored.</strong> It exists only in the server's memory during the job and is discarded afterwards.</li>
-  <li>To enforce a per-person usage limit, the server keeps, <strong>in memory only</strong>, an unreadable code derived from your Drive identity. It disappears when the server restarts. We do not read or store your e-mail address.</li>
+  <li>To ensure only you can see the status of your jobs, the server keeps, <strong>in memory only</strong>, an unreadable code derived from your Drive identity. It disappears when the server restarts. We do not read or store your e-mail address.</li>
   <li><strong>In your own Drive</strong>, before replacing a file the server marks the original version as "keep forever" so that Revert keeps working. That earlier version counts toward your Google storage until you revert. The server also adds three small properties to the file, private to this add-on: the identifier of the original version, a checksum of the result and the date. They are removed when you revert. You can also delete the kept version yourself in Drive (Manage versions).</li>
   <li><strong>The add-on itself</strong> keeps, in your own Apps Script user properties (private to you), the identifiers and file names of your last 10 OCR jobs, so the status screen can show them, and, for up to 5 minutes, the identifier of a file waiting for your permission so the OCR can start as soon as you allow it. It never stores document content.</li>
   <li><strong>Server technical logs</strong> contain only: file size, page count, OCR language, timings, the outcome (success or error code) and date and time. They contain no file name, identifier, e-mail address, document text or IP address. Today these logs are limited only by the server's disk space, with no expiry set.</li>
@@ -88,8 +88,8 @@
 <h2>Who we share it with</h2>
 <p>Only Google, to access your Drive and validate your authorization, and the self-hosted server infrastructure operated by the instance administrator. We do not sell data, do not use it for advertising and do not use it to train models.</p>
 
-<h2>Usage limit</h2>
-<p>To protect the service, each user can run at most 2 jobs at the same time and 30 per day.</p>
+<h2>Instance capacity</h2>
+<p>Each self-hosted instance is operated for a single user and enforces hardware-based limits on file size, page count, and queue depth rather than per-user quotas.</p>
 
 <h2>Your rights and how to revoke access</h2>
 <p>You can revoke access at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Because we do not store the content of your documents or data that identifies you, there is no data of yours on our side to export or delete. The results stay in your Drive and only you control them. For questions, <a href="https://github.com/luascfl/drive-ocr-addon/issues">open an issue in the repository</a>.</p>
@@ -117,7 +117,7 @@
 <ul>
   <li><strong>O conteúdo dos seus documentos não é armazenado.</strong> O PDF e as imagens das páginas permanecem em um diretório temporário no servidor apenas enquanto a tarefa está em execução, e são apagados ao finalizar, inclusive em caso de erro. A exclusão é uma remoção comum do sistema de arquivos, não uma sobrescrita segura em disco.</li>
   <li><strong>Sua autorização (token de acesso) não é armazenada.</strong> Ela existe apenas na memória do servidor durante a execução da tarefa e é descartada em seguida.</li>
-  <li>Para aplicar o limite de uso por pessoa, o servidor mantém, <strong>apenas em memória</strong>, um código ilegível derivado da sua identidade no Drive. Ele desaparece quando o servidor é reiniciado. Não lemos nem armazenamos seu endereço de e-mail.</li>
+  <li>Para garantir que apenas você possa ver o status das suas tarefas, o servidor mantém, <strong>apenas em memória</strong>, um código ilegível derivado da sua identidade no Drive. Ele desaparece quando o servidor é reiniciado. Não lemos nem armazenamos seu endereço de e-mail.</li>
   <li><strong>No seu próprio Drive</strong>, antes de substituir um arquivo o servidor marca a versão original como "manter para sempre" para que a opção Reverter continue funcionando. Essa versão anterior conta para o seu espaço de armazenamento do Google até você reverter. O servidor também adiciona três pequenas propriedades ao arquivo, privadas a este complemento: o identificador da versão original, um checksum do resultado e a data. Elas são removidas quando você reverte. Você também pode excluir a versão mantida diretamente no Drive (Gerenciar versões).</li>
   <li><strong>O próprio complemento</strong> guarda, nas suas propriedades de usuário do Apps Script (privadas a você), os identificadores e nomes dos seus últimos 10 trabalhos de OCR, para exibição na tela de status, suas preferências de idioma e, por até 5 minutos, o identificador de arquivos aguardando sua permissão para que o OCR comece assim que você autorizar. Ele nunca armazena conteúdo de documentos.</li>
   <li><strong>Logs técnicos do servidor</strong> contêm apenas: tamanho do arquivo, número de páginas, idioma de OCR, tempos de execução, o resultado (sucesso ou código de erro) e data e hora. Eles não contêm nome de arquivo, identificador, endereço de e-mail, texto do documento ou endereço IP. Atualmente esses logs são limitados apenas pelo espaço em disco do servidor, sem prazo de expiração definido.</li>
@@ -127,8 +127,8 @@
 <h2>Com quem compartilhamos</h2>
 <p>Apenas com o Google, para acessar seu Drive e validar sua autorização, e com a infraestrutura de servidor auto-hospedada operada pelo administrador da instância. Não vendemos dados, não os usamos para publicidade e não os usamos para treinar modelos.</p>
 
-<h2>Limite de uso</h2>
-<p>Para proteger o serviço, cada usuário pode executar no máximo 2 tarefas ao mesmo tempo e 30 por dia.</p>
+<h2>Capacidade da instância</h2>
+<p>Cada instância auto-hospedada é operada para um único usuário e aplica limites baseados em hardware para tamanho de arquivo, número de páginas e fila, sem cotas por usuário.</p>
 
 <h2>Seus direitos e como revogar o acesso</h2>
 <p>Você pode revogar o acesso a qualquer momento em <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>. Como não armazenamos o conteúdo dos seus documentos nem dados que identifiquem você, não há dados seus do nosso lado para exportar ou excluir. Os resultados ficam no seu Drive e somente você tem controle sobre eles. Em caso de dúvidas, <a href="https://github.com/luascfl/drive-ocr-addon/issues">abra uma issue no repositório</a>.</p>

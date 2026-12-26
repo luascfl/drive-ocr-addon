@@ -6,7 +6,7 @@ See [`.env.example`](../.env.example) for a copyable template, [`docs/SETUP.md`]
 
 ## Server environment variables
 
-All 35 `OCR_*` variables read by `server/ocr_server.py` are also listed with defaults in [`.env.example`](../.env.example):
+All 34 `OCR_*` variables read by `server/ocr_server.py` are also listed with defaults in [`.env.example`](../.env.example):
 
 | Variable | Default | Description |
 |---|---|---|
@@ -21,21 +21,20 @@ All 35 `OCR_*` variables read by `server/ocr_server.py` are also listed with def
 | `OCR_MAX_WORKERS` | `16` | Maximum HTTP request handler worker threads. |
 | `OCR_SOCKET_TIMEOUT` | `30` | Per-request socket timeout in seconds. |
 | `OCR_MAX_MB` | `50` | Maximum PDF size in MiB. |
-| `OCR_MAX_PAGES` | `100` | Maximum pages per PDF (`deploy/setup.sh` sets `60` on small VMs). |
+| `OCR_MAX_PAGES` | `100` | Maximum pages per PDF (`deploy/setup.sh` auto-tunes from OCI host RAM: `60` on 1 GB, `100` on 2–4 GB, `200` on 6–12 GB, `300` on 16+ GB). |
 | `OCR_MAX_PAGE_PT` | `2400` | Maximum PDF page width or height in points (~33.3 in). |
 | `OCR_MAX_PIXELS` | `40000000` | Maximum rendered pixels per page at `OCR_DPI` (~40 MP). |
 | `OCR_CMD_TIMEOUT` | `120` | Timeout in seconds for external CLI tools (`pdftoppm`, `tesseract`, `qpdf`, etc.). |
 | `OCR_DPI` | `300` | Rasterization DPI for OCR. |
 | `OCR_BATCH_SIZE` | `8` | Pages processed per `pdftoppm`/`tesseract` chunk. |
+| `OCR_PARALLEL_BATCHES` | `auto` (`1..4`) | Concurrent OCR batches per PDF (defaults to `min(4, cpu_count)`; `deploy/setup.sh` auto-tunes from OCI host CPU/RAM). |
 | `OCR_GUTTER_BATCH_SIZE` | `16` | Landscape pages processed per 60 DPI gutter-detection chunk. |
 | `OCR_THRESHOLDING_METHOD` | `2` | Tesseract thresholding method (`0`=Otsu, `1`=LeptonicaOtsu, `2`=Sauvola). |
 | `OCR_WORKERS` | `2` | Parallel Tesseract page workers per job (clamped to `1..4`). |
 | `OCR_TEXT_MIN_CHARS` | `25` | Minimum extractable characters on a page to treat it as already searchable. |
 | `OCR_OSD_MIN_CONF` | `3` | Minimum Tesseract OSD confidence for a sampled page to vote on orientation. |
 | `OCR_SPREAD_MIN_ASPECT` | `1.2` | Minimum width/height ratio for a page to be considered a two-page spread. |
-| `OCR_QUEUE_MAX` | `5` | Maximum queued jobs waiting behind the active job. |
-| `OCR_USER_ACTIVE_MAX` | `2` | Maximum concurrent active jobs per user. |
-| `OCR_USER_DAILY_MAX` | `30` | Maximum jobs per user in a rolling 24-hour window. |
+| `OCR_QUEUE_MAX` | `5` | Maximum queued jobs waiting behind the active job (`deploy/setup.sh` auto-tunes from OCI host RAM: `5` on 1 GB, `10` on 2–4 GB, `20` on 6+ GB). |
 | `OCR_IDENT_CACHE_MAX` | `1024` | Maximum entries in the positive token-identity cache. |
 | `OCR_IDENT_NEG_TTL` | `30` | Negative token-identity cache TTL in seconds. |
 | `OCR_IDENT_NEG_CACHE_MAX` | `1024` | Maximum entries in the negative token-identity cache. |

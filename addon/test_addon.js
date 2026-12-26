@@ -610,7 +610,7 @@ test('3 ungranted PDFs step through permission queue one by one until all 3 star
   const batchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
   const statusCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/status'));
   assert.equal(batchCalls.length, 3);
-  assert.equal(statusCalls.length, 1, 'onOcrContinue syncs active jobs once when at 2/2 capacity before p3');
+  assert.equal(statusCalls.length, 0);
   assert.deepEqual(JSON.parse(batchCalls[2].params.payload).items.map((it) => it.fileId), ['p3']);
   assert.equal(h.propsStore.OCR_PENDING, undefined);
   const cont3 = c3.sections[1].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrContinue');
@@ -1087,45 +1087,7 @@ test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert req
   assert.equal(res.notification.text, 'Started revert for 1 PDF. 2 skipped.');
 });
 
-test('Selecting 4 ready PDFs displays inline concurrency notice stating up to 2 PDFs can run at once', () => {
-  const h = createHarness({
-    onHealth() {
-      return {
-        getResponseCode() { return 200; },
-        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
-      };
-    },
-  });
-  const sel = [
-    pdfItem('f1', 'One.pdf', true),
-    pdfItem('f2', 'Two.pdf', true),
-    pdfItem('f3', 'Three.pdf', true),
-    pdfItem('f4', 'Four.pdf', true),
-  ];
-
-  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
-  const actions = card.sections[2];
-  const paragraphs = actions.widgets.filter((w) => w.type === 'TextParagraph');
-  const capNotice = paragraphs.find((w) => /up to 2 PDFs can run at once/i.test(w.text));
-  assert.ok(capNotice, 'expected inline concurrency notice in Primary Actions');
-  assert.doesNotMatch(capNotice.text, /<font/i);
-  assert.ok(!capNotice.text.includes('active_limit'), 'must not expose internal error code');
-
-  // Verify fallback to 2 when /health omits max_active_jobs and accounts for already-active jobs
-  const hActive = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify([{ jobId: 'j1', fileId: 'other', title: 'Other.pdf', action: 'replace', startedAt: 1700000000000 }]),
-    },
-  });
-  const card2 = hActive.ctx.onDriveItemsSelected({
-    drive: { selectedItems: [pdfItem('f1', 'One.pdf', true), pdfItem('f2', 'Two.pdf', true)] },
-  });
-  const capNotice2 = card2.sections[2].widgets.find((w) => w.type === 'TextParagraph' && /up to 2 PDFs can run at once/i.test(w.text));
-  assert.ok(capNotice2, 'expected concurrency notice when toStart + active jobs exceeds limit');
-  assert.match(capNotice2.text, /1 already running/);
-});
-
-test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR status with top red failure notice', () => {
+test('Batch with 2 started and 2 failed (HTTP 503 queue_full) pushes OCR status with top failure notice', () => {
   const h = createHarness({
     onFetch(url, params) {
       if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
@@ -1135,10 +1097,9 @@ test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR statu
             ? { fileId: item.fileId, http: 202, status: 'queued', jobId: 'job-' + (idx + 1) }
             : {
               fileId: item.fileId,
-              http: 429,
+              http: 503,
               status: 'error',
-              error_code: 'active_limit',
-              error_details: { active: 2, max_active: 2 },
+              error_code: 'queue_full',
             }
         ));
         return {
@@ -1172,23 +1133,22 @@ test('Batch with 2 started and 2 failed (HTTP 429 active_limit) pushes OCR statu
   const topNotice = statusCard.sections[0].widgets[0].text;
   assert.doesNotMatch(topNotice, /<font/i);
   assert.match(topNotice, /2 PDFs could not be started/);
-  assert.match(topNotice, /Active job limit reached \(2 of 2 running\)/);
-  assert.ok(!topNotice.includes('active_limit'), 'must not expose internal error code');
+  assert.match(topNotice, /The server queue is full\. Try again in a minute\./);
+  assert.ok(!topNotice.includes('queue_full'), 'must not expose internal error code');
   assert.match(res.notification.text, /Started OCR for 2 PDFs\./);
-  assert.match(res.notification.text, /2 failed \(Active job limit reached \(2 of 2 running\)/);
+  assert.match(res.notification.text, /2 failed \(The server queue is full\. Try again in a minute\)/);
 });
 
-test('Batch with 0 started and 3 failed (active_limit) pushes OCR status card with persistent notice and clean toast', () => {
+test('Batch with 0 started and 3 failed (queue_full) updates Drive card with persistent notice and clean toast', () => {
   const h = createHarness({
     onFetch(url, params) {
       if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
         const body = JSON.parse(params.payload);
         const results = (body.items || []).map((item) => ({
           fileId: item.fileId,
-          http: 429,
+          http: 503,
           status: 'error',
-          error_code: 'active_limit',
-          error_details: { active: 2, max_active: 2 },
+          error_code: 'queue_full',
         }));
         return {
           getResponseCode() { return 200; },
@@ -1205,17 +1165,17 @@ test('Batch with 0 started and 3 failed (active_limit) pushes OCR status card wi
   ];
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
-  assert.equal(res.navigation.op, 'pushCard');
-  const statusCard = res.navigation.card;
-  assert.equal(statusCard.header.title, 'OCR status');
-  const topNotice = statusCard.sections[0].widgets[0].text;
+  assert.equal(res.navigation.op, 'updateCard');
+  const driveCard = res.navigation.card;
+  assert.equal(driveCard.header.title, 'OCR for Drive');
+  const topNotice = driveCard.sections[0].widgets[0].text;
   assert.match(topNotice, /3 PDFs could not be started/);
-  assert.match(topNotice, /Active job limit reached \(2 of 2 running\)/);
+  assert.match(topNotice, /The server queue is full\. Try again in a minute\./);
   assert.doesNotMatch(topNotice, /<font/i);
   assert.match(res.notification.text, /3 failed/);
-  assert.match(res.notification.text, /Active job limit reached \(2 of 2 running\)/);
+  assert.match(res.notification.text, /The server queue is full\. Try again in a minute/);
   assert.ok(!res.notification.text.includes('.).'), 'toast must not contain double punctuation .).');
-  assert.ok(!res.notification.text.includes('active_limit'), 'must not expose internal error code');
+  assert.ok(!res.notification.text.includes('queue_full'), 'must not expose internal error code');
 });
 
 test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules for replace and revert', () => {
@@ -1851,7 +1811,7 @@ test('buildStatusCard_ emits no <font> tags across notice, banner, active, and r
   assert.ok(paragraphTexts.some((t) => /Err\.pdf/.test(t) && /Failed:/.test(t)));
 });
 
-test('buildDriveCard_ emits no <font> tags across sync banner, failed job note, and concurrency notice', () => {
+test('buildDriveCard_ emits no <font> tags across sync banner and failed job note', () => {
   const h = createHarness({
     initialProps: {
       OCR_JOBS: JSON.stringify([
@@ -1874,7 +1834,7 @@ test('buildDriveCard_ emits no <font> tags across sync banner, failed job note, 
       if (url.endsWith('/health')) {
         return {
           getResponseCode() { return 200; },
-          getContentText() { return JSON.stringify({ max_active_jobs: 2 }); },
+          getContentText() { return JSON.stringify({ languages: ['por', 'eng'] }); },
         };
       }
       throw new Error('Unexpected fetch: ' + url);
@@ -1895,7 +1855,7 @@ test('buildDriveCard_ emits no <font> tags across sync banner, failed job note, 
     .filter((w) => w.type === 'DecoratedText')
     .map((w) => w.bottomLabel);
 
-  assert.ok(paragraphTexts.length >= 4, 'expected sync banner, summary, notice, and concurrency paragraphs');
+  assert.ok(paragraphTexts.length >= 3, 'expected sync banner, summary, and notice paragraphs');
   assert.equal(bottomLabels.length, 3, 'expected 3 selected file rows');
 
   paragraphTexts.forEach((text) => {
@@ -1907,7 +1867,6 @@ test('buildDriveCard_ emits no <font> tags across sync banner, failed job note, 
 
   assert.ok(paragraphTexts.some((t) => /<b>OCR server is temporarily unavailable/.test(t)));
   assert.ok(bottomLabels.includes('Last OCR failed: Invalid PDF'));
-  assert.ok(paragraphTexts.some((t) => /Up to 2 PDFs can run at once/.test(t)));
 });
 
 test('onOcrLangChange returns a notification ActionResponse for non-empty selections and resets empty selections', () => {
@@ -2598,7 +2557,7 @@ test('UrlFetchApp connectivity and placeholder OCR_URL errors never expose raw e
   assert.equal(recRes.navigation.card.sections[0].widgets[0].text, 'Could not reach the OCR server. Check your connection and try again.');
 });
 
-test('Total failure on non-active_limit errors updates Drive card with persistent banner and clean toast', () => {
+test('Total failure on rate_limited errors updates Drive card with persistent banner and clean toast', () => {
   const h = createHarness({
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) {
@@ -2610,8 +2569,7 @@ test('Total failure on non-active_limit errors updates Drive card with persisten
                 fileId: 'f1',
                 http: 429,
                 status: 'error',
-                error_code: 'daily_limit',
-                error_details: { used: 50, max_daily: 50 },
+                error_code: 'rate_limited',
               }],
               queued: 0,
             });
@@ -2627,11 +2585,11 @@ test('Total failure on non-active_limit errors updates Drive card with persisten
   assert.equal(res.navigation.card.header.title, 'OCR for Drive');
   assert.match(
     res.navigation.card.sections[0].widgets[0].text,
-    /1 PDF could not be started: Daily job limit reached \(50 of 50 used in the last 24 hours\)\. Slots free up as older jobs pass 24 hours; try again later\./
+    /1 PDF could not be started: Too many requests\. Try again shortly\./
   );
   assert.equal(
     res.notification.text,
-    '1 failed (Daily job limit reached (50 of 50 used in the last 24 hours). Slots free up as older jobs pass 24 hours; try again later).'
+    '1 failed (Too many requests. Try again shortly).'
   );
   assert.ok(!res.notification.text.includes('.).'));
 });
@@ -2642,9 +2600,9 @@ test('formatBatchSummary_ normalizes trailing punctuation and never emits .).', 
     ctx.formatBatchSummary_('replace', {
       started: 1,
       failed: 2,
-      lastError: 'Active job limit reached (2 of 2 running). Wait for a job to finish before starting another.',
+      lastError: 'The server queue is full. Try again in a minute.',
     }),
-    'Started OCR for 1 PDF. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
+    'Started OCR for 1 PDF. 2 failed (The server queue is full. Try again in a minute).'
   );
   assert.equal(
     ctx.formatBatchSummary_('replace', {
@@ -2981,7 +2939,7 @@ test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch 
               results: body.items.map((it, idx) => (
                 idx === 0
                   ? { fileId: it.fileId, http: 202, status: 'queued', jobId: 'job-1' }
-                  : { fileId: it.fileId, http: 429, status: 'error', error_code: 'active_limit', error_details: { active: 2, max_active: 2 } }
+                  : { fileId: it.fileId, http: 429, status: 'error', error_code: 'rate_limited' }
               )),
             });
           },
@@ -3009,7 +2967,7 @@ test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch 
   assert.equal(h429.propsStore.OCR_PENDING, undefined, 'must not queue ungranted files after 429');
   assert.equal(res429.navigation.op, 'pushCard');
   assert.match(res429.notification.text, /Started OCR for 1 PDF\./);
-  assert.match(res429.notification.text, /1 failed \(Active job limit reached/);
+  assert.match(res429.notification.text, /1 failed \(Too many requests\. Try again shortly\)/);
 
   // 2. Mixed batch hitting HTTP 503 skips requestFileScope and reports queue full
   const h503 = createHarness({
@@ -3321,7 +3279,7 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
         const results = receivedPayload.items.map((it, idx) =>
           idx < 2
             ? { fileId: it.fileId, http: 202, status: 'queued', jobId: `job_${idx + 1}` }
-            : { fileId: it.fileId, http: 429, status: 'error', error: 'usage limit reached, try again later' }
+            : { fileId: it.fileId, http: 429, status: 'error', error_code: 'rate_limited' }
         );
         return [200, { results, queued: 2 }];
       }
@@ -3343,7 +3301,7 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Usage limit reached. Try again later).');
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Too many requests. Try again shortly).');
 });
 
 test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips ungranted PDFs', () => {
@@ -3400,7 +3358,7 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
       }
       serialCount++;
       if (serialCount <= 2) return [202, { jobId: `legacy_${serialCount}` }];
-      return [429, { error: 'active_limit', error_details: { active: 2, max_active: 2 } }];
+      return [429, { error_code: 'rate_limited' }];
     },
   });
 
@@ -3412,7 +3370,7 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   assert.equal(JSON.parse(propsStore.OCR_JOBS).length, 2);
   assert.equal(
     resp.notification.text,
-    'Started OCR for 2 PDFs. 8 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
+    'Started OCR for 2 PDFs. 8 failed (Too many requests. Try again shortly).'
   );
 });
 
@@ -3726,7 +3684,7 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
           results: body.items.map((it, idx) => (
             idx < 2
               ? { fileId: it.fileId, http: 202, status: 'queued', jobId: `q_${idx + 1}` }
-              : { fileId: it.fileId, http: 429, status: 'error', error: 'active_limit', error_details: { active: 2, max_active: 2 } }
+              : { fileId: it.fileId, http: 429, status: 'error', error: 'rate_limited' }
           )),
           queued: 2,
         }];
@@ -3740,7 +3698,7 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
   assert.equal(h429.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
   assert.equal(
     resp429.notification.text,
-    'Started OCR for 2 PDFs. 2 failed (Active job limit reached (2 of 2 running). Wait for a job to finish before starting another).'
+    'Started OCR for 2 PDFs. 2 failed (Too many requests. Try again shortly).'
   );
 
   const h503 = createHarness({
@@ -3771,7 +3729,7 @@ test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes
   const items = makeItems(10);
 
   for (const [handlerName, failCode, failBody] of [
-    ['onDriveItemsSelected', 429, { error: 'active_limit', error_details: { active: 2, max_active: 2 } }],
+    ['onDriveItemsSelected', 429, { error: 'rate_limited' }],
     ['onOcrContinue', 503, { error: 'queue_full' }],
   ]) {
     let serialCount = 0;
@@ -4238,26 +4196,28 @@ test('buildDriveCard_ with cold health cache and failing /health sends exactly 1
       }
       return {
         getResponseCode() { return 200; },
-        getContentText() { return JSON.stringify({ languages: ['por', 'eng', 'fra'], max_active_jobs: 5 }); },
+        getContentText() { return JSON.stringify({ languages: ['por', 'eng', 'fra'] }); },
       };
     },
   });
 
-  // First render: cold cache + failing /health -> exactly 1 GET /health, fallback languages & concurrency notice, nothing cached
+  // First render: cold cache + failing /health -> exactly 1 GET /health, fallback languages, nothing cached
   const card1 = ctx.buildDriveCard_(items);
   assert.equal(healthCalls, 1);
   assert.equal(scriptCache.has(ctx.HEALTH_CACHE_KEY), false);
-  const texts1 = allParagraphTexts(card1);
-  assert.ok(texts1.some((t) => t.includes('Up to 2 PDFs can run at once')));
+  const langWidget1 = card1.sections.flatMap((s) => s.widgets).find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.ok(langWidget1);
+  assert.equal(langWidget1.items.some((it) => it.value === 'fra'), false);
 
-  // Second render after server recovers -> 1 more GET /health (2 total), caches healthy response, reflects max_active_jobs=5 (no concurrency notice for 3 items)
+  // Second render after server recovers -> 1 more GET /health (2 total), caches healthy response, reflects fra language
   healthShouldFail = false;
   ctx.resetStorageCaches_();
   const card2 = ctx.buildDriveCard_(items);
   assert.equal(healthCalls, 2);
   assert.equal(scriptCache.has(ctx.HEALTH_CACHE_KEY), true);
-  const texts2 = allParagraphTexts(card2);
-  assert.equal(texts2.some((t) => t.includes('can run at once')), false);
+  const langWidget2 = card2.sections.flatMap((s) => s.widgets).find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.ok(langWidget2);
+  assert.equal(langWidget2.items.some((it) => it.value === 'fra'), true);
 });
 
 test('Retrying failed or expired recent job supersedes old entry and hides stale retry buttons', () => {
@@ -4932,7 +4892,7 @@ test('Switching UI language to pt-BR persists in UserProperties and re-renders h
 test('classifySubmissionHttpError_ branches on error_code without English text in en and pt-BR, with legacy fallback', () => {
   // Structured error_code with non-English error text in pt-BR mode
   const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
-  hPt.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hPt.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'] }));
 
   const stale = hPt.ctx.classifySubmissionHttpError_(400, {
     error_code: 'unsupported_language',
@@ -4948,17 +4908,8 @@ test('classifySubmissionHttpError_ branches on error_code without English text i
   assert.equal(unauth.isAuthError, true);
   assert.match(unauth.message, /Autorização expirada/);
 
-  const activeLim = hPt.ctx.classifySubmissionHttpError_(429, {
-    error_code: 'active_limit',
-    error: 'limite ativo',
-    error_details: { active: 2, max_active: 2 },
-  });
-  assert.equal(activeLim.kind, 'active_limit');
-  assert.equal(activeLim.isActiveLimit, true);
-  assert.match(activeLim.message, /Limite de tarefas ativas atingido \(2 de 2/);
-
   const rateLim = hPt.ctx.classifySubmissionHttpError_(429, { error_code: 'rate_limited', error: 'muitas requisicoes' });
-  assert.equal(rateLim.kind, 'quota');
+  assert.equal(rateLim.kind, 'rate_limit');
   assert.match(rateLim.message, /Muitas solicitações/);
 
   const qFull = hPt.ctx.classifySubmissionHttpError_(503, { error_code: 'queue_full', error: 'fila cheia' });
@@ -5271,23 +5222,21 @@ test('startJobsBatch_ preserves error-flag parity across per-item, 404 fallback,
         rateLimited: false,
         queueFull: false,
         staleLanguage: false,
-        activeLimit: false,
       },
       expectEmptyLastError: true,
       expectFailed: { perItem: 0, fallback: 0, topLevel: 0 },
     },
     {
-      name: '429 active_limit sets rateLimited and activeLimit',
+      name: '429 rate_limited sets rateLimited',
       httpCode: 429,
-      body: { error: 'active_limit', error_details: { active: 2, max_active: 2 } },
+      body: { error: 'rate_limited' },
       expectFlags: {
         authFailed: false,
         rateLimited: true,
         queueFull: false,
         staleLanguage: false,
-        activeLimit: true,
       },
-      expectLastErrorMatch: /Active job limit reached/,
+      expectLastErrorMatch: /Too many requests/i,
       expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
     },
     {
@@ -5299,7 +5248,6 @@ test('startJobsBatch_ preserves error-flag parity across per-item, 404 fallback,
         rateLimited: false,
         queueFull: true,
         staleLanguage: false,
-        activeLimit: false,
       },
       expectLastErrorMatch: /server queue is full/i,
       expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
@@ -5313,7 +5261,6 @@ test('startJobsBatch_ preserves error-flag parity across per-item, 404 fallback,
         rateLimited: false,
         queueFull: false,
         staleLanguage: true,
-        activeLimit: false,
       },
       expectLastErrorMatch: /language/i,
       expectFailed: { perItem: 2, fallback: 2, topLevel: 2 },
@@ -6103,85 +6050,6 @@ test('Plain-language errors omit raw HTTP codes, server restart details, and PDF
   }
 });
 
-test('Rolling 24-hour daily quota notices are consistent in en and pt-BR', () => {
-  for (const lang of ['en', 'pt-BR']) {
-    const h = createHarness({ initialProps: { OCR_UI_LANG: lang } });
-    const detailed = h.ctx.formatQuotaError_({
-      error_code: 'daily_limit',
-      error_details: { used: 50, max_daily: 50 },
-    });
-    const fallback = h.ctx.formatQuotaError_({ error_code: 'daily_limit' });
-
-    for (const msg of [detailed, fallback]) {
-      assert.match(msg, /24 horas|24 hours/);
-      assert.doesNotMatch(msg, /tomorrow|amanhã|in 24 hours|em 24 horas/i);
-    }
-    assert.match(detailed, /50/);
-  }
-});
-
-test('Concurrency notice counts only immediately runnable files when under capacity and hides when all files need permission', () => {
-  const health = () => ({
-    getResponseCode: () => 200,
-    getContentText: () => JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }),
-  });
-
-  // 1. All 4 files need_access while under capacity (1 of 2 active) -> runnableStart is 0 -> concurrency notice is hidden
-  const hAllLocked = createHarness({
-    onHealth: health,
-    initialProps: {
-      OCR_JOBS: JSON.stringify([
-        { jobId: 'j1', fileId: 'other1', title: 'Other1.pdf', action: 'replace', startedAt: 1700000000000 },
-      ]),
-    },
-  });
-  const lockedSel = [
-    pdfItem('l1', 'L1.pdf', false),
-    pdfItem('l2', 'L2.pdf', false),
-    pdfItem('l3', 'L3.pdf', false),
-    pdfItem('l4', 'L4.pdf', false),
-  ];
-  const lockedCard = hAllLocked.ctx.onDriveItemsSelected({ drive: { selectedItems: lockedSel } });
-  const lockedParas = allParagraphTexts(lockedCard);
-  assert.equal(lockedParas.some((t) => /can run at once/i.test(t)), false, 'concurrency notice must be hidden when 0 files are runnable and slots are available');
-
-  // 2. Mixed 2 ready + 3 need_access with 0 active -> runnableStart (2) <= max_active_jobs (2) -> no concurrency notice
-  const hMixedFit = createHarness({ onHealth: health });
-  const mixedFitSel = [
-    pdfItem('r1', 'R1.pdf', true),
-    pdfItem('r2', 'R2.pdf', true),
-    pdfItem('l1', 'L1.pdf', false),
-    pdfItem('l2', 'L2.pdf', false),
-    pdfItem('l3', 'L3.pdf', false),
-  ];
-  const mixedFitCard = hMixedFit.ctx.onDriveItemsSelected({ drive: { selectedItems: mixedFitSel } });
-  assert.equal(allParagraphTexts(mixedFitCard).some((t) => /can run at once/i.test(t)), false);
-  const startBtnFit = mixedFitCard.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action.functionName === 'onOcrStart');
-  assert.equal(startBtnFit.text, 'Start OCR (5)');
-
-  // 3. Mixed 3 ready + 2 need_access with 0 active -> notice counts only 3 runnable files and avoids meta-UI phrasing
-  const hMixedOver = createHarness({ onHealth: health });
-  const mixedOverSel = [
-    pdfItem('r1', 'R1.pdf', true),
-    pdfItem('r2', 'R2.pdf', true),
-    pdfItem('r3', 'R3.pdf', true),
-    pdfItem('l1', 'L1.pdf', false),
-    pdfItem('l2', 'L2.pdf', false),
-  ];
-  const mixedOverCard = hMixedOver.ctx.onDriveItemsSelected({ drive: { selectedItems: mixedOverSel } });
-  const noticeEn = allParagraphTexts(mixedOverCard).find((t) => /can run at once/i.test(t));
-  assert.ok(noticeEn, 'expected concurrency notice when 3 runnable files exceed max_active_jobs=2');
-  assert.match(noticeEn, /Starting 3 files will start 2 now/);
-  assert.doesNotMatch(noticeEn, /report an active job limit notice/i);
-
-  // 4. pt-BR concurrency notices also avoid meta-UI phrasing
-  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
-  const ptNone = hPt.ctx.formatConcurrencyNotice_(4, 0, 2);
-  const ptSome = hPt.ctx.formatConcurrencyNotice_(3, 1, 2);
-  assert.doesNotMatch(ptNone, /aviso de limite de tarefas ativas/i);
-  assert.doesNotMatch(ptSome, /aviso de limite de tarefas ativas/i);
-});
-
 test('pt-BR batch summaries and row failure notes use grammatical gender agreement for replace, flatten, revert, and legacy fallback', () => {
   const h = createHarness({
     initialProps: {
@@ -6268,154 +6136,6 @@ test('buildStatusCard_ renders Open link and direct-open copy for created_elsewh
     assert.equal(openButtons[0].openLink.url, 'https://drive.google.com/file/d/COPY_FILE_42/view');
     assert.match(openButtons[0].text, /ScanWithId/);
   }
-});
-
-test('buildDriveCard_ demotes primary Start OCR and promoted Flatten buttons to TEXT when activeJobCount >= maxActiveJobs', () => {
-  const now = Date.now();
-  const makeTwoActiveJobs = () => [
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ];
-
-  // 1. Start OCR demoted to TEXT at full capacity (2 of 2)
-  const hStartFull = createHarness();
-  hStartFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hStartFull.propsStore.OCR_JOBS = JSON.stringify(makeTwoActiveJobs());
-  const startFullCard = hStartFull.ctx.buildDriveCard_([
-    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
-  ]);
-  const startFullButtons = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton');
-  const startBtnFull = startFullButtons.find((b) => b.action && b.action.functionName === 'onOcrStart');
-  assert.ok(startBtnFull);
-  assert.equal(startBtnFull.style, 'TEXT');
-  const fullTexts = startFullCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.match(fullTexts, /Up to 2 PDFs can run at once \(2 already running\)\. Wait for a running job to finish before starting another\./);
-
-  // 2. Promoted Flatten demoted to TEXT at full capacity (2 of 2)
-  const hFlatFull = createHarness({
-    onDriveFetch() {
-      return [200, { id: 'FLAT_1', name: 'Already.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
-    },
-  });
-  hFlatFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hFlatFull.propsStore.OCR_JOBS = JSON.stringify([
-    ...makeTwoActiveJobs(),
-    { jobId: 'err_1', fileId: 'FLAT_1', title: 'Already.pdf', action: 'replace', status: 'error', error: 'already_searchable', finishedAt: now - 10_000 },
-  ]);
-  const flatFullCard = hFlatFull.ctx.buildDriveCard_([
-    { id: 'FLAT_1', title: 'Already.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
-  ]);
-  const flatBtnFull = flatFullCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrFlatten');
-  assert.ok(flatBtnFull);
-  assert.equal(flatBtnFull.style, 'TEXT');
-
-  // 3. Under capacity (1 of 2): Start OCR stays FILLED
-  const hUnder = createHarness();
-  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hUnder.propsStore.OCR_JOBS = JSON.stringify([makeTwoActiveJobs()[0]]);
-  const underCard = hUnder.ctx.buildDriveCard_([
-    { id: 'NEW_1', title: 'New.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
-  ]);
-  const startBtnUnder = underCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrStart');
-  assert.ok(startBtnUnder);
-  assert.equal(startBtnUnder.style, 'FILLED');
-});
-
-test('runAction_ gates requestFileScope when active capacity is full and unblocks after syncActiveJobs_ clears finished jobs', () => {
-  const now = Date.now();
-  const ungrantedItem = { id: 'UNGRANTED_1', title: 'Locked.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false };
-
-  // 1. Active slots still full after syncActiveJobs_: skip requestFileScope, do not save pending, push status card with active-limit notice
-  let statusPollsFull = 0;
-  const hFull = createHarness({
-    onFetch(url) {
-      if (url.endsWith('/jobs/status')) {
-        statusPollsFull++;
-        return [200, {
-          jobs: {
-            act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
-            act_2: { status: 'queued', action: 'replace', queue_pos: 1 },
-          },
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hFull.propsStore.OCR_JOBS = JSON.stringify([
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ]);
-  const resFull = hFull.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
-  assert.equal(statusPollsFull, 1, 'should sync once and reuse synced state in buildStatusCard_');
-  assert.equal(resFull.requestedFileScopes, undefined, 'must not trigger requestFileScope when full');
-  assert.equal(hFull.propsStore.OCR_PENDING, undefined, 'must not save pending queue when blocked on capacity');
-  assert.ok(resFull.navigation && resFull.navigation.op === 'pushCard' && resFull.navigation.card, 'should push status card');
-  assert.equal(resFull.navigation.card.header.title, 'OCR status');
-  const noticeText = resFull.navigation.card.sections[0].widgets[0].text;
-  assert.match(noticeText, /Active job limit reached \(2 of 2 running\)/);
-
-  // 2. Local cache looked full (2 of 2), but syncActiveJobs_ sees 1 finished -> proceed to requestFileScope
-  let statusPollsStale = 0;
-  const hStale = createHarness({
-    onFetch(url) {
-      if (url.endsWith('/jobs/status')) {
-        statusPollsStale++;
-        return [200, {
-          jobs: {
-            act_1: { status: 'done', action: 'replace', result_id: 'OTHER_1', pages: 3, run_s: 4.2 },
-            act_2: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
-          },
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hStale.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hStale.propsStore.OCR_JOBS = JSON.stringify([
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 15_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ]);
-  const resStale = hStale.ctx.onOcrStart({ drive: { selectedItems: [ungrantedItem] } });
-  assert.equal(statusPollsStale, 1);
-  assert.deepEqual(resStale.requestedFileScopes, ['UNGRANTED_1']);
-  const savedPending = JSON.parse(hStale.propsStore.OCR_PENDING);
-  assert.deepEqual(savedPending.ids, ['UNGRANTED_1']);
-
-  // 3. Mixed batch (1 eligible + 1 need_access) fills the last slot (1 prior + 1 started = 2): skips requestFileScope and pushes status card with notice
-  let polledIds = null;
-  const hMixed = createHarness({
-    onDriveFetch() {
-      return [200, { id: 'GRANTED_1', name: 'Ready.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
-    },
-    onFetch(url, params) {
-      if (url.endsWith('/jobs/batch')) {
-        return [200, { results: [{ fileId: 'GRANTED_1', http: 202, jobId: 'new_2' }], queued: 1 }];
-      }
-      if (url.endsWith('/jobs/status')) {
-        polledIds = JSON.parse(params.payload).jobIds;
-        return [200, { jobs: { act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2 } } }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hMixed.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  hMixed.propsStore.OCR_JOBS = JSON.stringify([
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-  ]);
-  const resMixed = hMixed.ctx.onOcrStart({
-    drive: {
-      selectedItems: [
-        { id: 'GRANTED_1', title: 'Ready.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
-        ungrantedItem,
-      ],
-    },
-  });
-  assert.deepEqual(polledIds, ['act_1'], 'should poll only prior active job and skip newly created job');
-  assert.equal(resMixed.requestedFileScopes, undefined);
-  assert.equal(hMixed.propsStore.OCR_PENDING, undefined);
-  assert.ok(resMixed.navigation && resMixed.navigation.op === 'pushCard' && resMixed.navigation.card);
-  assert.match(resMixed.navigation.card.sections[0].widgets[0].text, /Active job limit reached \(2 of 2 running\)/);
 });
 
 test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLangChange, explicit lang overrides, and resetUiLangCache_', () => {
@@ -7306,322 +7026,6 @@ test('buildDriveCard_ and buildStatusCard_ stay free of extra UI language settin
   assert.equal(statusUiInputs.length, 0);
 });
 
-test('buildDriveCard_ shows concurrency notice and demotes btn_grant_next to TEXT at capacity when all ungranted PDFs are queued', () => {
-  const now = Date.now();
-  const twoActiveJobs = [
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ];
-  const queuedItem = pdfItem('QUEUED_1', 'Queued.pdf', false);
-
-  // 1. At capacity (2 of 2) with all ungranted PDFs in remainingQueue (primaryTotalCount === 0)
-  for (const [uiLang, expectedNotice] of [
-    ['en', /Up to 2 PDFs can run at once \(2 already running\)\. Wait for a running job to finish before starting another\./],
-    ['pt-BR', /Até 2 PDFs podem rodar ao mesmo tempo \(2 já em execução\)\. Aguarde uma tarefa em execução terminar antes de iniciar outra\./],
-  ]) {
-    const hFull = createHarness({
-      initialProps: {
-        OCR_UI_LANG: uiLang,
-        OCR_JOBS: JSON.stringify(twoActiveJobs),
-      },
-    });
-    hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-    const card = hFull.ctx.buildDriveCard_([queuedItem], [], {}, ['QUEUED_1'], 'replace');
-    const grantBtn = card.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
-    assert.ok(grantBtn, `expected btn_grant_next in ${uiLang}`);
-    assert.equal(grantBtn.style, 'TEXT', `btn_grant_next must be TEXT at capacity in ${uiLang}`);
-    const texts = card.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-    assert.match(texts, expectedNotice, `expected concurrency notice at capacity in ${uiLang}`);
-  }
-
-  // 2. Under capacity (1 of 2): btn_grant_next stays FILLED and concurrency notice stays hidden
-  const hUnder = createHarness({
-    initialProps: { OCR_JOBS: JSON.stringify([twoActiveJobs[0]]) },
-  });
-  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const underCard = hUnder.ctx.buildDriveCard_([queuedItem], [], {}, ['QUEUED_1'], 'replace');
-  const grantBtnUnder = underCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
-  assert.ok(grantBtnUnder);
-  assert.equal(grantBtnUnder.style, 'FILLED');
-  const underTexts = underCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.equal(/can run at once/i.test(underTexts), false);
-});
-
-test('buildHomepageCard_ shows concurrency notice and demotes btn_grant_next to TEXT at capacity when remainingQueue is non-empty', () => {
-  const now = Date.now();
-  const twoActiveJobs = [
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ];
-
-  // 1. At capacity (2 of 2) with pending queue -> concurrency notice shown + btn_grant_next is TEXT
-  const hFull = createHarness({
-    initialProps: { OCR_JOBS: JSON.stringify(twoActiveJobs) },
-  });
-  hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const fullCard = hFull.ctx.buildHomepageCard_([], ['QUEUED_1', 'QUEUED_2']);
-  const noticeWidgets = fullCard.sections[0].widgets;
-  const grantBtnFull = noticeWidgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
-  assert.ok(grantBtnFull);
-  assert.equal(grantBtnFull.style, 'TEXT');
-  const noticeTexts = noticeWidgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.match(noticeTexts, /Up to 2 PDFs can run at once \(2 already running\)\. Wait for a running job to finish before starting another\./);
-
-  // 2. Under capacity (1 of 2) with pending queue -> no concurrency notice + btn_grant_next stays FILLED
-  const hUnder = createHarness({
-    initialProps: { OCR_JOBS: JSON.stringify([twoActiveJobs[0]]) },
-  });
-  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const underCard = hUnder.ctx.buildHomepageCard_([], ['QUEUED_1']);
-  const grantBtnUnder = underCard.sections[0].widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
-  assert.ok(grantBtnUnder);
-  assert.equal(grantBtnUnder.style, 'FILLED');
-  const underTexts = underCard.sections[0].widgets.filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.equal(/can run at once/i.test(underTexts), false);
-
-  // 3. Empty remainingQueue at capacity -> does not render concurrency notice or add extra /health calls beyond buildLangSection_
-  let healthCalls = 0;
-  const hEmpty = createHarness({
-    initialProps: { OCR_JOBS: JSON.stringify(twoActiveJobs) },
-    onHealth() {
-      healthCalls++;
-      return {
-        getResponseCode() { return 200; },
-        getContentText() { return JSON.stringify({ ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }); },
-      };
-    },
-  });
-  const emptyCard = hEmpty.ctx.buildHomepageCard_([], []);
-  assert.equal(healthCalls, 1);
-  const emptyTexts = emptyCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.equal(/can run at once/i.test(emptyTexts), false);
-});
-
-test('onOcrContinue blocks requestFileScope at capacity, preserves PROP_PENDING, and recovers when syncActiveJobs_ opens a slot', () => {
-  const now = Date.now();
-  const ungrantedItem = pdfItem('QUEUED_1', 'Queued.pdf', false);
-  const initialPending = {
-    ids: ['QUEUED_1'],
-    entries: [{ id: 'QUEUED_1', title: 'Queued.pdf', source: 'selection' }],
-    action: 'replace',
-    lang: 'por+eng',
-    t: now,
-  };
-  const twoActiveJobs = [
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ];
-
-  // 1. At capacity (2 of 2 still running after sync) on Drive card -> no requestFileScope, PROP_PENDING preserved, push status card
-  let statusPollsFull = 0;
-  const hFull = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify(twoActiveJobs),
-      OCR_PENDING: JSON.stringify(initialPending),
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/status')) {
-        statusPollsFull++;
-        return [200, {
-          jobs: {
-            act_1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
-            act_2: { status: 'queued', action: 'replace', queue_pos: 1 },
-          },
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const resFull = hFull.ctx.onOcrContinue({ drive: { selectedItems: [ungrantedItem] } });
-  assert.equal(statusPollsFull, 1, 'should sync active jobs once and reuse sync in buildStatusCard_');
-  assert.equal(resFull.requestedFileScopes, undefined, 'must not call requestFileScope at capacity');
-  assert.ok(hFull.propsStore.OCR_PENDING, 'PROP_PENDING must remain intact');
-  assert.deepEqual(JSON.parse(hFull.propsStore.OCR_PENDING).ids, ['QUEUED_1']);
-  assert.match(resFull.notification.text, /Active job limit reached \(2 of 2 running\)/);
-  assert.ok(resFull.navigation && resFull.navigation.op === 'pushCard' && resFull.navigation.card);
-  assert.equal(resFull.navigation.card.header.title, 'OCR status');
-  assert.match(resFull.navigation.card.sections[0].widgets[0].text, /Active job limit reached \(2 of 2 running\)/);
-
-  // 2. At capacity on Homepage (no selectedItems) -> blocks requestFileScope, keeps source unchanged in PROP_PENDING
-  let statusPollsHome = 0;
-  const hHomeFull = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify(twoActiveJobs),
-      OCR_PENDING: JSON.stringify(initialPending),
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/status')) {
-        statusPollsHome++;
-        return [200, {
-          jobs: {
-            act_1: { status: 'running', stage: 'ocr', pages_done: 2, pages_total: 4 },
-            act_2: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
-          },
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hHomeFull.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const resHomeFull = hHomeFull.ctx.onOcrContinue({});
-  assert.equal(statusPollsHome, 1);
-  assert.equal(resHomeFull.requestedFileScopes, undefined);
-  assert.equal(JSON.parse(hHomeFull.propsStore.OCR_PENDING).entries[0].source, 'selection');
-  assert.equal(resHomeFull.navigation.op, 'pushCard');
-  assert.equal(resHomeFull.navigation.card.header.title, 'OCR status');
-
-  // 3. Local cache looked full (2 of 2), but syncActiveJobs_ discovers 1 finished -> proceeds to requestFileScope
-  let statusPollsRecovered = 0;
-  const hRecover = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify(twoActiveJobs),
-      OCR_PENDING: JSON.stringify(initialPending),
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/status')) {
-        statusPollsRecovered++;
-        return [200, {
-          jobs: {
-            act_1: { status: 'done', action: 'replace', result_id: 'OTHER_1', pages: 3, run_s: 4.2 },
-            act_2: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 4 },
-          },
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hRecover.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const resRecover = hRecover.ctx.onOcrContinue({});
-  assert.equal(statusPollsRecovered, 1);
-  assert.deepEqual(resRecover.requestedFileScopes, ['QUEUED_1']);
-  assert.equal(JSON.parse(hRecover.propsStore.OCR_PENDING).entries[0].source, 'recovery');
-
-  // 4. Under capacity (1 of 2) -> zero /jobs/status calls, proceeds directly to requestFileScope
-  const hUnder = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify([twoActiveJobs[0]]),
-      OCR_PENDING: JSON.stringify(initialPending),
-    },
-    onFetch(url) {
-      throw new Error('Unexpected network call under capacity: ' + url);
-    },
-  });
-  hUnder.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const resUnder = hUnder.ctx.onOcrContinue({ drive: { selectedItems: [ungrantedItem] } });
-  assert.deepEqual(resUnder.requestedFileScopes, ['QUEUED_1']);
-});
-
-test('reconcilePendingQueue_ retains HTTP 429 active_limit entries in PROP_PENDING instead of clearing queue', () => {
-  const now = Date.now();
-  const grantedItem = pdfItem('PDF_1', 'Race.pdf', true);
-  const ungrantedItem = pdfItem('PDF_2', 'Waiting.pdf', false);
-  const twoActiveJobs = [
-    { jobId: 'act_1', fileId: 'OTHER_1', title: 'Other1.pdf', action: 'replace', startedAt: now - 5_000 },
-    { jobId: 'act_2', fileId: 'OTHER_2', title: 'Other2.pdf', action: 'replace', startedAt: now - 4_000 },
-  ];
-
-  // 1. Per-item HTTP 429 active_limit during onDriveItemsSelected (single queued item) -> kept in PROP_PENDING, card shows error + TEXT btn_grant_next
-  const hPerItem = createHarness({
-    initialProps: {
-      OCR_JOBS: JSON.stringify(twoActiveJobs),
-      OCR_PENDING: JSON.stringify({
-        ids: ['PDF_1'],
-        entries: [{ id: 'PDF_1', title: 'Race.pdf', source: 'selection' }],
-        action: 'replace',
-        lang: 'por+eng',
-        t: now,
-      }),
-    },
-    onDriveFetch() {
-      return [200, { id: 'PDF_1', name: 'Race.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/batch')) {
-        return [200, {
-          results: [
-            { fileId: 'PDF_1', http: 429, status: 'error', error: 'active_limit', error_details: { active: 2, max_active: 2 } },
-          ],
-          queued: 0,
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  hPerItem.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
-  const driveCard = hPerItem.ctx.onDriveItemsSelected({ drive: { selectedItems: [grantedItem] } });
-  assert.ok(hPerItem.propsStore.OCR_PENDING, 'PROP_PENDING must not be cleared after HTTP 429 active_limit');
-  assert.deepEqual(JSON.parse(hPerItem.propsStore.OCR_PENDING).ids, ['PDF_1']);
-  const driveTexts = driveCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text).join('\n');
-  assert.match(driveTexts, /Active job limit reached \(2 of 2 running\)/);
-  assert.match(driveTexts, /Up to 2 PDFs can run at once \(2 already running\)/);
-  const grantBtn = driveCard.sections.flatMap((s) => s.widgets).find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue');
-  assert.ok(grantBtn);
-  assert.equal(grantBtn.style, 'TEXT');
-
-  // 2. Top-level HTTP 429 active_limit with mixed eligible + ungranted -> retained eligible entry prepended before ungranted entry
-  const hTopLevel = createHarness({
-    initialProps: {
-      OCR_PENDING: JSON.stringify({
-        ids: ['PDF_1', 'PDF_2'],
-        entries: [
-          { id: 'PDF_1', title: 'Race.pdf', source: 'selection' },
-          { id: 'PDF_2', title: 'Waiting.pdf', source: 'selection' },
-        ],
-        action: 'replace',
-        lang: 'por+eng',
-        t: now,
-      }),
-    },
-    onDriveFetch() {
-      return [200, { id: 'PDF_1', name: 'Race.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/batch')) {
-        return [429, { error: 'active_limit', error_details: { active: 2, max_active: 2 } }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  const recTop = hTopLevel.ctx.reconcilePendingQueue_([grantedItem, ungrantedItem]);
-  assert.equal(recTop.activeLimit, true);
-  assert.deepEqual(Array.from(recTop.remainingQueue), ['PDF_1', 'PDF_2']);
-  assert.deepEqual(JSON.parse(hTopLevel.propsStore.OCR_PENDING).ids, ['PDF_1', 'PDF_2']);
-
-  // 3. Cross-tab race in onOcrContinue (0 local active jobs, server returns 429 active_limit) -> keeps PROP_PENDING, skips requestFileScope, pushes status card
-  const hCrossTab = createHarness({
-    initialProps: {
-      OCR_PENDING: JSON.stringify({
-        ids: ['PDF_1'],
-        entries: [{ id: 'PDF_1', title: 'Race.pdf', source: 'selection' }],
-        action: 'replace',
-        lang: 'por+eng',
-        t: now,
-      }),
-    },
-    onDriveFetch() {
-      return [200, { id: 'PDF_1', name: 'Race.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} }];
-    },
-    onFetch(url) {
-      if (url.endsWith('/jobs/batch')) {
-        return [200, {
-          results: [
-            { fileId: 'PDF_1', http: 429, status: 'error', error: 'active_limit', error_details: { active: 2, max_active: 2 } },
-          ],
-          queued: 0,
-        }];
-      }
-      throw new Error('Unexpected URL: ' + url);
-    },
-  });
-  const resCrossTab = hCrossTab.ctx.onOcrContinue({ drive: { selectedItems: [grantedItem] } });
-  assert.equal(resCrossTab.requestedFileScopes, undefined, 'must not call requestFileScope after 429 active_limit');
-  assert.deepEqual(JSON.parse(hCrossTab.propsStore.OCR_PENDING).ids, ['PDF_1']);
-  assert.equal(resCrossTab.navigation.op, 'pushCard');
-  assert.equal(resCrossTab.navigation.card.header.title, 'OCR status');
-  assert.match(resCrossTab.navigation.card.sections[0].widgets[0].text, /Active job limit reached \(2 of 2 running\)/);
-});
-
 test('Storage helpers memoize per execution with at most 1 read per key in runAction_ and onDriveItemsSelected', () => {
   function countPropGets(h, key) {
     return h.stats.propGetKeys.filter((k) => k === key).length;
@@ -7661,7 +7065,7 @@ test('Storage helpers memoize per execution with at most 1 read per key in runAc
       throw new Error('Unexpected URL: ' + url);
     },
   });
-  hSelect.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  hSelect.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'] }));
   hSelect.ctx.onDriveItemsSelected({
     drive: {
       selectedItems: [
@@ -7677,8 +7081,8 @@ test('Storage helpers memoize per execution with at most 1 read per key in runAc
   assert.ok(countCacheGets(hSelect, 'OCR_SERVER_HEALTH') <= 1, 'OCR_SERVER_HEALTH should be read at most once in onDriveItemsSelected');
   assert.equal(JSON.parse(hSelect.propsStore.OCR_JOBS).length, 2);
 
-  // 2. runAction_ starting 1 permitted PDF + hitting active limit for 1 ungranted PDF -> buildStatusCard_
-  //    Exercises getUserLang_, loadJobs_, appendJobs_ (loadJobs_+saveJobs_), loadJobs_, getMaxActiveJobs_, buildStatusCard_
+  // 2. runAction_ starting 1 permitted PDF -> buildStatusCard_
+  //    Exercises getUserLang_, loadJobs_, appendJobs_ (loadJobs_+saveJobs_), buildStatusCard_
   const hRun = createHarness({
     nowMs: now,
     initialProps: {
@@ -7702,12 +7106,11 @@ test('Storage helpers memoize per execution with at most 1 read per key in runAc
       throw new Error('Unexpected URL: ' + url);
     },
   });
-  hRun.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  hRun.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'] }));
   const runRes = hRun.ctx.onOcrStart({
     drive: {
       selectedItems: [
         pdfItem('f_ok', 'Ok.pdf', true),
-        pdfItem('f_need', 'Need.pdf', false),
       ],
     },
   });
@@ -7716,7 +7119,7 @@ test('Storage helpers memoize per execution with at most 1 read per key in runAc
   assert.equal(countPropGets(hRun, 'OCR_LANG'), 1, 'OCR_LANG must be read exactly once across runAction_');
   assert.ok(countPropGets(hRun, 'OCR_PENDING') <= 1, 'OCR_PENDING must be read at most once across runAction_');
   assert.ok(countPropGets(hRun, 'OCR_UI_LANG') <= 1, 'OCR_UI_LANG must be read at most once across runAction_');
-  assert.equal(countCacheGets(hRun, 'OCR_SERVER_HEALTH'), 1, 'OCR_SERVER_HEALTH must be read exactly once across runAction_');
+  assert.ok(countCacheGets(hRun, 'OCR_SERVER_HEALTH') <= 1, 'OCR_SERVER_HEALTH must be read at most once across runAction_');
   assert.equal(JSON.parse(hRun.propsStore.OCR_JOBS).length, 2);
 });
 
@@ -7755,7 +7158,7 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
 
   // 2. getUserLang_ / setUserLang_ / onOcrLangChange write-through with 0 reads on reset re-render
   const hLang = createHarness({ initialProps: { OCR_LANG: 'fra' } });
-  hLang.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  hLang.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'] }));
   const saveLangRes = hLang.ctx.onOcrLangChange({
     commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['eng', 'fra'] } } } },
   });
@@ -7810,8 +7213,8 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
     onHealth() {
       healthCalls++;
       const payload = healthCalls === 1
-        ? { languages: ['por', 'eng', 'fra'], max_active_jobs: 3 }
-        : { languages: ['por', 'eng'], max_active_jobs: 4 };
+        ? { languages: ['por', 'eng', 'fra'] }
+        : { languages: ['por', 'eng'] };
       return {
         getResponseCode() { return 200; },
         getContentText() { return JSON.stringify(payload); },
@@ -7822,12 +7225,10 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
   assert.equal(healthCalls, 1);
   assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
   hh1.languages.push('mutated');
-  hh1.maxActiveJobs = 99;
   const hh2 = hHealth.ctx.getServerHealth_();
   assert.equal(healthCalls, 1);
   assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
   assert.deepEqual(Array.from(hh2.languages), ['por', 'eng', 'fra']);
-  assert.equal(hh2.maxActiveJobs, 3);
 
   // unsupported_language clears serverHealthCache_ even when cache.remove throws
   const classified = hHealth.ctx.classifySubmissionHttpError_(400, { error_code: 'unsupported_language' });
@@ -7838,7 +7239,6 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
   assert.equal(healthCalls, 2, 'unsupported_language must invalidate in-memory serverHealthCache_');
   assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 2);
   assert.deepEqual(Array.from(hh3.languages), ['por', 'eng']);
-  assert.equal(hh3.maxActiveJobs, 4);
 
   // 5. resetStorageCaches_() clears all 5 storage caches so direct store mutations are re-read
   const hReset = createHarness({
@@ -7850,25 +7250,25 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
       OCR_PENDING: JSON.stringify({ ids: ['p0'], action: 'replace', lang: 'eng', t: now }),
     },
   });
-  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['eng'], maxActiveJobs: 2 }));
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['eng'] }));
   assert.equal(hReset.ctx.getUiLang_(), 'en');
   assert.equal(hReset.ctx.getUserLang_(), 'eng');
   assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j0');
   assert.equal(hReset.ctx.loadPending_().ids[0], 'p0');
-  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 2);
+  assert.deepEqual(Array.from(hReset.ctx.getServerHealth_().languages), ['eng']);
 
   hReset.propsStore.OCR_UI_LANG = 'pt-BR';
   hReset.propsStore.OCR_LANG = 'por+fra';
   hReset.propsStore.OCR_JOBS = JSON.stringify([{ jobId: 'j1', fileId: 'f1', title: 'One.pdf' }]);
   hReset.propsStore.OCR_PENDING = JSON.stringify({ ids: ['p1'], action: 'flatten', lang: 'por', t: now });
-  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'fra'], maxActiveJobs: 5 }));
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'fra'] }));
 
   hReset.ctx.resetStorageCaches_();
   assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
   assert.equal(hReset.ctx.getUserLang_(), 'por+fra');
   assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j1');
   assert.equal(hReset.ctx.loadPending_().ids[0], 'p1');
-  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 5);
+  assert.deepEqual(Array.from(hReset.ctx.getServerHealth_().languages), ['por', 'fra']);
   assert.equal(countPropGets(hReset, 'OCR_UI_LANG'), 2);
   assert.equal(countPropGets(hReset, 'OCR_LANG'), 2);
   assert.equal(countPropGets(hReset, 'OCR_JOBS'), 2);

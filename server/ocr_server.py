@@ -11,9 +11,8 @@ Routes:
                   revision, only while the file still equals our result. action "flatten": ignores existing text,
                   re-runs OCR on every page and writes a NEW "<name> (flatten).pdf" in the original's folder (it needs
                   confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
-                  Per-user limits: 2 active jobs and 30 per 24 h (429).
 - POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?}, ...]} (up to 10 items).
-                  Validates the token once and atomically enforces per-user and queue limits, returning per-item results.
+                  Validates the token once and atomically enforces instance queue limits, returning per-item results.
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
                   (with a short code, no document text), plus live stage, page progress, and queue position.
 - POST /jobs/status same header; JSON {"jobIds": [...]} (up to 10 IDs); returns {"jobs": {<id>: state | {"status": "expired"}}}.
@@ -26,7 +25,7 @@ live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
 OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
-OCR_PARALLEL_BATCHES (auto, 1 on 1-core, up to 4), OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_PARALLEL_BATCHES (auto, 1 on 1-core, up to 4), OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -127,7 +126,6 @@ QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 REVERT_QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 _WORKERS_LOCK = threading.Lock()
 _WORKERS_STARTED = False
-USER_JOBS = {}  # anonymous user key -> creation times of the user's jobs in the last 24 h
 IDENT_CACHE = collections.OrderedDict()  # sha256(token) -> (user key, expiry); in memory only
 IDENT_NEG_CACHE = collections.OrderedDict()  # sha256(token) -> (True, expiry); in memory only
 IDENT_INFLIGHT = {}  # sha256(token) -> _IdentFlight; coalesces concurrent verifications of the same token
@@ -147,8 +145,6 @@ SOCKET_TIMEOUT = float(os.environ.get("OCR_SOCKET_TIMEOUT", "30"))
 IP_RATE_BURST = float(os.environ.get("OCR_IP_RATE_BURST", "10"))
 IP_RATE_PER_SEC = float(os.environ.get("OCR_IP_RATE_PER_SEC", "0.5"))
 IP_RATE_MAX_ENTRIES = int(os.environ.get("OCR_IP_RATE_MAX_ENTRIES", "4096"))
-USER_ACTIVE_MAX = int(os.environ.get("OCR_USER_ACTIVE_MAX", "2"))
-USER_DAILY_MAX = int(os.environ.get("OCR_USER_DAILY_MAX", "30"))
 REQUIRED_SCOPE = os.environ.get("OCR_REQUIRED_SCOPE", "https://www.googleapis.com/auth/drive.file")
 LOOPBACK_PEERS = frozenset(("127.0.0.1", "::1"))
 
@@ -1876,8 +1872,6 @@ def prune_jobs():
     with JOBS_LOCK:
         for jid in [j for j, v in JOBS.items() if now - v["created"] > JOB_TTL and v["status"] in ("done", "error")]:
             del JOBS[jid]
-        for u in [u for u, ts in USER_JOBS.items() if not any(now - t < 86400 for t in ts)]:
-            del USER_JOBS[u]
         _ttl_cache_prune_locked(IDENT_CACHE, now)
         _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
@@ -1949,22 +1943,6 @@ def _validate_job_params(payload, *, missing_error):
     if action not in ("replace", "flatten", "revert"):
         return None, "invalid action: use replace, flatten or revert", "invalid_action"
     return (file_id, langs, str(psm) if psm is not None else None, action, ui_lang), None, None
-
-
-def _user_quota_state_locked(user, now):
-    """Returns (recent_24h_timestamps, active_job_count) for a user; caller must hold JOBS_LOCK."""
-    recent = [t for t in USER_JOBS.get(user, []) if now - t < 86400]
-    active = sum(1 for j in JOBS.values() if j["_user"] == user and j["status"] in ("queued", "running"))
-    return recent, active
-
-
-def _check_user_quota(active, recent_count):
-    """Checks active and 24-hour user quotas; returns (error_code, error_details, retry_after) or None."""
-    if active >= USER_ACTIVE_MAX:
-        return "active_limit", {"active": active, "max_active": USER_ACTIVE_MAX}, "60"
-    if recent_count >= USER_DAILY_MAX:
-        return "daily_limit", {"used": recent_count, "max_daily": USER_DAILY_MAX}, "300"
-    return None
 
 
 def _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=DEFAULT_UI_LANG):
@@ -2067,7 +2045,6 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": busy,
                 "queued": queued,
                 "languages": list(get_installed_languages()),
-                "max_active_jobs": USER_ACTIVE_MAX,
             })
         m = re.fullmatch(r"/jobs/([A-Za-z0-9_-]{6,40})", path)
         if m:
@@ -2181,27 +2158,13 @@ class Handler(BaseHTTPRequestHandler):
         job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
         prune_jobs()
         with JOBS_LOCK:
-            recent, active = _user_quota_state_locked(user, now)
-            quota_err = _check_user_quota(active, len(recent))
-            if quota_err is not None:
-                USER_JOBS[user] = recent
-            else:
-                USER_JOBS[user] = recent + [now]
-                JOBS[job["id"]] = job
-        if quota_err is not None:
-            error_code, error_details, retry_after = quota_err
-            return self._json(429, {
-                "error": error_code,
-                "error_code": error_code,
-                "error_details": error_details,
-            }, extra={"Retry-After": retry_after})
+            JOBS[job["id"]] = job
         target_queue = _job_queue(action)
         try:
             target_queue.put_nowait(job)
         except queue.Full:
             with JOBS_LOCK:
                 JOBS.pop(job["id"], None)
-                USER_JOBS[user].remove(now)
             return self._json(
                 503,
                 {"error": "queue is full, try again shortly", "error_code": "queue_full"},
@@ -2267,20 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
         prune_jobs()
         results = []
         with JOBS_LOCK:
-            recent, active = _user_quota_state_locked(user, now)
             for file_id, langs, psm, action, ui_lang in validated:
-                quota_err = _check_user_quota(active, len(recent))
-                if quota_err is not None:
-                    error_code, error_details, _ = quota_err
-                    results.append({
-                        "fileId": file_id,
-                        "http": 429,
-                        "status": "error",
-                        "error": "usage limit reached, try again later",
-                        "error_code": error_code,
-                        "error_details": error_details,
-                    })
-                    continue
                 job = _build_queued_job(now, file_id, langs, psm, action, utoken, user, ui_lang=ui_lang)
                 JOBS[job["id"]] = job
                 try:
@@ -2295,10 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
                         "error_code": "queue_full",
                     })
                     continue
-                recent.append(now)
-                active += 1
                 results.append({"fileId": file_id, "http": 202, "status": "queued", "jobId": job["id"]})
-            USER_JOBS[user] = recent
         self._json(200, {"results": results, "queued": QUEUE.qsize() + REVERT_QUEUE.qsize()})
 
 

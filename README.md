@@ -38,7 +38,7 @@ Document content is never stored by the server: the PDF and rendered pages live 
 
 ## Limits
 
-Per user: 2 active jobs and 30 jobs per 24 hours. Per file: 50 MB and **60 pages** on the default deployed configuration (`deploy/setup.sh` sets `OCR_MAX_PAGES=60` in the systemd unit to keep memory and runtime predictable on small VMs; running `server/ocr_server.py` directly defaults `OCR_MAX_PAGES` to **100** pages). A single job runs at a time and up to 5 wait in the queue. Measured on the smallest Oracle Always Free VM (1/8 OCPU, 1 GB): about 15 s per page, 51 pages in 12.6 minutes, around 550 MB of RAM in use.
+Each self-hosted instance is designed for a single user, so there are no per-user active or daily quotas — limits reflect the instance's own hardware capacity. Per file: 50 MB and an auto-tuned page limit (`deploy/setup.sh` detects the OCI VM's CPU count and RAM and tunes `OCR_MAX_PAGES` from **60 pages** on 1 GB Always Free VMs up to **300 pages** on 16+ GB VMs, `OCR_PARALLEL_BATCHES` from `1` to `4`, and `OCR_QUEUE_MAX` from `5` to `20`; all can be overridden via environment variables; running `server/ocr_server.py` directly defaults `OCR_MAX_PAGES` to **100** pages and `OCR_QUEUE_MAX` to **5**). A single OCR job runs at a time while queued jobs wait behind it. Measured on the smallest Oracle Always Free VM (1/8 OCPU, 1 GB): about 15 s per page, 51 pages in 12.6 minutes, around 550 MB of RAM in use.
 
 ## Repository layout
 
@@ -92,7 +92,7 @@ sudo ./deploy/setup.sh
 sudo OCR_ALLOWED_AUD=<oauth-client-id> ./deploy/setup.sh
 ```
 
-`deploy/setup.sh` installs all four Tesseract language packs (`por`, `eng`, `ara`, `heb`) plus `osd`, Poppler, `qpdf`, `python3-pypdf`, a 2 GB swap file, the systemd unit (`OCR_MAX_PAGES=60` by default), 14-day journal retention, and Caddy with automatic HTTPS (`OCR_HOST` overrides the default `<ip-with-dashes>.nip.io`). It is safe to run again: it preserves an existing `OCR_TOKEN`. For container or offline tests, `SETUP_SKIP_SYSTEMD=1` and `SETUP_SKIP_CADDY=1` are supported.
+`deploy/setup.sh` installs all four Tesseract language packs (`por`, `eng`, `ara`, `heb`) plus `osd`, Poppler, `qpdf`, `python3-pypdf`, a 2 GB swap file, the systemd unit (auto-tuning `OCR_MAX_PAGES`, `OCR_PARALLEL_BATCHES`, and `OCR_QUEUE_MAX` from detected OCI host CPU/RAM unless explicitly overridden), 14-day journal retention, and Caddy with automatic HTTPS (`OCR_HOST` overrides the default `<ip-with-dashes>.nip.io`). It is safe to run again: it preserves an existing `OCR_TOKEN`. For container or offline tests, `SETUP_SKIP_SYSTEMD=1` and `SETUP_SKIP_CADDY=1` are supported.
 
 ## Updating the deployed server and add-on
 
@@ -120,9 +120,9 @@ OCR_ALLOWED_AUD=<OAuth client id of your add-on's Cloud project> \
 python3 server/ocr_server.py
 ```
 
-Put an HTTPS reverse proxy in front of it. When run directly, `OCR_MAX_PAGES` defaults to `100` (whereas `deploy/setup.sh` configures `60` in systemd). Rejected tokens are logged as `auth_rejected` with the public `aud` and scope names (never the token); extract candidates with `sudo journalctl -u ocr | ./deploy/init-self-host.sh --extract-aud -`.
+Put an HTTPS reverse proxy in front of it. When run directly, `OCR_MAX_PAGES` defaults to `100` (whereas `deploy/setup.sh` auto-tunes it from OCI host RAM, starting at `60` on 1 GB VMs). Rejected tokens are logged as `auth_rejected` with the public `aud` and scope names (never the token); extract candidates with `sudo journalctl -u ocr | ./deploy/init-self-host.sh --extract-aud -`.
 
-For the complete reference of all 35 `OCR_*` server environment variables and their defaults, see **[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)** (also mirrored in [`.env.example`](.env.example)).
+For the complete reference of all 34 `OCR_*` server environment variables and their defaults, see **[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)** (also mirrored in [`.env.example`](.env.example)).
 
 ## Setting up the add-on
 

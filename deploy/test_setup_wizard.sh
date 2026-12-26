@@ -122,6 +122,8 @@ setup_env() {
     SETUP_SKIP_CADDY=1 \
     SETUP_SKIP_FIREWALL=1 \
     SETUP_SKIP_SYSTEMD=1 \
+    SETUP_HOST_CPUS=1 \
+    SETUP_HOST_RAM_MB=960 \
     OCR_ENV_FILE="$ETC_DIR/env" \
     OCR_BIN_DEST="$USR_BIN/ocr_server.py" \
     OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr.service" \
@@ -136,7 +138,7 @@ if ERR="$(setup_env bash "$MINI/deploy/setup.sh" </dev/null 2>&1)"; then
 fi
 grep -Fq 'OCR_ALLOWED_AUD' <<< "$ERR"
 
-# 2. deploy/setup.sh non-interactive with OCR_ALLOWED_AUD writes env, unit (OCR_MAX_PAGES=60), and preserves OCR_TOKEN on re-run
+# 2. deploy/setup.sh non-interactive with OCR_ALLOWED_AUD writes env, auto-tuned unit (1 CPU / 960 MiB), and preserves OCR_TOKEN on re-run
 setup_env OCR_ALLOWED_AUD="111-aaa.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
 [ -f "$ETC_DIR/env" ]
 [ "$(stat -c '%a' "$ETC_DIR/env")" = "600" ]
@@ -145,6 +147,34 @@ TOKEN1="$(grep '^OCR_TOKEN=' "$ETC_DIR/env" | cut -d= -f2-)"
 grep -Fxq 'OCR_ALLOWED_AUD=111-aaa.apps.googleusercontent.com' "$ETC_DIR/env"
 grep -Fxq 'Environment=OCR_MAX_PAGES=60' "$SYSTEMD_DIR/ocr.service"
 grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=1' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_QUEUE_MAX=5' "$SYSTEMD_DIR/ocr.service"
+if grep -Fq 'OCR_USER_ACTIVE_MAX' "$SYSTEMD_DIR/ocr.service"; then exit 1; fi
+if grep -Fq 'OCR_USER_DAILY_MAX' "$SYSTEMD_DIR/ocr.service"; then exit 1; fi
+
+# 2b. OCI hardware auto-tuning scales limits across VM shapes and honors explicit overrides
+# 2 CPUs / 4 GB RAM
+setup_env SETUP_HOST_CPUS=2 SETUP_HOST_RAM_MB=3900 OCR_ALLOWED_AUD="111-aaa.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=100' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=2' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_QUEUE_MAX=10' "$SYSTEMD_DIR/ocr.service"
+
+# 1 OCPU / 6 GB RAM (OCI A1.Flex)
+setup_env SETUP_HOST_CPUS=1 SETUP_HOST_RAM_MB=5900 OCR_ALLOWED_AUD="111-aaa.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=200' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=1' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_QUEUE_MAX=20' "$SYSTEMD_DIR/ocr.service"
+
+# 4 OCPUs / 24 GB RAM (OCI A1.Flex)
+setup_env SETUP_HOST_CPUS=4 SETUP_HOST_RAM_MB=24000 OCR_ALLOWED_AUD="111-aaa.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=300' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=4' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_QUEUE_MAX=20' "$SYSTEMD_DIR/ocr.service"
+
+# Explicit environment overrides take precedence over auto-tuned defaults
+setup_env SETUP_HOST_CPUS=4 SETUP_HOST_RAM_MB=24000 OCR_MAX_PAGES=120 OCR_PARALLEL_BATCHES=2 OCR_QUEUE_MAX=8 OCR_ALLOWED_AUD="111-aaa.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=120' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=2' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_QUEUE_MAX=8' "$SYSTEMD_DIR/ocr.service"
 
 # Re-run non-interactively with updated AUD: OCR_TOKEN must stay identical and no duplicate lines
 setup_env OCR_ALLOWED_AUD="222-bbb.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
