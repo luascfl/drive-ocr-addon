@@ -155,11 +155,6 @@ var I18N = {
       flatten: 'Searchable copy',
       revert: 'Revert'
     },
-    actionLowerLabels: {
-      replace: 'OCR',
-      flatten: 'searchable copy',
-      revert: 'revert'
-    },
     actionStarted: {
       replace: 'OCR started',
       flatten: 'Searchable copy started',
@@ -435,11 +430,6 @@ var I18N = {
       flatten: 'C\u00f3pia pesquis\u00e1vel',
       revert: 'Revers\u00e3o'
     },
-    actionLowerLabels: {
-      replace: 'OCR',
-      flatten: 'c\u00f3pia pesquis\u00e1vel',
-      revert: 'revers\u00e3o'
-    },
     actionStarted: {
       replace: 'OCR iniciado',
       flatten: 'C\u00f3pia pesquis\u00e1vel iniciada',
@@ -692,11 +682,6 @@ function getLangName_(code, lang) {
 
 function getActionLabel_(action, lang) {
   var labels = msg_(lang).actionLabels || {};
-  return labels[action] || labels.replace || 'OCR';
-}
-
-function getActionLowerLabel_(action, lang) {
-  var labels = msg_(lang).actionLowerLabels || {};
   return labels[action] || labels.replace || 'OCR';
 }
 
@@ -1732,11 +1717,6 @@ function fetchRecoveryItemsBatch_(entries, token) {
   }
 
   return results;
-}
-
-/** Fetches Drive v3 metadata for a single unselected recovery file using the drive.file OAuth token. */
-function fetchRecoveryItem_(entry, token) {
-  return fetchRecoveryItemsBatch_([entry], token)[0];
 }
 
 /**

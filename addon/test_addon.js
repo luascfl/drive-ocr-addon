@@ -5638,19 +5638,19 @@ test('Batched recovery handles mixed queue, 401 short-circuit before Wave 2, 403
   assert.deepEqual(JSON.parse(hThrow.propsStore.OCR_PENDING).ids, ['err_1', 'err_2']);
   assert.ok(allParagraphTexts(errCards[0]).some((t) => t.includes('DNS timeout')));
 
-  // 4. fetchRecoveryItem_ single-entry wrapper preserves compatibility and isOurResult checks
+  // 4. fetchRecoveryItemsBatch_ handles null entries and preserves isOurResult checks on resolved shortcuts
   const hWrap = createHarness({
     driveFiles: {
       our_sc: { id: 'our_sc', name: 'OurSc.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'our_tgt', targetMimeType: 'application/pdf' } },
       our_tgt: { id: 'our_tgt', name: 'OurTarget.pdf', mimeType: 'application/pdf', md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc123' } },
     },
   });
-  const nullLookup = hWrap.ctx.fetchRecoveryItem_(null, 'tok');
+  const nullLookup = hWrap.ctx.fetchRecoveryItemsBatch_([null], 'tok')[0];
   assert.equal(nullLookup.status, 'denied');
   assert.equal(nullLookup.code, 404);
   assert.equal(hWrap.stats.fetchAllCalls, 0);
 
-  const scLookup = hWrap.ctx.fetchRecoveryItem_({ id: 'our_sc', title: 'OurSc.pdf' }, 'tok');
+  const scLookup = hWrap.ctx.fetchRecoveryItemsBatch_([{ id: 'our_sc', title: 'OurSc.pdf' }], 'tok')[0];
   assert.equal(scLookup.status, 'ok');
   assert.equal(scLookup.item.id, 'our_tgt');
   assert.equal(scLookup.item.title, 'OurTarget.pdf');
@@ -6453,7 +6453,6 @@ test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLan
   assert.equal(hExplicit.ctx.plural_(2, 'activity_active_one', 'activity_active_other', null, 'pt-BR'), '2 tarefas ativas');
   assert.equal(hExplicit.ctx.getLangName_('por', 'pt-BR'), 'Português');
   assert.equal(hExplicit.ctx.getActionLabel_('flatten', 'pt-BR'), 'Cópia pesquisável');
-  assert.equal(hExplicit.ctx.getActionLowerLabel_('flatten', 'pt-BR'), 'cópia pesquisável');
   assert.equal(countUiLangGets(hExplicit), 0);
 
   // resetUiLangCache_() clears cached value so direct propsStore mutation is re-read
