@@ -48,6 +48,7 @@ class FakeGoogle(BaseHTTPRequestHandler):
     multipart_requests: ClassVar[list] = []  # (method, content_type, path)
     next_status = None  # optional forced HTTP status for multipart upload/replace tests
     pins: ClassVar[list] = []       # (revision, keep)
+    trashed: ClassVar[list] = []    # file IDs trashed via PATCH /drive/v3/files/{id}
     requests: ClassVar[list] = []   # (method, raw_path)
     tokeninfo_requests: ClassVar[list] = []  # recorded /tokeninfo requests
     gate = None     # threading.Event: if set, the download waits for it
@@ -124,6 +125,21 @@ class FakeGoogle(BaseHTTPRequestHandler):
             (f["pinned"].add if keep else f["pinned"].discard)(m.group(2))
             FakeGoogle.pins.append((m.group(2), keep))
             return self._reply(200, json.dumps({"id": m.group(2), "keepForever": keep}).encode())
+        m = re.match(r"/drive/v3/files/([^/?]+)$", path)
+        if m:  # metadata update (e.g. {"trashed": true})
+            f = FakeGoogle.files.get(m.group(1))
+            if not f:
+                return self._reply(404, b"{}")
+            forced = f["meta"].get("_patch_status")
+            if forced is not None:
+                return self._reply(forced, b"{}")
+            if f["meta"].get("_readonly"):
+                return self._reply(403, b"{}")
+            patch = json.loads(body)
+            if patch.get("trashed") is True:
+                f["meta"]["trashed"] = True
+                FakeGoogle.trashed.append(m.group(1))
+            return self._reply(200, json.dumps({"id": m.group(1), "trashed": bool(f["meta"].get("trashed"))}).encode())
         m = re.match(r"/upload/drive/v3/files/([^/?]+)", path)  # replace content (multipart with appProperties)
         f = FakeGoogle.files.get(m.group(1)) if m else None
         if not f:
@@ -261,6 +277,7 @@ class _ServerHarnessTestCase(unittest.TestCase):
         FakeGoogle.gate = None
         FakeGoogle.after_download = None
         FakeGoogle.pins = []
+        FakeGoogle.trashed = []
         FakeGoogle.requests = []
         FakeGoogle.tokeninfo_requests = []
         FakeGoogle.multipart_requests = []
@@ -6295,6 +6312,195 @@ class TestParallelOcrBatches(unittest.TestCase):
                     serial_s,
                     f"expected OCR_PARALLEL_BATCHES=2 ({parallel_s:.2f}s) < OCR_PARALLEL_BATCHES=1 ({serial_s:.2f}s)",
                 )
+
+
+class ShortcutTrashTests(_ServerHarnessTestCase):
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS",)
+
+    def setUp(self):
+        super().setUp()
+        S.INSTALLED_LANGS = ["eng", "por"]
+
+    def _add_shortcut(self, shortcut_id, target_id, **extra_meta):
+        return self.add(
+            shortcut_id,
+            name="Shortcut.pdf",
+            parents=["OCR_FOLDER_1"],
+            mimeType=S.SHORTCUT_MIME,
+            data=b"",
+            shortcutDetails={"targetId": target_id, "targetMimeType": "application/pdf"},
+            **extra_meta,
+        )
+
+    def test_shortcut_id_validation_on_single_and_batch_routes(self):
+        t = tok("ana")
+        for bad in ("short", "", "../bad_id_1234", "has space 1234", 12345, ["SHORTCUT_0001"]):
+            code, body = self.submit(t, "TARGET_PDF_0001", shortcutId=bad)
+            self.assertEqual(code, 400, f"expected 400 for shortcutId={bad!r}, got {code}: {body}")
+            self.assertEqual(body.get("error_code"), "invalid_shortcut_id")
+
+            bcode, bbody = call(
+                self.base,
+                "POST",
+                "/jobs/batch",
+                {"items": [{"fileId": "TARGET_PDF_0001", "shortcutId": bad}]},
+                token=t,
+            )
+            self.assertEqual(bcode, 400, f"expected 400 on batch for shortcutId={bad!r}")
+            self.assertEqual(bbody.get("error_code"), "invalid_shortcut_id")
+
+        # Omitted or null shortcutId is valid
+        with mock.patch.object(S, "process_job", return_value=None):
+            c_none, b_none = self.submit(t, "TARGET_PDF_0001", shortcutId=None)
+            self.assertEqual(c_none, 202, b_none)
+            st = self.wait(b_none["jobId"], t)
+            self.assertEqual(st["status"], "done")
+            self.assertNotIn("shortcut_trashed", st)
+
+    def test_replace_and_flatten_trash_verified_shortcut_on_done_and_keep_target(self):
+        t = tok("ana")
+        self.add("TARGET_PDF_0001")
+        self._add_shortcut("SHORTCUT_OK_0001", "TARGET_PDF_0001")
+        self._add_shortcut("SHORTCUT_OK_0002", "TARGET_PDF_0001")
+
+        with mock.patch.object(S, "process_job", return_value=None):
+            # replace via /jobs
+            c1, b1 = self.submit(t, "TARGET_PDF_0001", action="replace", shortcutId="SHORTCUT_OK_0001")
+            self.assertEqual(c1, 202, b1)
+            st1 = self.wait(b1["jobId"], t)
+            self.assertEqual(st1["status"], "done")
+            self.assertIs(st1["shortcut_trashed"], True)
+            self.assertTrue(FakeGoogle.files["SHORTCUT_OK_0001"]["meta"].get("trashed"))
+            self.assertFalse(FakeGoogle.files["TARGET_PDF_0001"]["meta"].get("trashed"))
+
+            # flatten via /jobs/batch
+            c2, b2 = call(
+                self.base,
+                "POST",
+                "/jobs/batch",
+                {"items": [{"fileId": "TARGET_PDF_0001", "action": "flatten", "shortcutId": "SHORTCUT_OK_0002"}]},
+                token=t,
+            )
+            self.assertEqual(c2, 200, b2)
+            st2 = self.wait(b2["results"][0]["jobId"], t)
+            self.assertEqual(st2["status"], "done")
+            self.assertIs(st2["shortcut_trashed"], True)
+            self.assertTrue(FakeGoogle.files["SHORTCUT_OK_0002"]["meta"].get("trashed"))
+
+        patch_paths = [p for m, p in FakeGoogle.requests if m == "PATCH" and p.startswith("/drive/v3/files/")]
+        self.assertIn("/drive/v3/files/SHORTCUT_OK_0001?supportsAllDrives=true", patch_paths)
+        self.assertIn("/drive/v3/files/SHORTCUT_OK_0002?supportsAllDrives=true", patch_paths)
+        self.assertNotIn("SHORTCUT_OK_0001", json.dumps(self.logs))
+        self.assertNotIn("SHORTCUT_OK_0002", json.dumps(self.logs))
+
+    def test_revert_failed_and_canceled_jobs_never_trash_shortcut(self):
+        t = tok("ana")
+        self.add("TARGET_PDF_0001")
+        self._add_shortcut("SHORTCUT_NO_0001", "TARGET_PDF_0001")
+
+        # 1. revert must not trash
+        with mock.patch.object(S, "process_job", return_value=None):
+            c_rev, b_rev = self.submit(t, "TARGET_PDF_0001", action="revert", shortcutId="SHORTCUT_NO_0001")
+            self.assertEqual(c_rev, 202, b_rev)
+            st_rev = self.wait(b_rev["jobId"], t)
+            self.assertEqual(st_rev["status"], "done")
+            self.assertNotIn("shortcut_trashed", st_rev)
+            self.assertEqual(FakeGoogle.trashed, [])
+
+        # 2. failed OCR job must not trash
+        with mock.patch.object(S, "process_job", side_effect=S.JobError("already_searchable")):
+            c_err, b_err = self.submit(t, "TARGET_PDF_0001", action="replace", shortcutId="SHORTCUT_NO_0001")
+            self.assertEqual(c_err, 202, b_err)
+            st_err = self.wait(b_err["jobId"], t)
+            self.assertEqual((st_err["status"], st_err["error"]), ("error", "already_searchable"))
+            self.assertEqual(FakeGoogle.trashed, [])
+
+        # 3. canceled job must not trash
+        def _mark_canceled(job):
+            with S.JOBS_LOCK:
+                job["status"] = "canceled"
+
+        with mock.patch.object(S, "process_job", side_effect=_mark_canceled):
+            c_can, b_can = self.submit(t, "TARGET_PDF_0001", action="replace", shortcutId="SHORTCUT_NO_0001")
+            self.assertEqual(c_can, 202, b_can)
+            jid = b_can["jobId"]
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                with S.JOBS_LOCK:
+                    if S.JOBS[jid].get("finished"):
+                        break
+                time.sleep(0.02)
+            self.assertEqual(S.JOBS[jid]["status"], "canceled")
+            self.assertEqual(FakeGoogle.trashed, [])
+
+    def test_non_shortcut_id_is_verified_and_never_trashed(self):
+        t = tok("ana")
+        self.add("REGULAR_PDF_0001", mimeType="application/pdf")
+
+        with mock.patch.object(S, "process_job", return_value=None):
+            c, b = self.submit(t, "REGULAR_PDF_0001", action="replace", shortcutId="REGULAR_PDF_0001")
+            self.assertEqual(c, 202, b)
+            st = self.wait(b["jobId"], t)
+            self.assertEqual(st["status"], "done")
+            self.assertIs(st["shortcut_trashed"], False)
+            self.assertEqual(FakeGoogle.trashed, [])
+            self.assertFalse(FakeGoogle.files["REGULAR_PDF_0001"]["meta"].get("trashed"))
+            patch_paths = [p for m, p in FakeGoogle.requests if m == "PATCH"]
+            self.assertEqual(patch_paths, [])
+            self.assertTrue(
+                any(ev.get("ev") == "shortcut_trash_skipped" and ev.get("reason") == "not_shortcut" for ev in self.logs)
+            )
+
+    def test_403_404_and_network_errors_on_shortcut_trash_do_not_fail_completed_job(self):
+        t = tok("ana")
+        self.add("TARGET_PDF_0001")
+        self._add_shortcut("SHORTCUT_403_001", "TARGET_PDF_0001", _patch_status=403)
+        self._add_shortcut("SHORTCUT_NET_001", "TARGET_PDF_0001")
+
+        with mock.patch.object(S, "process_job", return_value=None):
+            # 403 on PATCH
+            c403, b403 = self.submit(t, "TARGET_PDF_0001", action="replace", shortcutId="SHORTCUT_403_001")
+            self.assertEqual(c403, 202, b403)
+            st403 = self.wait(b403["jobId"], t)
+            self.assertEqual(st403["status"], "done")
+            self.assertIs(st403["shortcut_trashed"], False)
+            self.assertTrue(
+                any(ev.get("ev") == "shortcut_trash_failed" and ev.get("reason") == "drive_forbidden" for ev in self.logs)
+            )
+
+            # 404 on metadata GET (shortcut not found)
+            c404, b404 = self.submit(t, "TARGET_PDF_0001", action="replace", shortcutId="SHORTCUT_404_001")
+            self.assertEqual(c404, 202, b404)
+            st404 = self.wait(b404["jobId"], t)
+            self.assertEqual(st404["status"], "done")
+            self.assertIs(st404["shortcut_trashed"], False)
+            self.assertTrue(
+                any(ev.get("ev") == "shortcut_trash_skipped" and ev.get("reason") == "drive_not_found" for ev in self.logs)
+            )
+
+            # Network error during shortcut trashing
+            real_drive = S._drive
+
+            def _flaky_drive(url, token, **kw):
+                if "SHORTCUT_NET_001" in url:
+                    raise S.JobError("drive_unreachable")
+                return real_drive(url, token, **kw)
+
+            with mock.patch.object(S, "_drive", side_effect=_flaky_drive):
+                cnet, bnet = self.submit(t, "TARGET_PDF_0001", action="flatten", shortcutId="SHORTCUT_NET_001")
+                self.assertEqual(cnet, 202, bnet)
+                stnet = self.wait(bnet["jobId"], t)
+                self.assertEqual(stnet["status"], "done")
+                self.assertIs(stnet["shortcut_trashed"], False)
+                self.assertTrue(
+                    any(ev.get("ev") == "shortcut_trash_skipped" and ev.get("reason") == "drive_unreachable" for ev in self.logs)
+                )
+
+        # Privacy check: none of the shortcut IDs appear in logs
+        logs_json = json.dumps(self.logs)
+        for sid in ("SHORTCUT_403_001", "SHORTCUT_404_001", "SHORTCUT_NET_001"):
+            self.assertNotIn(sid, logs_json)
 
 
 if __name__ == "__main__":

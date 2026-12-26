@@ -29,6 +29,7 @@ var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
 var PROP_LANG = 'OCR_LANG';
 var PROP_UI_LANG = 'OCR_UI_LANG';
+var PROP_TRASH_SHORTCUT = 'OCR_TRASH_SHORTCUT';
 var DEFAULT_LANG = 'por+eng';
 var DEFAULT_UI_LANG = 'en';
 var SUPPORTED_UI_LANGS = ['en', 'pt-BR'];
@@ -196,6 +197,11 @@ var I18N = {
     ui_lang_title: 'Interface language',
     ui_lang_helper: 'Choose the language used for menus, buttons, and messages.',
     ui_lang_saved_notice: 'Interface language saved: {name}.',
+    trash_shortcut_title: 'Drive shortcuts',
+    trash_shortcut_label: 'Move shortcut to trash after OCR',
+    trash_shortcut_helper: 'When OCR finishes on a PDF opened through a Google Drive shortcut, move the shortcut to the trash. The target PDF is not deleted.',
+    trash_shortcut_enabled_notice: 'Shortcuts will be moved to trash after OCR finishes.',
+    trash_shortcut_disabled_notice: 'Shortcuts will be kept after OCR finishes.',
     btn_grant_next: 'Grant access to next PDF ({count} left)',
     btn_cancel: 'Cancel',
     home_intro: 'Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.',
@@ -465,6 +471,11 @@ var I18N = {
     ui_lang_title: 'Idioma da interface',
     ui_lang_helper: 'Escolha o idioma usado nos menus, bot\u00f5es e mensagens.',
     ui_lang_saved_notice: 'Idioma da interface salvo: {name}.',
+    trash_shortcut_title: 'Atalhos do Drive',
+    trash_shortcut_label: 'Mover atalho para a lixeira ap\u00f3s o OCR',
+    trash_shortcut_helper: 'Quando o OCR terminar em um PDF aberto por um atalho do Google Drive, move o atalho para a lixeira. O PDF de destino n\u00e3o \u00e9 exclu\u00eddo.',
+    trash_shortcut_enabled_notice: 'Atalhos ser\u00e3o movidos para a lixeira ap\u00f3s o OCR.',
+    trash_shortcut_disabled_notice: 'Atalhos ser\u00e3o mantidos ap\u00f3s o OCR.',
     btn_grant_next: 'Conceder acesso ao pr\u00f3ximo PDF ({count} restantes)',
     btn_cancel: 'Cancelar',
     home_intro: 'Selecione um PDF digitalizado no Drive e clique em Iniciar OCR. O arquivo \u00e9 endireitado se necess\u00e1rio, p\u00e1ginas duplas s\u00e3o divididas ao meio e o arquivo \u00e9 substitu\u00eddo por uma vers\u00e3o pesquis\u00e1vel. Voc\u00ea pode reverter depois.',
@@ -600,6 +611,7 @@ function resetStorageCaches_() {
   uiLangCache_ = null;
   jobsCache_ = null;
   userLangCache_ = null;
+  trashShortcutCache_ = null;
   pendingCache_ = null;
   pendingLoaded_ = false;
   serverHealthCache_ = null;
@@ -1325,6 +1337,36 @@ function getAvailableLangs_() {
 }
 
 var userLangCache_ = null;
+var trashShortcutCache_ = null;
+
+function getTrashShortcut_() {
+  if (trashShortcutCache_ !== null) return trashShortcutCache_;
+  var saved = PropertiesService.getUserProperties().getProperty(PROP_TRASH_SHORTCUT);
+  trashShortcutCache_ = (saved === 'true' || saved === '1');
+  return trashShortcutCache_;
+}
+
+function setTrashShortcut_(enabled) {
+  var value = !!enabled;
+  PropertiesService.getUserProperties().setProperty(PROP_TRASH_SHORTCUT, value ? 'true' : 'false');
+  trashShortcutCache_ = value;
+  return value;
+}
+
+function extractTrashShortcutSelection_(e) {
+  if (!e) return false;
+  var common = e.commonEventObject && e.commonEventObject.formInputs && e.commonEventObject.formInputs.trash_shortcut;
+  if (common && common.stringInputs && Array.isArray(common.stringInputs.value)) {
+    return common.stringInputs.value.indexOf('true') !== -1;
+  }
+  if (e.formInputs && Array.isArray(e.formInputs.trash_shortcut)) {
+    return e.formInputs.trash_shortcut.indexOf('true') !== -1;
+  }
+  if (e.formInputs && typeof e.formInputs.trash_shortcut === 'string') {
+    return e.formInputs.trash_shortcut === 'true';
+  }
+  return false;
+}
 
 function getUserLang_() {
   if (userLangCache_ !== null) return userLangCache_;
@@ -1411,6 +1453,21 @@ function buildUiLangSection_() {
   return CardService.newCardSection()
     .addWidget(buildUiLangInput_())
     .addWidget(CardService.newTextParagraph().setText(t_('ui_lang_helper')));
+}
+
+function buildTrashShortcutInput_() {
+  return CardService.newSelectionInput()
+    .setType(CardService.SelectionInputType.CHECK_BOX)
+    .setTitle(t_('trash_shortcut_title'))
+    .setFieldName('trash_shortcut')
+    .setOnChangeAction(CardService.newAction().setFunctionName('onTrashShortcutChange'))
+    .addItem(t_('trash_shortcut_label'), 'true', getTrashShortcut_());
+}
+
+function buildTrashShortcutSection_() {
+  return CardService.newCardSection()
+    .addWidget(buildTrashShortcutInput_())
+    .addWidget(CardService.newTextParagraph().setText(t_('trash_shortcut_helper')));
 }
 
 function buildHomepageCard_(notices, remainingQueue) {
@@ -1504,6 +1561,7 @@ function buildSettingsCard_() {
       .setSubtitle(t_('card_subtitle', { version: OCR_VERSION })))
     .addSection(buildUiLangSection_())
     .addSection(buildLangSection_())
+    .addSection(buildTrashShortcutSection_())
     .addSection(CardService.newCardSection()
       .setHeader(t_('section_help_privacy'))
       .addWidget(CardService.newTextButton()
@@ -1562,6 +1620,11 @@ function onOcrLangChange(e) {
   setUserLang_(selected.join('+'));
   var names = selected.map(function (code) { return getLangName_(code); });
   return notify_(t_('ocr_lang_saved_notice', { names: names.join(', ') }));
+}
+
+function onTrashShortcutChange(e) {
+  var enabled = setTrashShortcut_(extractTrashShortcutSelection_(e));
+  return notify_(t_(enabled ? 'trash_shortcut_enabled_notice' : 'trash_shortcut_disabled_notice'));
 }
 
 /** Escapes HTML special characters for CardService.TextParagraph widgets. */
@@ -2506,6 +2569,9 @@ function startJob_(item, action, lang, createdOut) {
   var activeLang = lang || getUserLang_();
   var reqPayload = { fileId: item.id, action: action, lang: activeLang };
   if (action === 'flatten') reqPayload.uiLang = getUiLang_();
+  if (action !== 'revert' && item && item._shortcutId && getTrashShortcut_()) {
+    reqPayload.shortcutId = item._shortcutId;
+  }
   var res;
   try {
     res = UrlFetchApp.fetch(OCR_URL + '/jobs', {
@@ -2559,6 +2625,7 @@ function startJobsBatch_(items, action, lang) {
   if (!items || !items.length) return out;
   var activeLang = lang || getUserLang_();
   var uiLang = action === 'flatten' ? getUiLang_() : null;
+  var trashShortcut = action !== 'revert' && getTrashShortcut_();
   var token = ScriptApp.getOAuthToken();
   var now = Date.now();
   try {
@@ -2569,6 +2636,7 @@ function startJobsBatch_(items, action, lang) {
         items: items.map(function (it) {
           var entry = { fileId: it.id, action: action, lang: activeLang };
           if (uiLang) entry.uiLang = uiLang;
+          if (trashShortcut && it && it._shortcutId) entry.shortcutId = it._shortcutId;
           return entry;
         })
       })
@@ -2598,6 +2666,7 @@ function startJobsBatch_(items, action, lang) {
         var item = items[j];
         var singlePayload = { fileId: item.id, action: action, lang: activeLang };
         if (uiLang) singlePayload.uiLang = uiLang;
+        if (trashShortcut && item && item._shortcutId) singlePayload.shortcutId = item._shortcutId;
         var sres = UrlFetchApp.fetch(OCR_URL + '/jobs', {
           method: 'post', contentType: 'application/json', muteHttpExceptions: true,
           headers: { Authorization: 'Bearer ' + token },

@@ -138,6 +138,8 @@ A versão instalada do complemento aparece abaixo do título nos cartões inicia
 
 Idiomas: escolha um ou mais idiomas de OCR instalados na barra lateral do Drive (português e inglês por padrão, além de árabe e hebraico). Sua seleção é salva por usuário e validada com os idiomas informados pelo servidor em `/health`.
 
+Atalhos do Drive: em **Idioma e configurações**, você pode opcionalmente ativar **Mover atalho para a lixeira após o OCR** (desativado por padrão). Quando ativado e você executa OCR (`Iniciar OCR` ou `Criar cópia pesquisável`) em um PDF aberto por um atalho do Google Drive, o atalho é movido para a lixeira após o OCR concluir com sucesso, mantendo o PDF de destino intacto.
+
 ## Como contribuir
 
 Contribuições são muito bem-vindas! Para propor uma correção ou melhoria:
