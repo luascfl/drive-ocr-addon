@@ -15,6 +15,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/dotenv-helpers.sh
+source "$HERE/dotenv-helpers.sh"
 # shellcheck source=deploy/i18n.sh
 . "$HERE/i18n.sh"
 i18n_init ""
@@ -51,11 +53,6 @@ OCR_JOURNALD_CONF="${OCR_JOURNALD_CONF:-/etc/systemd/journald.conf.d/retention.c
 if [ "${SETUP_SKIP_ROOT_CHECK:-0}" != "1" ]; then
   [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 fi
-
-validate_allowed_aud() {
-  local val="$1"
-  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]
-}
 
 if [ -z "${OCR_ALLOWED_AUD:-}" ]; then
   if [ -t 0 ]; then
