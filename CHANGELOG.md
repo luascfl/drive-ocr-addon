@@ -2,6 +2,14 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.33] - 2026-12-26
+
+### Changed
+- ci: automate GitHub release tagging and publication on version bump (#96)
+- Cap probe fallback scans and precheck content streams (#93)
+- Memoize Apps Script storage reads per execution with write-through (#88)
+- Extract shared OCR ownership predicate and prefetch resolution helpers (#75)
+
 ## [0.1.32] - 2026-12-26
 
 ### Changed
