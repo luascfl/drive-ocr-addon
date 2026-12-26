@@ -45,21 +45,32 @@ bash deploy/test_setup_wizard.sh
 ### Script and version tests
 
 ```bash
-python3 -m unittest scripts.test_accuracy -v
+python3 -m unittest scripts.test_accuracy scripts.test_docs_a11y -v
 python3 scripts/bump_version.py --check
 python3 -m unittest scripts.test_bump_version -v
 ```
 
-### Syntax checks
+### Syntax and static checks
+
+Run the shared static checks used by CI (`syntax-checks` and `lint`) and `.githooks/pre-commit`:
+
+```bash
+./scripts/check_static.sh
+```
+
+Or run the checks individually:
 
 ```bash
 python3 -m py_compile server/*.py scripts/*.py
-bash -n deploy/*.sh scripts/*.sh
+python3 scripts/bump_version.py --check
 python3 -m json.tool addon/appsscript.json > /dev/null
-for file in web/*.mjs addon/test_addon.js; do node --check "$file"; done
+for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
+shellcheck -S style deploy/*.sh scripts/*.sh .githooks/pre-commit
+for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
+node -e "const fs = require('node:fs'); const vm = require('node:vm'); new vm.Script(fs.readFileSync('addon/Code.gs', 'utf8'), { filename: 'addon/Code.gs' });"
 ```
 
-### Pre-commit hook and static checks
+### Pre-commit hook
 
 Enable the tracked Git pre-commit hook once per clone:
 
@@ -67,15 +78,10 @@ Enable the tracked Git pre-commit hook once per clone:
 git config core.hooksPath .githooks
 ```
 
-The hook ([`.githooks/pre-commit`](../.githooks/pre-commit)) and CI run the following strict static checks:
+Run the full pre-commit hook (which runs `ruff check .` followed by `./scripts/check_static.sh`, matching `.github/workflows/lint.yml`):
 
 ```bash
-ruff check .
-python3 -m py_compile server/*.py scripts/*.py
-python3 scripts/bump_version.py --check
-for f in deploy/*.sh scripts/*.sh .githooks/pre-commit; do bash -n "$f"; done
-python3 -m json.tool addon/appsscript.json > /dev/null
-for f in web/*.mjs addon/test_addon.js; do node --check "$f"; done
+./.githooks/pre-commit
 ```
 
-You can also run all static checks at once with `./.githooks/pre-commit`. `addon/Code.gs` is excluded from `node --check` because Node rejects the `.gs` file extension.
+`addon/Code.gs` is syntax-checked via Node.js `node:vm` (`new vm.Script(...)`) rather than `node --check` because Node rejects the `.gs` file extension.
