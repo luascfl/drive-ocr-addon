@@ -616,6 +616,15 @@ function resetUiLangCache_() {
   uiLangCache_ = null;
 }
 
+function resetStorageCaches_() {
+  uiLangCache_ = null;
+  jobsCache_ = null;
+  userLangCache_ = null;
+  pendingCache_ = null;
+  pendingLoaded_ = false;
+  serverHealthCache_ = null;
+}
+
 function normalizeUiLang_(lang) {
   if (typeof lang !== 'string') return DEFAULT_UI_LANG;
   var tag = lang.trim().replace(/_/g, '-').toLowerCase();
@@ -708,12 +717,28 @@ function isFlattenRecoverableError_(code) {
   return code === 'already_searchable' || code === 'overlay_unavailable';
 }
 
+var jobsCache_ = null;
+
+function cloneJobs_(jobs) {
+  return (jobs || []).map(function (j) {
+    if (!j || typeof j !== 'object') return j;
+    var copy = {};
+    Object.keys(j).forEach(function (k) { copy[k] = j[k]; });
+    return copy;
+  });
+}
+
 function loadJobs_() {
-  return JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
+  if (jobsCache_ !== null) return cloneJobs_(jobsCache_);
+  var parsed = JSON.parse(PropertiesService.getUserProperties().getProperty(PROP_JOBS) || '[]');
+  jobsCache_ = cloneJobs_(parsed);
+  return cloneJobs_(jobsCache_);
 }
 
 function saveJobs_(jobs) {
-  PropertiesService.getUserProperties().setProperty(PROP_JOBS, JSON.stringify(jobs.slice(-MAX_JOBS)));
+  var snapshot = (jobs || []).slice(-MAX_JOBS);
+  PropertiesService.getUserProperties().setProperty(PROP_JOBS, JSON.stringify(snapshot));
+  jobsCache_ = cloneJobs_(snapshot);
 }
 
 function activeFileActions_(jobs) {
@@ -1041,8 +1066,18 @@ function orderLangs_(langs) {
   return ordered;
 }
 
+var serverHealthCache_ = null;
+
+function cloneServerHealth_(health) {
+  return {
+    languages: health.languages.slice(),
+    maxActiveJobs: health.maxActiveJobs
+  };
+}
+
 /** Fetches and caches server languages and active-job limit from GET /health. */
 function getServerHealth_() {
+  if (serverHealthCache_ !== null) return cloneServerHealth_(serverHealthCache_);
   var cache = CacheService.getScriptCache();
   try {
     var cached = cache.get(HEALTH_CACHE_KEY);
@@ -1050,7 +1085,8 @@ function getServerHealth_() {
       var parsed = JSON.parse(cached);
       if (parsed && Array.isArray(parsed.languages) && parsed.languages.length &&
           typeof parsed.maxActiveJobs === 'number' && parsed.maxActiveJobs >= 1) {
-        return parsed;
+        serverHealthCache_ = cloneServerHealth_(parsed);
+        return cloneServerHealth_(serverHealthCache_);
       }
     }
   } catch (err) { /* ignore corrupt cache */ }
@@ -1079,7 +1115,8 @@ function getServerHealth_() {
       }
     }
   } catch (err) { /* fall back to default server settings */ }
-  return result;
+  serverHealthCache_ = cloneServerHealth_(result);
+  return cloneServerHealth_(serverHealthCache_);
 }
 
 /** Returns installed server language codes, cached in ScriptCache with a 4-language fallback. */
@@ -1092,9 +1129,20 @@ function getMaxActiveJobs_() {
   return getServerHealth_().maxActiveJobs;
 }
 
+var userLangCache_ = null;
+
 function getUserLang_() {
+  if (userLangCache_ !== null) return userLangCache_;
   var saved = PropertiesService.getUserProperties().getProperty(PROP_LANG);
-  return saved || DEFAULT_LANG;
+  userLangCache_ = saved || DEFAULT_LANG;
+  return userLangCache_;
+}
+
+function setUserLang_(lang) {
+  var value = (typeof lang === 'string' && lang) ? lang : DEFAULT_LANG;
+  PropertiesService.getUserProperties().setProperty(PROP_LANG, value);
+  userLangCache_ = value;
+  return value;
 }
 
 function getSelectedLangs_(available) {
@@ -1250,9 +1298,8 @@ function onUiLangChange(e) {
 
 function onOcrLangChange(e) {
   var selected = extractLangSelection_(e) || [];
-  var props = PropertiesService.getUserProperties();
   if (!selected.length) {
-    props.setProperty(PROP_LANG, DEFAULT_LANG);
+    setUserLang_(DEFAULT_LANG);
     var items = e && e.drive && e.drive.selectedItems;
     var card = renderCurrentCard_(items);
     return CardService.newActionResponseBuilder()
@@ -1260,7 +1307,7 @@ function onOcrLangChange(e) {
       .setNavigation(CardService.newNavigation().updateCard(card))
       .build();
   }
-  props.setProperty(PROP_LANG, selected.join('+'));
+  setUserLang_(selected.join('+'));
   var names = selected.map(function (code) { return getLangName_(code); });
   return notify_(t_('ocr_lang_saved_notice', { names: names.join(', ') }));
 }
@@ -1343,9 +1390,38 @@ function normalizePendingEntries_(rawEntries) {
   return entries;
 }
 
+var pendingCache_ = null;
+var pendingLoaded_ = false;
+
+function clonePending_(p) {
+  if (!p) return null;
+  return {
+    ids: (p.ids || []).slice(),
+    entries: (p.entries || []).map(function (entry) {
+      return { id: entry.id, title: entry.title, source: entry.source };
+    }),
+    action: p.action || 'replace',
+    lang: typeof p.lang === 'string' && p.lang ? p.lang : null,
+    batchNotice: typeof p.batchNotice === 'string' && p.batchNotice ? p.batchNotice.slice(0, 240) : null,
+    t: p.t
+  };
+}
+
 function loadPending_() {
+  if (pendingLoaded_) {
+    if (!pendingCache_) return null;
+    if (typeof pendingCache_.t !== 'number' || Date.now() - pendingCache_.t >= PENDING_TTL_MS) {
+      clearPending_();
+      return null;
+    }
+    return clonePending_(pendingCache_);
+  }
   var raw = PropertiesService.getUserProperties().getProperty(PROP_PENDING);
-  if (!raw) return null;
+  if (!raw) {
+    pendingCache_ = null;
+    pendingLoaded_ = true;
+    return null;
+  }
   var p;
   try { p = JSON.parse(raw); } catch (err) { clearPending_(); return null; }
   if (!p || typeof p.t !== 'number' || Date.now() - p.t >= PENDING_TTL_MS) {
@@ -1364,7 +1440,7 @@ function loadPending_() {
     clearPending_();
     return null;
   }
-  return {
+  pendingCache_ = {
     ids: entries.map(function (entry) { return entry.id; }),
     entries: entries,
     action: p.action || 'replace',
@@ -1372,6 +1448,8 @@ function loadPending_() {
     batchNotice: typeof p.batchNotice === 'string' && p.batchNotice ? p.batchNotice.slice(0, 240) : null,
     t: p.t
   };
+  pendingLoaded_ = true;
+  return clonePending_(pendingCache_);
 }
 
 function savePending_(entriesOrIds, action, lang, batchNotice) {
@@ -1391,9 +1469,15 @@ function savePending_(entriesOrIds, action, lang, batchNotice) {
     payload.batchNotice = batchNotice.slice(0, 240);
   }
   PropertiesService.getUserProperties().setProperty(PROP_PENDING, JSON.stringify(payload));
+  pendingCache_ = clonePending_(payload);
+  pendingLoaded_ = true;
 }
 
-function clearPending_() { PropertiesService.getUserProperties().deleteProperty(PROP_PENDING); }
+function clearPending_() {
+  PropertiesService.getUserProperties().deleteProperty(PROP_PENDING);
+  pendingCache_ = null;
+  pendingLoaded_ = true;
+}
 
 /** Resolves granted Google Drive PDF shortcuts to their underlying target PDFs in at most two batched waves. */
 function resolveSelectedItems_(rawItems) {
@@ -2048,6 +2132,7 @@ function classifySubmissionHttpError_(code, body) {
   if (code === 400) {
     if (structuredCode === 'unsupported_language' || (!structuredCode && legacyError === 'unsupported language')) {
       try { CacheService.getScriptCache().remove(HEALTH_CACHE_KEY); } catch (e) { /* ignore */ }
+      serverHealthCache_ = null;
       return {
         kind: 'stale_language',
         message: t_('err_stale_language'),
