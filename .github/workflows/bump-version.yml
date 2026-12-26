@@ -39,8 +39,10 @@ jobs:
       contents: write
     if: "!startsWith(github.event.head_commit.message, 'chore: bump version')"
     outputs:
+      version: ${{ steps.commit.outputs.version }}
       target_sha: ${{ steps.commit.outputs.target_sha }}
       verified: ${{ steps.commit.outputs.verified }}
+      should_release: ${{ steps.commit.outputs.should_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +61,8 @@ jobs:
 
           MAX_ATTEMPTS=5
           RETRY_DELAY_SECONDS="${RETRY_DELAY_SECONDS:-2}"
+          DONE="false"
+          VERIFIED="false"
 
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             git fetch origin main
@@ -78,9 +82,9 @@ jobs:
 
             if git diff --quiet VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md; then
               echo "No version bump needed."
-              echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-              echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"
-              exit 0
+              python3 scripts/bump_version.py --check
+              DONE="true"
+              break
             fi
 
             python3 scripts/bump_version.py --check
@@ -93,9 +97,8 @@ jobs:
 
             if git push origin HEAD:main; then
               echo "Pushed version bump ${NEXT_VERSION} on attempt ${attempt}/${MAX_ATTEMPTS}."
-              echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-              echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"
-              exit 0
+              DONE="true"
+              break
             fi
 
             if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
@@ -104,8 +107,44 @@ jobs:
             fi
           done
 
-          echo "Failed to push bumped version after ${MAX_ATTEMPTS} attempts." >&2
-          exit 1
+          if [ "$DONE" != "true" ]; then
+            echo "Failed to push bumped version after ${MAX_ATTEMPTS} attempts." >&2
+            exit 1
+          fi
+
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          TARGET_SHA="$(git rev-parse HEAD)"
+          SHOULD_RELEASE="false"
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            TAG_MATCH="$(git ls-remote --tags origin "refs/tags/v${VERSION}")"
+            if [ -z "$TAG_MATCH" ]; then
+              SHOULD_RELEASE="true"
+            else
+              echo "Tag v${VERSION} already exists; skipping release."
+            fi
+          else
+            echo "Version '${VERSION}' is not a valid semantic version; skipping release."
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "target_sha=${TARGET_SHA}"
+            echo "verified=${VERIFIED}"
+            echo "should_release=${SHOULD_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  publish-release:
+    needs: bump
+    if: needs.bump.outputs.should_release == 'true' && needs.bump.outputs.version != '' && needs.bump.outputs.target_sha != ''
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.bump.outputs.version }}
+      target_sha: ${{ needs.bump.outputs.target_sha }}
+      verified: ${{ needs.bump.outputs.verified == 'true' }}
 
   deploy:
     needs: bump
