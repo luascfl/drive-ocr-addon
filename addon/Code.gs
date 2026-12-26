@@ -1278,6 +1278,12 @@ function formatButtonFileName_(title) {
   return clean.slice(0, MAX_BUTTON_TITLE_LEN - 3).replace(/\s+$/, '') + '...';
 }
 
+/** True when Drive v3 file metadata belongs to an unedited OCR result produced by this add-on. */
+function isOurResultMeta_(meta) {
+  var p = (meta && meta.appProperties) || {};
+  return !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta.md5Checksum);
+}
+
 /** Fetches md5Checksum and appProperties for permitted PDFs in one parallel wave via Drive v3 REST API. */
 function fetchOurResults_(ids) {
   var out = {};
@@ -1297,9 +1303,7 @@ function fetchOurResults_(ids) {
       try {
         var res = responses[i];
         if (res && res.getResponseCode() === 200) {
-          var f = JSON.parse(res.getContentText());
-          var p = f.appProperties || {};
-          out[ids[i]] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum);
+          out[ids[i]] = isOurResultMeta_(JSON.parse(res.getContentText()));
         } else {
           out[ids[i]] = false;
         }
@@ -1314,6 +1318,47 @@ function fetchOurResults_(ids) {
 /** True when the file is the result of an OCR by this add-on and has not been edited since. */
 function isOurResult_(id) {
   return !!fetchOurResults_([id])[id];
+}
+
+/**
+ * Merges prefetched OCR-ownership maps in order into a fresh map and optionally
+ * batch-fetches Drive metadata for permitted, eligible PDFs not already present.
+ */
+function resolveOurResults_(items, activeFiles, options) {
+  var opts = options || {};
+  var ourResults = {};
+  var prefetchedList = opts.prefetched || [];
+  for (var i = 0; i < prefetchedList.length; i++) {
+    var map = prefetchedList[i];
+    if (!map) continue;
+    Object.keys(map).forEach(function (id) {
+      ourResults[id] = map[id];
+    });
+  }
+  if (opts.shouldFetch === false) return ourResults;
+
+  var startedIds = opts.startedIds || null;
+  var syncUnreachable = !!opts.syncUnreachable;
+  var active = activeFiles || {};
+  var missingIds = [];
+  var seenMissing = {};
+  (items || []).forEach(function (it) {
+    if (!it || it.mimeType !== PDF || it.addonHasFileScopePermission !== true) return;
+    if (startedIds && startedIds[it.id]) return;
+    if (Object.prototype.hasOwnProperty.call(ourResults, it.id) || seenMissing[it.id]) return;
+    var blockingAction = blockingActionFor_(active[it.id]);
+    if (!blockingAction || (syncUnreachable && blockingAction === 'replace')) {
+      seenMissing[it.id] = true;
+      missingIds.push(it.id);
+    }
+  });
+  if (missingIds.length) {
+    var fetched = fetchOurResults_(missingIds);
+    Object.keys(fetched).forEach(function (id) {
+      ourResults[id] = fetched[id];
+    });
+  }
+  return ourResults;
 }
 
 function normalizePendingEntries_(rawEntries) {
@@ -1509,7 +1554,6 @@ function resolveSelectedItems_(rawItems) {
         if (code2 === 200) {
           var meta2 = parseJsonSafe_(res2.getContentText());
           if (meta2.mimeType === PDF) {
-            var p = meta2.appProperties || {};
             resolvedByIndex[lookup.idx] = {
               id: lookup.targetId,
               title: String(meta2.name || titleFallback).slice(0, MAX_TITLE_LEN),
@@ -1517,7 +1561,7 @@ function resolveSelectedItems_(rawItems) {
               addonHasFileScopePermission: true,
               _shortcutId: lookup.srcItem.id
             };
-            out.prefetchedOurResults[lookup.targetId] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta2.md5Checksum);
+            out.prefetchedOurResults[lookup.targetId] = isOurResultMeta_(meta2);
           } else {
             resolvedByIndex[lookup.idx] = {
               id: lookup.srcItem.id,
@@ -1639,7 +1683,6 @@ function fetchRecoveryItemsBatch_(entries, token) {
           });
         } else {
           var title1 = String(f1.name || item1.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
-          var p1 = f1.appProperties || {};
           results[item1.idx] = {
             status: 'ok',
             item: {
@@ -1648,7 +1691,7 @@ function fetchRecoveryItemsBatch_(entries, token) {
               mimeType: f1.mimeType || '',
               addonHasFileScopePermission: true
             },
-            isOurResult: !!(p1.ocrPrevRev && p1.ocrMd5 && p1.ocrMd5 === f1.md5Checksum)
+            isOurResult: isOurResultMeta_(f1)
           };
         }
       } else if (code1 === 403 || code1 === 404) {
@@ -1703,7 +1746,6 @@ function fetchRecoveryItemsBatch_(entries, token) {
       if (code2 === 200) {
         var f2 = parseJsonSafe_(res2.getContentText());
         var title2 = String(f2.name || lookup2.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
-        var p2 = f2.appProperties || {};
         results[lookup2.idx] = {
           status: 'ok',
           item: {
@@ -1712,7 +1754,7 @@ function fetchRecoveryItemsBatch_(entries, token) {
             mimeType: f2.mimeType || '',
             addonHasFileScopePermission: true
           },
-          isOurResult: !!(p2.ocrPrevRev && p2.ocrMd5 && p2.ocrMd5 === f2.md5Checksum)
+          isOurResult: isOurResultMeta_(f2)
         };
       } else if (code2 === 401) {
         results[lookup2.idx] = { status: 'auth_error', code: code2 };
@@ -1776,25 +1818,14 @@ function reconcilePendingQueue_(allItems, options) {
   });
 
   var activeFiles = activeFileActions_(loadJobs_());
-  var ourResults = {};
-  Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
-    ourResults[id] = resolved.prefetchedOurResults[id];
-  });
-  var permittedIds = [];
-  pending.entries.forEach(function (entry) {
-    var it = itemsById[entry.id];
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
-        it.addonHasFileScopePermission === true &&
-        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
-      permittedIds.push(it.id);
+  var ourResults = resolveOurResults_(
+    pending.entries.map(function (entry) { return itemsById[entry.id]; }),
+    activeFiles,
+    {
+      prefetched: [resolved.prefetchedOurResults],
+      shouldFetch: pending.action === 'replace' || pending.action === 'revert'
     }
-  });
-  if (permittedIds.length) {
-    var fetchedOur = (pending.action === 'replace' || pending.action === 'revert') ? fetchOurResults_(permittedIds) : {};
-    Object.keys(fetchedOur).forEach(function (id) {
-      ourResults[id] = fetchedOur[id];
-    });
-  }
+  );
   result.prefetchedOurResults = ourResults;
 
   var eligible = [];
@@ -2276,32 +2307,11 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var latestJobs = latestJobByFile_(jobs);
   var activeJobCount = countActiveJobs_(jobs);
 
-  var ourResults = {};
-  if (resolved.prefetchedOurResults) {
-    Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
-      ourResults[id] = resolved.prefetchedOurResults[id];
-    });
-  }
-  if (prefetchedOurResults) {
-    Object.keys(prefetchedOurResults).forEach(function (id) {
-      ourResults[id] = prefetchedOurResults[id];
-    });
-  }
-  var missingIds = [];
-  items.forEach(function (it) {
-    if (it.mimeType !== PDF || startedIds[it.id] || it.addonHasFileScopePermission !== true) return;
-    if (Object.prototype.hasOwnProperty.call(ourResults, it.id)) return;
-    var blockingAction = blockingActionFor_(activeFiles[it.id]);
-    if (!blockingAction || (syncUnreachable && blockingAction === 'replace')) {
-      missingIds.push(it.id);
-    }
+  var ourResults = resolveOurResults_(items, activeFiles, {
+    prefetched: [resolved.prefetchedOurResults, prefetchedOurResults],
+    startedIds: startedIds,
+    syncUnreachable: syncUnreachable
   });
-  if (missingIds.length) {
-    var fetched = fetchOurResults_(missingIds);
-    Object.keys(fetched).forEach(function (id) {
-      ourResults[id] = fetched[id];
-    });
-  }
 
   var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, lookupErrorCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
@@ -2616,24 +2626,10 @@ function runAction_(e, action) {
   }
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
   var needAccessEntries = [];
-  var ourResults = {};
-  Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
-    ourResults[id] = resolved.prefetchedOurResults[id];
+  var ourResults = resolveOurResults_(items, activeFiles, {
+    prefetched: [resolved.prefetchedOurResults],
+    shouldFetch: action === 'replace' || action === 'revert'
   });
-  var permittedIds = [];
-  items.forEach(function (it) {
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
-        it.addonHasFileScopePermission === true &&
-        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
-      permittedIds.push(it.id);
-    }
-  });
-  if (permittedIds.length) {
-    var fetchedOur = (action === 'replace' || action === 'revert') ? fetchOurResults_(permittedIds) : {};
-    Object.keys(fetchedOur).forEach(function (id) {
-      ourResults[id] = fetchedOur[id];
-    });
-  }
   var eligible = [];
   items.forEach(function (it) {
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), action, it ? activeFiles[it.id] : null);
