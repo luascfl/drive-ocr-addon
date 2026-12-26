@@ -5272,6 +5272,140 @@ class LazyPageInspectionTests(unittest.TestCase):
         # Born-digital pages 1 and 2 are never stripped.
         self.assertEqual(sorted(stripped_pages), [3, 4, 5, 6, 7, 8, 9, 10])
 
+    def test_born_digital_probe_fallback_caps_inspection_and_skips_content_stream_parse(self):
+        from unittest import mock
+
+        import pypdf
+        from pypdf import PdfWriter
+        from pypdf.generic import (
+            ContentStream,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+        )
+
+        n = 100
+        pdf_path = os.path.join(self.tmp, "born_digital_100.pdf")
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        for idx in range(1, n + 1):
+            page = writer.add_blank_page(width=612, height=792)
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(f"q BT /F1 12 Tf 72 700 Td (Born digital page {idx}) Tj ET Q\n".encode("latin-1"))
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        clean_text = " ".join(["documento digital limpo com texto perfeitamente legivel e estruturado"] * 12)
+        texts = dict.fromkeys(range(1, n + 1), clean_text)
+        fake_info = mock.Mock(returncode=0, stdout=f"Pages:          {n}\nEncrypted:      no\n")
+
+        orig_reader = pypdf.PdfReader
+        orig_analyze = S._analyze_content_stream
+        orig_cs = ContentStream
+        reader_opens = 0
+        analyze_calls = 0
+        cs_calls = 0
+
+        def tracked_reader(*args, **kwargs):
+            nonlocal reader_opens
+            reader_opens += 1
+            return orig_reader(*args, **kwargs)
+
+        def tracked_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        def tracked_cs(*args, **kwargs):
+            nonlocal cs_calls
+            cs_calls += 1
+            return orig_cs(*args, **kwargs)
+
+        with (
+            mock.patch.object(pypdf, "PdfReader", side_effect=tracked_reader),
+            mock.patch.object(S, "_analyze_content_stream", side_effect=tracked_analyze),
+            mock.patch("pypdf.generic.ContentStream", side_effect=tracked_cs),
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * n, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+        ):
+            with self.assertRaises(S.PdfRejected) as ctx:
+                S._ocr_pdf(pdf_path, self.tmp, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(ctx.exception.code, "already_searchable")
+        self.assertEqual(reader_opens, 1)
+        self.assertEqual(analyze_calls, S.PROBE_INSPECT_MAX)
+        self.assertEqual(cs_calls, 0)
+
+    def test_precheck_falls_through_for_literal_tr_and_form_xobjects(self):
+        from unittest import mock
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            ContentStream,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+        )
+
+        writer = PdfWriter()
+        font_ref = self._add_font(writer)
+        img_ref = self._add_image(writer)
+
+        # Page 1: born-digital text containing literal "Tr" substring (must fall through and return False).
+        p1 = writer.add_blank_page(width=612, height=792)
+        p1[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+        })
+        s1 = DecodedStreamObject()
+        s1.set_data(b"q BT /F1 12 Tf 72 700 Td (Translation report) Tj ET Q\n")
+        p1[NameObject("/Contents")] = writer._add_object(s1)
+
+        # Page 2: outer stream has no "Tr", but a Form XObject contains the invisible OCR text and image.
+        p2 = writer.add_blank_page(width=612, height=792)
+        form = DecodedStreamObject()
+        form[NameObject("/Type")] = NameObject("/XObject")
+        form[NameObject("/Subtype")] = NameObject("/Form")
+        form[NameObject("/BBox")] = ArrayObject([
+            NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792),
+        ])
+        form[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img_ref}),
+        })
+        form.set_data(b"q 612 0 0 792 0 0 cm /Im1 Do Q\nq BT 3 Tr /F1 12 Tf 72 700 Td (OCR) Tj ET Q\n")
+        p2[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/XObject"): DictionaryObject({NameObject("/Fm1"): writer._add_object(form)}),
+        })
+        s2 = DecodedStreamObject()
+        s2.set_data(b"q /Fm1 Do Q\n")
+        p2[NameObject("/Contents")] = writer._add_object(s2)
+
+        pdf_path = os.path.join(self.tmp, "precheck_fallthrough.pdf")
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        orig_cs = ContentStream
+        cs_calls = 0
+
+        def tracked_cs(*args, **kwargs):
+            nonlocal cs_calls
+            cs_calls += 1
+            return orig_cs(*args, **kwargs)
+
+        inspector = S._ReplaceableOcrInspector(pdf_path)
+        with mock.patch("pypdf.generic.ContentStream", side_effect=tracked_cs):
+            self.assertFalse(inspector.is_replaceable(1))
+            self.assertEqual(cs_calls, 1)
+            self.assertTrue(inspector.is_replaceable(2))
+            self.assertEqual(cs_calls, 3)  # outer page stream + Form XObject stream
+
 
 class DetectRotationTests(unittest.TestCase):
     """Unit tests for detect_rotation early-exit strict majority voting (no external OCR binaries needed)."""
