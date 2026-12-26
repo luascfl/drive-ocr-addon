@@ -26,7 +26,7 @@ live only in memory (a restart loses them) and expire after 1 hour.
 Environment: OCR_TOKEN (required, /process only), OCR_ALLOWED_AUD (required, the add-on's client ID; several separated by
 comma), OCR_HOST (127.0.0.1; the HTTPS proxy sits in front), OCR_PORT (8080), OCR_MAX_MB (50), OCR_MAX_PAGES (100),
 OCR_MAX_PAGE_PT (2400), OCR_MAX_PIXELS (40000000), OCR_CMD_TIMEOUT (120), OCR_DPI (300), OCR_BATCH_SIZE (8),
-OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
+OCR_PARALLEL_BATCHES (auto, 1 on 1-core, up to 4), OCR_GUTTER_BATCH_SIZE (16), OCR_THRESHOLDING_METHOD (2), OCR_QUEUE_MAX (5), OCR_USER_ACTIVE_MAX (2), OCR_USER_DAILY_MAX (30), OCR_TOKENINFO_URL.
 """
 import collections
 import concurrent.futures
@@ -62,6 +62,24 @@ MAX_PIXELS = int(os.environ.get("OCR_MAX_PIXELS", "40000000"))  # max rendered p
 CMD_TIMEOUT = float(os.environ.get("OCR_CMD_TIMEOUT", "120"))  # default timeout in seconds for external CLI tools
 DPI = int(os.environ.get("OCR_DPI", "300"))
 OCR_BATCH_SIZE = max(1, int(os.environ.get("OCR_BATCH_SIZE", "8")))  # pages per pdftoppm/tesseract chunk
+OCR_PARALLEL_BATCHES_MIN = 1
+OCR_PARALLEL_BATCHES_MAX = 4
+
+
+def _parse_ocr_parallel_batches(raw, cpu_count=None):
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    cap = min(OCR_PARALLEL_BATCHES_MAX, cpus)
+    default = cap
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = default
+    return max(OCR_PARALLEL_BATCHES_MIN, min(cap, n))
+
+
+OCR_PARALLEL_BATCHES = _parse_ocr_parallel_batches(os.environ.get("OCR_PARALLEL_BATCHES"))
 GUTTER_BATCH_SIZE = max(1, int(os.environ.get("OCR_GUTTER_BATCH_SIZE", "16")))  # landscape pages per 60 DPI gutter chunk
 THRESHOLDING_METHOD = os.environ.get("OCR_THRESHOLDING_METHOD", "2").strip()  # 0=Otsu, 1=LeptonicaOtsu, 2=Sauvola
 QUEUE_MAX = int(os.environ.get("OCR_QUEUE_MAX", "5"))
@@ -946,6 +964,10 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
 def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, env, prefix, on_progress=None, done_offset=0, total_pages=0):
     """Renders and runs Tesseract on page_nums in batches of up to OCR_BATCH_SIZE pages.
 
+    When OCR_PARALLEL_BATCHES > 1 and more than one batch is scheduled, independent batches run
+    concurrently in a bounded ThreadPoolExecutor while preserving deterministic output order,
+    thread-safe monotonic progress updates, and guaranteed temporary file cleanup.
+
     Returns (parts, page_map, per_page, done_pages) where page_map maps each 1-based source page
     number to (batch_pdf_path, 1_based_index_inside_batch_pdf).
     """
@@ -954,20 +976,33 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
     done_pages = done_offset
     batch_size = max(1, int(OCR_BATCH_SIZE))
     sorted_pages = sorted(page_nums)
-    for idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size)):
-        batch_pages = sorted_pages[batch_start:batch_start + batch_size]
+    batches = [
+        (idx, sorted_pages[batch_start:batch_start + batch_size])
+        for idx, batch_start in enumerate(range(0, len(sorted_pages), batch_size))
+    ]
+    if not batches:
+        return parts, page_map, per_page, done_pages
+
+    def _run_batch(idx, batch_pages, stop_event=None):
+        if stop_event is not None and stop_event.is_set():
+            return None
         list_path = os.path.join(work, f"{prefix}{idx:04d}.txt")
         out_base = os.path.join(work, f"{prefix}{idx:04d}")
+        batch_pgm_prefix = f"{prefix}p{idx:04d}_"
         pgms = {}
         pgm_paths = []
         try:
             t0 = time.time()
             for sub_idx, (start, end) in enumerate(_contiguous_chunks(batch_pages, batch_size)):
-                rc, sub_pgms = _render_pgms(src, work, f"{prefix}p{idx:04d}_{sub_idx:04d}", dpi, start, end)
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                rc, sub_pgms = _render_pgms(src, work, f"{batch_pgm_prefix}{sub_idx:04d}", dpi, start, end)
                 pgm_paths.extend(sub_pgms.values())
                 pgms.update(sub_pgms)
                 if rc != 0 or any(n not in sub_pgms for n in range(start, end + 1)):
                     raise RuntimeError("pdftoppm failed")
+            if stop_event is not None and stop_event.is_set():
+                return None
             with open(list_path, "w") as f:
                 for n in batch_pages:
                     f.write(pgms[n] + "\n")
@@ -978,13 +1013,8 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
             if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
                 raise RuntimeError("tesseract failed")
             batch_pdf = out_base + ".pdf"
-            parts.append(batch_pdf)
-            for offset, n in enumerate(batch_pages, 1):
-                page_map[n] = (batch_pdf, offset)
-            per_page.append({"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)})
-            done_pages += len(batch_pages)
-            if on_progress:
-                on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+            timing = {"render_s": round(t1 - t0, 2), "ocr_s": round(time.time() - t1, 2)}
+            return batch_pdf, timing
         finally:
             for p in pgm_paths:
                 try:
@@ -992,9 +1022,75 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
                 except FileNotFoundError:
                     pass
             try:
+                for name in os.listdir(work):
+                    if name.startswith(batch_pgm_prefix) and name.endswith(".pgm"):
+                        try:
+                            os.remove(os.path.join(work, name))
+                        except FileNotFoundError:
+                            pass
+            except OSError:
+                pass
+            try:
                 os.remove(list_path)
             except FileNotFoundError:
                 pass
+
+    parallel_batches = max(1, int(OCR_PARALLEL_BATCHES))
+    if parallel_batches == 1 or len(batches) <= 1:
+        for idx, batch_pages in batches:
+            batch_pdf, timing = _run_batch(idx, batch_pages)
+            parts.append(batch_pdf)
+            for offset, n in enumerate(batch_pages, 1):
+                page_map[n] = (batch_pdf, offset)
+            per_page.append(timing)
+            done_pages += len(batch_pages)
+            if on_progress:
+                on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+        return parts, page_map, per_page, done_pages
+
+    max_workers = min(parallel_batches, len(batches))
+    results = [None] * len(batches)
+    stop_event = threading.Event()
+    first_exc = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_batch = {
+            pool.submit(_run_batch, idx, batch_pages, stop_event): (idx, batch_pages)
+            for idx, batch_pages in batches
+        }
+        try:
+            for fut in concurrent.futures.as_completed(future_to_batch):
+                if fut.cancelled():
+                    continue
+                idx, batch_pages = future_to_batch[fut]
+                try:
+                    res = fut.result()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                        stop_event.set()
+                        for pending in future_to_batch:
+                            pending.cancel()
+                    continue
+                if res is None:
+                    continue
+                batch_pdf, timing = res
+                results[idx] = (batch_pages, batch_pdf, timing)
+                done_pages += len(batch_pages)
+                if on_progress and first_exc is None:
+                    on_progress(stage="ocr", pages_done=done_pages, pages_total=total_pages)
+        finally:
+            if first_exc is not None:
+                stop_event.set()
+                for pending in future_to_batch:
+                    pending.cancel()
+    if first_exc is not None:
+        raise first_exc
+
+    for batch_pages, batch_pdf, timing in results:
+        parts.append(batch_pdf)
+        for offset, n in enumerate(batch_pages, 1):
+            page_map[n] = (batch_pdf, offset)
+        per_page.append(timing)
     return parts, page_map, per_page, done_pages
 
 
