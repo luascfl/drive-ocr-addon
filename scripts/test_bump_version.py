@@ -16,6 +16,7 @@ from scripts import bump_version as bv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "bump-version.yml"
+RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 DEPLOY_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "deploy.yml"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 LINT_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "lint.yml"
@@ -163,9 +164,9 @@ class _WorkflowFixture(NamedTuple):
 
 
 def _extract_bump_run_script(workflow: str) -> str:
-    bump_match = re.search(r"^  bump:\n([\s\S]*?)^  deploy:\n", workflow, re.MULTILINE)
+    bump_match = re.search(r"^  bump:\n([\s\S]*?)^  publish-release:\n", workflow, re.MULTILINE)
     if not bump_match:
-        raise AssertionError("Expected bump job before deploy job in bump-version.yml")
+        raise AssertionError("Expected bump job before publish-release job in bump-version.yml")
     run_match = re.search(
         r"^        run:\s*\|\n((?:          [^\n]*\n|\n)+)",
         bump_match.group(1),
@@ -173,6 +174,27 @@ def _extract_bump_run_script(workflow: str) -> str:
     )
     if not run_match:
         raise AssertionError("Expected multiline run: | block in bump job")
+    return re.sub(r"^          ", "", run_match.group(1), flags=re.MULTILINE)
+
+
+def _extract_release_publish_script(workflow: str) -> str:
+    publish_match = re.search(r"^  publish:\n([\s\S]*)$", workflow, re.MULTILINE)
+    if not publish_match:
+        raise AssertionError("Expected publish job in release.yml")
+    step_match = re.search(
+        r"^      - name: Tag and publish GitHub Release\n([\s\S]*)$",
+        publish_match.group(1),
+        re.MULTILINE,
+    )
+    if not step_match:
+        raise AssertionError("Expected 'Tag and publish GitHub Release' step in release.yml")
+    run_match = re.search(
+        r"^        run:\s*\|\n((?:          [^\n]*\n|\n)+)",
+        step_match.group(1),
+        re.MULTILINE,
+    )
+    if not run_match:
+        raise AssertionError("Expected multiline run: | block in release publish step")
     return re.sub(r"^          ", "", run_match.group(1), flags=re.MULTILINE)
 
 
@@ -290,12 +312,16 @@ def _bare_git(bare_dir: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _write_git_shim(shim_dir: Path, body: str) -> Path:
+def _write_executable_shim(shim_dir: Path, name: str, body: str) -> Path:
     shim_dir.mkdir(parents=True, exist_ok=True)
-    shim_path = shim_dir / "git"
+    shim_path = shim_dir / name
     shim_path.write_text(body, encoding="utf-8")
     shim_path.chmod(shim_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return shim_path
+
+
+def _write_git_shim(shim_dir: Path, body: str) -> Path:
+    return _write_executable_shim(shim_dir, "git", body)
 
 
 class BumpVersionWorkflowTest(unittest.TestCase):
@@ -305,6 +331,8 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         before_jobs = workflow.split("jobs:", 1)[0]
         self.assertRegex(before_jobs, r"(?m)^permissions:\n  contents: read$")
         self.assertNotRegex(before_jobs, r"contents:\s*write")
+        self.assertNotRegex(before_jobs, r"id-token:\s*write")
+        self.assertNotRegex(before_jobs, r"attestations:\s*write")
         self.assertRegex(
             before_jobs,
             r"(?m)^concurrency:\n  group: bump-version-main\n  cancel-in-progress: false$",
@@ -325,13 +353,15 @@ class BumpVersionWorkflowTest(unittest.TestCase):
 
         verify_match = re.search(r"^  verify:\n([\s\S]*?)^  lint:\n", workflow, re.MULTILINE)
         lint_match = re.search(r"^  lint:\n([\s\S]*?)^  bump:\n", workflow, re.MULTILINE)
-        bump_match = re.search(r"^  bump:\n([\s\S]*?)^  deploy:\n", workflow, re.MULTILINE)
+        bump_match = re.search(r"^  bump:\n([\s\S]*?)^  publish-release:\n", workflow, re.MULTILINE)
+        release_match = re.search(r"^  publish-release:\n([\s\S]*?)^  deploy:\n", workflow, re.MULTILINE)
         deploy_match = re.search(r"^  deploy:\n([\s\S]*)$", workflow, re.MULTILINE)
         self.assertIsNotNone(verify_match)
         self.assertIsNotNone(lint_match)
         self.assertIsNotNone(bump_match)
+        self.assertIsNotNone(release_match)
         self.assertIsNotNone(deploy_match)
-        assert verify_match and lint_match and bump_match and deploy_match
+        assert verify_match and lint_match and bump_match and release_match and deploy_match
 
         skip_guard = r"if: \"!startsWith\(github\.event\.head_commit\.message, 'chore: bump version'\)\""
         self.assertRegex(verify_match.group(1), skip_guard)
@@ -339,13 +369,17 @@ class BumpVersionWorkflowTest(unittest.TestCase):
 
         bump_block = bump_match.group(1)
         self.assertRegex(bump_block, r"(?m)^    needs: \[verify, lint\]$")
-        self.assertRegex(bump_block, r"(?m)^    permissions:\n      contents: write$")
+        self.assertRegex(bump_block, r"(?m)^    permissions:\n      contents: write\n(?!      )")
+        self.assertNotRegex(bump_block, r"id-token:\s*write")
+        self.assertNotRegex(bump_block, r"attestations:\s*write")
         self.assertRegex(bump_block, skip_guard)
         self.assertRegex(
             bump_block,
             r"(?m)^    outputs:\n"
+            r"      version: \$\{\{ steps\.commit\.outputs\.version \}\}\n"
             r"      target_sha: \$\{\{ steps\.commit\.outputs\.target_sha \}\}\n"
-            r"      verified: \$\{\{ steps\.commit\.outputs\.verified \}\}$",
+            r"      verified: \$\{\{ steps\.commit\.outputs\.verified \}\}\n"
+            r"      should_release: \$\{\{ steps\.commit\.outputs\.should_release \}\}$",
         )
         self.assertRegex(bump_block, r"(?m)^\s+fetch-depth: 0$")
         self.assertRegex(bump_block, r"(?m)^        id: commit$")
@@ -357,6 +391,25 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             r"          VERIFIED_SHA: \$\{\{ github\.sha \}\}$",
         )
 
+        release_block = release_match.group(1)
+        self.assertRegex(release_block, r"(?m)^    needs: bump$")
+        self.assertRegex(
+            release_block,
+            r"(?m)^    if: needs\.bump\.outputs\.should_release == 'true' && needs\.bump\.outputs\.version != '' && needs\.bump\.outputs\.target_sha != ''$",
+        )
+        self.assertRegex(
+            release_block,
+            r"(?m)^    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n(?!      )",
+        )
+        self.assertRegex(release_block, r"(?m)^    uses: \./\.github/workflows/release\.yml$")
+        self.assertRegex(release_block, r"(?m)^\s+version: \$\{\{ needs\.bump\.outputs\.version \}\}$")
+        self.assertRegex(release_block, r"(?m)^\s+target_sha: \$\{\{ needs\.bump\.outputs\.target_sha \}\}$")
+        self.assertRegex(
+            release_block,
+            r"(?m)^\s+verified: \$\{\{ needs\.bump\.outputs\.verified == 'true' \}\}$",
+        )
+        self.assertNotRegex(release_block, r"(?m)^\s+verified:\s*true$")
+
         deploy_block = deploy_match.group(1)
         self.assertRegex(deploy_block, r"(?m)^    needs: bump$")
         self.assertRegex(deploy_block, r"(?m)^\s+ref: \$\{\{ needs\.bump\.outputs\.target_sha \}\}$")
@@ -366,11 +419,12 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         )
         self.assertNotRegex(deploy_block, r"(?m)^\s+verified:\s*true$")
 
-        # No run: block interpolates ${{ github.event.* }} directly
+        # No run: block interpolates ${{ github.event.* }} or ${{ needs.* }} directly
         run_blocks = re.findall(r"^        run:[^\n]*(?:\n          [^\n]*|\n)*", workflow, re.MULTILINE)
         self.assertGreater(len(run_blocks), 0)
         for block in run_blocks:
             self.assertNotRegex(block, r"\$\{\{\s*github\.event\.")
+            self.assertNotRegex(block, r"\$\{\{\s*needs\.")
 
         bump_script = _extract_bump_run_script(workflow)
         syntax = subprocess.run(
@@ -399,10 +453,13 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         self.assertIn("git add VERSION server/ocr_server.py addon/Code.gs CHANGELOG.md", bump_script)
         self.assertIn('git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"', bump_script)
         self.assertIn("if git push origin HEAD:main; then", bump_script)
-        self.assertIn('echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"', bump_script)
-        self.assertIn('echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"', bump_script)
+        self.assertIn('git ls-remote --tags origin "refs/tags/v${VERSION}"', bump_script)
+        self.assertIn('echo "version=${VERSION}"', bump_script)
+        self.assertIn('echo "target_sha=${TARGET_SHA}"', bump_script)
+        self.assertIn('echo "verified=${VERIFIED}"', bump_script)
+        self.assertIn('echo "should_release=${SHOULD_RELEASE}"', bump_script)
         self.assertIn('sleep "$RETRY_DELAY_SECONDS"', bump_script)
-        self.assertRegex(bump_script, r"exit 1\s*$")
+        self.assertRegex(bump_script, r'if \[ "\$DONE" != "true" \]; then[\s\S]*?exit 1\nfi')
 
         # Never force-push
         self.assertNotRegex(bump_script, r"git push[^\n]*(--force|--force-with-lease|\s-f\b|\+HEAD:main)")
@@ -446,8 +503,10 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.1.6")
             self.assertEqual(outputs.get("target_sha"), remote_head)
             self.assertEqual(outputs.get("verified"), "true")
+            self.assertEqual(outputs.get("should_release"), "true")
 
     def test_workflow_emits_verified_true_on_clean_no_bump_exit(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -475,8 +534,44 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             self.assertIn("No version bump needed.", result.stdout)
 
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.2.0")
             self.assertEqual(outputs.get("target_sha"), manual_release_sha)
             self.assertEqual(outputs.get("verified"), "true")
+            self.assertEqual(outputs.get("should_release"), "true")
+
+    def test_workflow_skips_release_when_version_tag_already_exists(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            bv.apply_version_update(fixture.other_dir, "0.1.5", "0.2.0", "2026-12-20", ["Manual release."])
+            _git(fixture.other_dir, "add", ".")
+            _git(fixture.other_dir, "commit", "-m", "release: 0.2.0")
+            _git(fixture.other_dir, "push", "origin", "main")
+            manual_release_sha = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            _git(fixture.other_dir, "tag", "-a", "v0.2.0", manual_release_sha, "-m", "Release v0.2.0")
+            _git(fixture.other_dir, "push", "origin", "refs/tags/v0.2.0")
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.trigger_sha,
+                    "VERIFIED_SHA": manual_release_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected clean skip, stderr: {result.stderr}")
+            self.assertIn("No version bump needed.", result.stdout)
+            self.assertIn("Tag v0.2.0 already exists; skipping release.", result.stdout)
+
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.2.0")
+            self.assertEqual(outputs.get("target_sha"), manual_release_sha)
+            self.assertEqual(outputs.get("verified"), "true")
+            self.assertEqual(outputs.get("should_release"), "false")
 
     def test_workflow_syncs_concurrent_non_runtime_merge(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -512,8 +607,10 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                 "chore: bump version to 0.1.6 [skip ci]",
             )
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.1.6")
             self.assertEqual(outputs.get("target_sha"), remote_head)
             self.assertEqual(outputs.get("verified"), "false")
+            self.assertEqual(outputs.get("should_release"), "true")
 
     def test_workflow_skips_when_concurrent_merge_already_bumped_version(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -543,8 +640,10 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             head_after = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(head_after, head_before)
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.1.6")
             self.assertEqual(outputs.get("target_sha"), head_before)
             self.assertEqual(outputs.get("verified"), "false")
+            self.assertEqual(outputs.get("should_release"), "true")
 
     def test_workflow_retries_transient_non_fast_forward_push_rejection(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -592,8 +691,10 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:RACE.md"), "race commit")
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.1.6")
             self.assertEqual(outputs.get("target_sha"), remote_head)
             self.assertEqual(outputs.get("verified"), "false")
+            self.assertEqual(outputs.get("should_release"), "true")
 
     def test_workflow_dispatch_bumps_after_concurrent_merge(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -622,8 +723,10 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.7")
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("version"), "0.1.7")
             self.assertEqual(outputs.get("target_sha"), remote_head)
             self.assertEqual(outputs.get("verified"), "false")
+            self.assertEqual(outputs.get("should_release"), "true")
 
     def test_workflow_fails_clearly_when_push_retries_exhausted(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -663,8 +766,178 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             self.assertIn("Failed to push bumped version after 5 attempts.", result.stderr)
             self.assertEqual(_bare_git(fixture.bare_dir, "rev-parse", "main"), head_before)
             outputs = _read_github_outputs(fixture.github_output)
+            self.assertNotIn("version", outputs)
             self.assertNotIn("target_sha", outputs)
             self.assertNotIn("verified", outputs)
+            self.assertNotIn("should_release", outputs)
+
+    def test_release_workflow_guardrails_and_reusable_contract(self) -> None:
+        release_wf = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        before_jobs = release_wf.split("jobs:", 1)[0]
+        self.assertRegex(before_jobs, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotRegex(before_jobs, r"contents:\s*write")
+        self.assertNotRegex(before_jobs, r"id-token:\s*write")
+        self.assertNotRegex(before_jobs, r"attestations:\s*write")
+        self.assertRegex(before_jobs, r"(?m)^  push:\n    tags:\n      - 'v\*\.\*\.\*'$")
+        self.assertRegex(before_jobs, r"(?m)^  workflow_call:\n    inputs:$")
+        self.assertRegex(before_jobs, r"(?m)^      version:$")
+        self.assertRegex(before_jobs, r"(?m)^      target_sha:$")
+        self.assertRegex(before_jobs, r"(?m)^      verified:$")
+        self.assertRegex(before_jobs, r"(?m)^concurrency:\n  group: release-[^\n]+\n  cancel-in-progress: false$")
+
+        self.assertRegex(
+            release_wf,
+            r"(?m)^  ci:\n"
+            r"    if: \$\{\{ inputs\.verified != true \}\}\n"
+            r"    uses: \./\.github/workflows/ci\.yml\n"
+            r"    with:\n"
+            r"      ref: \$\{\{ inputs\.target_sha \|\| github\.sha \}\}$",
+        )
+        self.assertRegex(
+            release_wf,
+            r"(?m)^  lint:\n"
+            r"    if: \$\{\{ inputs\.verified != true \}\}\n"
+            r"    uses: \./\.github/workflows/lint\.yml\n"
+            r"    with:\n"
+            r"      ref: \$\{\{ inputs\.target_sha \|\| github\.sha \}\}$",
+        )
+
+        publish_match = re.search(r"^  publish:\n([\s\S]*)$", release_wf, re.MULTILINE)
+        self.assertIsNotNone(publish_match)
+        assert publish_match
+        publish_block = publish_match.group(1)
+        self.assertRegex(publish_block, r"(?m)^    needs: \[verify, ci, lint\]$")
+        self.assertRegex(
+            publish_block,
+            r"(?m)^    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n(?!      )",
+        )
+        self.assertRegex(publish_block, r"uses: actions/attest-build-provenance@[0-9a-f]{40}")
+
+        checkout_with_ref = re.findall(
+            r"uses: actions/checkout@[0-9a-f]{40}[^\n]*\n"
+            r"        with:\n"
+            r"          ref: \$\{\{ inputs\.target_sha \|\| github\.sha \}\}",
+            release_wf,
+        )
+        self.assertEqual(len(re.findall(r"uses: actions/checkout@", release_wf)), 2)
+        self.assertEqual(len(checkout_with_ref), 2)
+
+        # Every external GitHub Action in release.yml is pinned to a 40-char commit SHA
+        for action_ref in re.findall(r"^\s*-?\s*uses:\s*([^\s.][^\s]*)", release_wf, re.MULTILINE):
+            self.assertRegex(action_ref, r"@[0-9a-f]{40}$")
+
+        # No run: block interpolates ${{ github.event.* }}, ${{ needs.* }}, or ${{ inputs.* }} directly
+        run_blocks = re.findall(r"^        run:[^\n]*(?:\n          [^\n]*|\n)*", release_wf, re.MULTILINE)
+        self.assertGreater(len(run_blocks), 0)
+        for block in run_blocks:
+            self.assertNotRegex(block, r"\$\{\{\s*github\.event\.")
+            self.assertNotRegex(block, r"\$\{\{\s*needs\.")
+            self.assertNotRegex(block, r"\$\{\{\s*inputs\.")
+
+        publish_script = _extract_release_publish_script(release_wf)
+        syntax = subprocess.run(
+            ["bash", "-n"],
+            input=publish_script,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(syntax.returncode, 0, f"release publish script failed bash -n: {syntax.stderr}")
+
+    def test_release_publish_script_creates_annotated_tag_and_release_when_missing(self) -> None:
+        publish_script = _extract_release_publish_script(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = _setup_workflow_fixture(root)
+            dist_dir = fixture.work_dir / "dist"
+            dist_dir.mkdir()
+            (dist_dir / "ocr_server.py").write_text("# server\n", encoding="utf-8")
+            (dist_dir / "SHA256SUMS").write_text("deadbeef  ocr_server.py\n", encoding="utf-8")
+
+            gh_log = root / "gh.log"
+            shim_dir = root / "bin"
+            _write_executable_shim(
+                shim_dir,
+                "gh",
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{gh_log}"\n'
+                'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+            )
+
+            result = _run_bump_script(
+                publish_script,
+                fixture.work_dir,
+                env_overrides={
+                    "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                    "GH_TOKEN": "test-token",
+                    "RELEASE_TAG": "v0.1.5",
+                    "TARGET_SHA": fixture.trigger_sha,
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected publish success, stderr: {result.stderr}")
+            self.assertEqual(_bare_git(fixture.bare_dir, "cat-file", "-t", "refs/tags/v0.1.5"), "tag")
+            self.assertEqual(_bare_git(fixture.bare_dir, "rev-list", "-n", "1", "refs/tags/v0.1.5"), fixture.trigger_sha)
+            self.assertEqual(
+                _bare_git(fixture.bare_dir, "tag", "-l", "--format=%(contents:subject)", "v0.1.5"),
+                "Release v0.1.5",
+            )
+            gh_calls = gh_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                gh_calls,
+                [
+                    "release view v0.1.5",
+                    f"release create v0.1.5 dist/ocr_server.py dist/SHA256SUMS --target {fixture.trigger_sha} --title v0.1.5 --generate-notes",
+                ],
+            )
+
+    def test_release_publish_script_is_idempotent_when_tag_and_release_exist(self) -> None:
+        publish_script = _extract_release_publish_script(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = _setup_workflow_fixture(root)
+            _git(fixture.other_dir, "tag", "-a", "v0.1.5", fixture.trigger_sha, "-m", "Existing tag")
+            _git(fixture.other_dir, "push", "origin", "refs/tags/v0.1.5")
+            existing_tag_oid = _bare_git(fixture.bare_dir, "rev-parse", "refs/tags/v0.1.5")
+
+            dist_dir = fixture.work_dir / "dist"
+            dist_dir.mkdir()
+            (dist_dir / "ocr_server.py").write_text("# server\n", encoding="utf-8")
+            (dist_dir / "SHA256SUMS").write_text("deadbeef  ocr_server.py\n", encoding="utf-8")
+
+            gh_log = root / "gh.log"
+            shim_dir = root / "bin"
+            _write_executable_shim(
+                shim_dir,
+                "gh",
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{gh_log}"\n'
+                "exit 0\n",
+            )
+
+            result = _run_bump_script(
+                publish_script,
+                fixture.work_dir,
+                env_overrides={
+                    "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                    "GH_TOKEN": "test-token",
+                    "RELEASE_TAG": "v0.1.5",
+                    "TARGET_SHA": fixture.trigger_sha,
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected idempotent publish success, stderr: {result.stderr}")
+            self.assertEqual(_bare_git(fixture.bare_dir, "rev-parse", "refs/tags/v0.1.5"), existing_tag_oid)
+            gh_calls = gh_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                gh_calls,
+                [
+                    "release view v0.1.5",
+                    "release upload v0.1.5 dist/ocr_server.py dist/SHA256SUMS --clobber",
+                ],
+            )
 
     def test_deploy_ci_and_lint_workflows_forward_ref(self) -> None:
         deploy_wf = DEPLOY_WORKFLOW_PATH.read_text(encoding="utf-8")

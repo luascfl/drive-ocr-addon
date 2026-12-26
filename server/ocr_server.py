@@ -51,7 +51,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-VERSION = "0.1.31"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
+VERSION = "0.1.33"  # keep equal to the VERSION file at the repository root (a test checks it); the server is deployed as one file
 TOKEN = os.environ.get("OCR_TOKEN", "")
 PORT = int(os.environ.get("OCR_PORT", "8080"))
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
@@ -99,6 +99,7 @@ OCR_WORKERS = _parse_ocr_workers(os.environ.get("OCR_WORKERS", "2"))
 TEXT_MIN_CHARS = int(os.environ.get("OCR_TEXT_MIN_CHARS", "25"))  # a page with this much extractable text already counts as searchable
 OSD_MIN_CONF = float(os.environ.get("OCR_OSD_MIN_CONF", "3"))  # Tesseract orientation confidence needed for a page to vote
 SPREAD_MIN_ASPECT = float(os.environ.get("OCR_SPREAD_MIN_ASPECT", "1.2"))  # width/height from which a page may be a two-page spread
+PROBE_INSPECT_MAX = 9  # max pages inspected during probe selection (3 initial samples + up to 6 fallback pages)
 DRIVE_API = os.environ.get("OCR_DRIVE_API", "https://www.googleapis.com/drive/v3")
 DRIVE_UPLOAD = os.environ.get("OCR_DRIVE_UPLOAD", "https://www.googleapis.com/upload/drive/v3")
 CHUNK_SIZE = 65536
@@ -485,7 +486,7 @@ def _claim_form_xobject(xobj, visited):
     return True
 
 
-def _analyze_content_stream(stream_obj, resources, pdf, visited):
+def _analyze_content_stream(stream_obj, resources, pdf, visited, require_invis=False):
     """Returns (has_img, has_vis_text, has_invis_text) for a page or Form XObject stream."""
     from pypdf.generic import ContentStream
 
@@ -496,6 +497,18 @@ def _analyze_content_stream(stream_obj, resources, pdf, visited):
         return has_img, has_vis_text, has_invis_text
     res = _deref(resources) if resources is not None else {}
     xobjs = _get_resource_xobjects(res)
+    if require_invis and hasattr(stream_obj, "get_data"):
+        has_form_xobj = False
+        if xobjs is not None:
+            for xobj_ref in xobjs.values():
+                xobj = _deref(xobj_ref)
+                if hasattr(xobj, "get") and xobj.get("/Subtype") == "/Form":
+                    has_form_xobj = True
+                    break
+        if not has_form_xobj:
+            raw = stream_obj.get_data()
+            if isinstance(raw, (bytes, bytearray)) and b"Tr" not in raw:
+                return False, False, False
     cs = ContentStream(stream_obj, pdf)
     for operands, op, tr in _iter_ops_with_text_mode(cs.operations):
         if op in _TEXT_SHOW_OPS:
@@ -532,7 +545,7 @@ def _is_page_replaceable_ocr(reader, page_num):
     if contents is None:
         return False
     res = page.get("/Resources")
-    has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set())
+    has_img, has_vis, has_invis = _analyze_content_stream(contents, res, reader, set(), require_invis=True)
     return has_img and has_invis and not has_vis
 
 
@@ -1230,14 +1243,18 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 for n in initial_probe:
                     if inspector.is_replaceable(n):
                         probe.append(n)
-                if len(probe) < 3:
+                inspected = len(initial_probe)
+                if len(probe) < 3 and inspected < PROBE_INSPECT_MAX:
                     for n in probe_pool:
                         if n in initial_set:
                             continue
+                        inspected += 1
                         if inspector.is_replaceable(n):
                             probe.append(n)
                             if len(probe) == 3:
                                 break
+                        if inspected >= PROBE_INSPECT_MAX:
+                            break
                 probe.sort()
             if probe:
                 if on_progress:

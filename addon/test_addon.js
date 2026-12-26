@@ -26,6 +26,8 @@ function createHarness(options) {
     propGetKeys: [],
     propSets: 0,
     propSetKeys: [],
+    cacheGets: 0,
+    cacheGetKeys: [],
   };
   let nowMs = opts.nowMs || 1700000000000;
   let jobCounter = 0;
@@ -243,7 +245,11 @@ function createHarness(options) {
   const CacheService = {
     getScriptCache() {
       return {
-        get(k) { return scriptCache.has(k) ? scriptCache.get(k) : null; },
+        get(k) {
+          stats.cacheGets++;
+          stats.cacheGetKeys.push(k);
+          return scriptCache.has(k) ? scriptCache.get(k) : null;
+        },
         put(k, v) { scriptCache.set(k, String(v)); },
         remove(k) {
           if (opts.cacheRemoveThrows) throw new Error('cache unavailable');
@@ -900,6 +906,7 @@ test('Canary HTML strings are single-escaped across all TextParagraph and Decora
     action: 'replace',
     t: h.ctx.Date.now(),
   });
+  h.ctx.resetStorageCaches_();
   h.ctx.onDriveItemsSelected({
     drive: {
       selectedItems: [
@@ -2000,6 +2007,7 @@ test('Duplicate flatten is blocked while active, syncs before flatten, and unloc
 
   // Pending permission queue for flatten must also skip a file that already has an active flatten job
   h.propsStore.OCR_PENDING = JSON.stringify({ ids: ['f_flat'], action: 'flatten', lang: 'por+eng', t: h.ctx.Date.now() });
+  h.ctx.resetStorageCaches_();
   h.fetchCalls.length = 0;
   const contRes = h.ctx.onOcrContinue({ drive: { selectedItems: sel } });
   const contBatchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
@@ -4215,6 +4223,7 @@ test('buildDriveCard_ with cold health cache and failing /health sends exactly 1
 
   // Second render after server recovers -> 1 more GET /health (2 total), caches healthy response, reflects max_active_jobs=5 (no concurrency notice for 3 items)
   healthShouldFail = false;
+  ctx.resetStorageCaches_();
   const card2 = ctx.buildDriveCard_(items);
   assert.equal(healthCalls, 2);
   assert.equal(scriptCache.has(ctx.HEALTH_CACHE_KEY), true);
@@ -5463,11 +5472,13 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
   assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'revert']]);
 
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   h.ctx.onOcrFlatten({ drive: { selectedItems: scOk } });
   assert.deepEqual(submitted.map((x) => [x.fileId, x.action]), [['pdf_ok', 'flatten']]);
 
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   // Shortcut whose target returns 404 queues targetId as recovery and requests scope for pdf_denied.
   const scDenied = [{ id: 'sc_denied', title: 'Denied.pdf', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
   const deniedRes = h.ctx.onOcrStart({ drive: { selectedItems: scDenied } });
@@ -5478,6 +5489,7 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
 
   // Non-PDF shortcut is classified as not_pdf and skipped.
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   const scDoc = [{ id: 'sc_doc', title: 'DocShortcut', mimeType: 'application/vnd.google-apps.shortcut', addonHasFileScopePermission: true }];
   const docRes = h.ctx.onOcrStart({ drive: { selectedItems: scDoc } });
@@ -5486,6 +5498,7 @@ test('Shortcut actions resolve target PDF for replace, revert, flatten, inaccess
 
   // Selecting both the real PDF and a shortcut to the same PDF deduplicates to 1 job for pdf_ok.
   delete h.propsStore.OCR_JOBS;
+  h.ctx.resetStorageCaches_();
   submitted = [];
   const both = [
     { id: 'pdf_ok', title: 'OkReal.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
@@ -6486,6 +6499,133 @@ test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLan
   assert.equal(countUiLangGets(hReset), 2);
 });
 
+test('isOurResultMeta_ validates OCR ownership metadata across match, mismatch, missing fields, and null input', () => {
+  const { ctx } = createHarness();
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    true
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_edited',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrMd5: 'md5_match' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: 'md5_match',
+      appProperties: { ocrPrevRev: 'rev_1' },
+    }),
+    false
+  );
+  assert.equal(
+    ctx.isOurResultMeta_({
+      md5Checksum: '',
+      appProperties: { ocrPrevRev: 'rev_1', ocrMd5: '' },
+    }),
+    false
+  );
+  assert.equal(ctx.isOurResultMeta_({ md5Checksum: 'md5_match' }), false);
+  assert.equal(ctx.isOurResultMeta_({}), false);
+  assert.equal(ctx.isOurResultMeta_(null), false);
+  assert.equal(ctx.isOurResultMeta_(undefined), false);
+});
+
+test('resolveOurResults_ handles dual prefetch precedence, shouldFetch=false, startedIds, syncUnreachable, and sparse items', () => {
+  const fetchedIds = [];
+  const { ctx, stats } = createHarness({
+    forbidSerialDriveGet: true,
+    onDriveFetch(req) {
+      const m = req.url.match(/\/drive\/v3\/files\/([^?]+)/);
+      const id = m ? decodeURIComponent(m[1]) : '';
+      fetchedIds.push(id);
+      if (id === 'pdf_fetch_true' || id === 'pdf_active_replace') {
+        return [200, { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } }];
+      }
+      return [200, { md5Checksum: 'm0', appProperties: {} }];
+    },
+  });
+
+  const basePrefetch = { pdf_shared: false, pdf_base_only: true };
+  const overridePrefetch = { pdf_shared: true, pdf_override_only: false };
+  const items = [
+    null,
+    undefined,
+    { id: 'pdf_shared', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_started', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_no_perm', mimeType: 'application/pdf', addonHasFileScopePermission: false },
+    { id: 'doc_1', mimeType: 'application/vnd.google-apps.document', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_fetch_true', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_replace', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'pdf_active_revert', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ];
+  const activeFiles = {
+    pdf_active_replace: { replace: true },
+    pdf_active_revert: { revert: true },
+  };
+
+  // 1. shouldFetch: false (flatten) merges prefetched maps in order without calling UrlFetchApp.fetchAll or mutating inputs.
+  const flatRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, null, overridePrefetch],
+    shouldFetch: false,
+  });
+  assert.equal(stats.fetchAllCalls, 0);
+  assert.deepEqual(Object.assign({}, flatRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+  });
+  flatRes.pdf_mutated = true;
+  assert.equal(Object.prototype.hasOwnProperty.call(basePrefetch, 'pdf_mutated'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(overridePrefetch, 'pdf_mutated'), false);
+  assert.equal(basePrefetch.pdf_shared, false);
+
+  // 2. syncUnreachable: false excludes startedIds, active replace, active revert, non-PDF, unpermitted, and prefetched IDs.
+  fetchedIds.length = 0;
+  const normalRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: false,
+  });
+  assert.equal(stats.fetchAllCalls, 1);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true']);
+  assert.deepEqual(Object.assign({}, normalRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+  });
+
+  // 3. syncUnreachable: true fetches active replace alongside eligible PDFs, while still excluding active revert and startedIds.
+  fetchedIds.length = 0;
+  const unreachableRes = ctx.resolveOurResults_(items, activeFiles, {
+    prefetched: [basePrefetch, overridePrefetch],
+    startedIds: { pdf_started: 'replace' },
+    syncUnreachable: true,
+  });
+  assert.equal(stats.fetchAllCalls, 2);
+  assert.deepEqual(fetchedIds, ['pdf_fetch_true', 'pdf_active_replace']);
+  assert.deepEqual(Object.assign({}, unreachableRes), {
+    pdf_shared: true,
+    pdf_base_only: true,
+    pdf_override_only: false,
+    pdf_fetch_true: true,
+    pdf_active_replace: true,
+  });
+});
+
 test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelection in <=2 fetchAll waves for 10 shortcuts', () => {
   function buildShortcutFixture(count) {
     const items = [];
@@ -6807,6 +6947,260 @@ test('buildDriveCard_ and buildStatusCard_ stay free of extra UI language settin
     .flatMap((s) => s.widgets)
     .filter((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
   assert.equal(statusUiInputs.length, 0);
+});
+
+test('Storage helpers memoize per execution with at most 1 read per key in runAction_ and onDriveItemsSelected', () => {
+  function countPropGets(h, key) {
+    return h.stats.propGetKeys.filter((k) => k === key).length;
+  }
+  function countCacheGets(h, key) {
+    return h.stats.cacheGetKeys.filter((k) => k === key).length;
+  }
+
+  // 1. onDriveItemsSelected with an active pending queue reads each storage key at most once
+  const now = 1700000000000;
+  const hSelect = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'por+eng',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_old', fileId: 'f_old', title: 'Old.pdf', action: 'replace', status: 'done', finishedAt: now - 60000 },
+      ]),
+      OCR_PENDING: JSON.stringify({
+        entries: [
+          { id: 'f1', title: 'One.pdf', source: 'selection' },
+          { id: 'f2', title: 'Two.pdf', source: 'selection' },
+        ],
+        action: 'replace',
+        lang: 'por+eng',
+        t: now,
+      }),
+    },
+    driveFiles: {
+      f1: { id: 'f1', name: 'One.pdf', mimeType: 'application/pdf', md5Checksum: 'm1', appProperties: {} },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, { results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hSelect.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  hSelect.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [
+        pdfItem('f1', 'One.pdf', true),
+        pdfItem('f2', 'Two.pdf', false),
+      ],
+    },
+  });
+  assert.ok(countPropGets(hSelect, 'OCR_JOBS') <= 1, 'OCR_JOBS should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_PENDING') <= 1, 'OCR_PENDING should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_LANG') <= 1, 'OCR_LANG should be read at most once in onDriveItemsSelected');
+  assert.ok(countPropGets(hSelect, 'OCR_UI_LANG') <= 1, 'OCR_UI_LANG should be read at most once in onDriveItemsSelected');
+  assert.ok(countCacheGets(hSelect, 'OCR_SERVER_HEALTH') <= 1, 'OCR_SERVER_HEALTH should be read at most once in onDriveItemsSelected');
+  assert.equal(JSON.parse(hSelect.propsStore.OCR_JOBS).length, 2);
+
+  // 2. runAction_ starting 1 permitted PDF + hitting active limit for 1 ungranted PDF -> buildStatusCard_
+  //    Exercises getUserLang_, loadJobs_, appendJobs_ (loadJobs_+saveJobs_), loadJobs_, getMaxActiveJobs_, buildStatusCard_
+  const hRun = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'por+eng',
+      OCR_JOBS: JSON.stringify([
+        { jobId: 'j_act', fileId: 'f_other', title: 'Other.pdf', action: 'replace', startedAt: now - 1000 },
+      ]),
+    },
+    driveFiles: {
+      f_ok: { id: 'f_ok', name: 'Ok.pdf', mimeType: 'application/pdf', md5Checksum: 'm_ok', appProperties: {} },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        return [200, { results: items.map((it) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + it.fileId })) }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { j_act: { status: 'running', action: 'replace' } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hRun.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng'], maxActiveJobs: 2 }));
+  const runRes = hRun.ctx.onOcrStart({
+    drive: {
+      selectedItems: [
+        pdfItem('f_ok', 'Ok.pdf', true),
+        pdfItem('f_need', 'Need.pdf', false),
+      ],
+    },
+  });
+  assert.equal(runRes.navigation.op, 'pushCard');
+  assert.equal(countPropGets(hRun, 'OCR_JOBS'), 1, 'OCR_JOBS must be read exactly once across runAction_');
+  assert.equal(countPropGets(hRun, 'OCR_LANG'), 1, 'OCR_LANG must be read exactly once across runAction_');
+  assert.ok(countPropGets(hRun, 'OCR_PENDING') <= 1, 'OCR_PENDING must be read at most once across runAction_');
+  assert.ok(countPropGets(hRun, 'OCR_UI_LANG') <= 1, 'OCR_UI_LANG must be read at most once across runAction_');
+  assert.equal(countCacheGets(hRun, 'OCR_SERVER_HEALTH'), 1, 'OCR_SERVER_HEALTH must be read exactly once across runAction_');
+  assert.equal(JSON.parse(hRun.propsStore.OCR_JOBS).length, 2);
+});
+
+test('Storage memoization supports write-through, mutation isolation, pending TTL expiration, unsupported_language invalidation, and resetStorageCaches_', () => {
+  function countPropGets(h, key) {
+    return h.stats.propGetKeys.filter((k) => k === key).length;
+  }
+  function countCacheGets(h, key) {
+    return h.stats.cacheGetKeys.filter((k) => k === key).length;
+  }
+
+  // 1. loadJobs_ / saveJobs_: mutation isolation and write-through
+  const hJobs = createHarness({
+    initialProps: {
+      OCR_JOBS: JSON.stringify([{ jobId: 'j1', fileId: 'f1', title: 'A.pdf', action: 'replace' }]),
+    },
+  });
+  const loaded1 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  // Mutate returned record without saving; subsequent loadJobs_() must not observe the mutation
+  loaded1[0].status = 'error';
+  loaded1.push({ jobId: 'unsaved', fileId: 'f2' });
+  const loaded2 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  assert.equal(loaded2.length, 1);
+  assert.equal(loaded2[0].status, undefined);
+  // Write-through updates cache and isolates against post-save mutations
+  const toSave = [{ jobId: 'j2', fileId: 'f2', title: 'B.pdf', action: 'flatten' }];
+  hJobs.ctx.saveJobs_(toSave);
+  toSave[0].title = 'Mutated.pdf';
+  const loaded3 = hJobs.ctx.loadJobs_();
+  assert.equal(countPropGets(hJobs, 'OCR_JOBS'), 1);
+  assert.equal(loaded3.length, 1);
+  assert.equal(loaded3[0].jobId, 'j2');
+  assert.equal(loaded3[0].title, 'B.pdf');
+
+  // 2. getUserLang_ / setUserLang_ / onOcrLangChange write-through with 0 reads on reset re-render
+  const hLang = createHarness({ initialProps: { OCR_LANG: 'fra' } });
+  hLang.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'eng', 'fra'], maxActiveJobs: 2 }));
+  const saveLangRes = hLang.ctx.onOcrLangChange({
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: ['eng', 'fra'] } } } },
+  });
+  assert.ok(saveLangRes.notification);
+  assert.equal(hLang.ctx.getUserLang_(), 'eng+fra');
+  assert.equal(countPropGets(hLang, 'OCR_LANG'), 0);
+  const resetLangRes = hLang.ctx.onOcrLangChange({
+    commonEventObject: { formInputs: { ocr_lang: { stringInputs: { value: [] } } } },
+  });
+  assert.equal(resetLangRes.navigation.op, 'updateCard');
+  assert.equal(hLang.propsStore.OCR_LANG, 'por+eng');
+  assert.equal(hLang.ctx.getUserLang_(), 'por+eng');
+  assert.equal(countPropGets(hLang, 'OCR_LANG'), 0);
+
+  // 3. loadPending_ absent-key caching, write-through, mutation isolation, and TTL expiration on cached hits
+  const now = 1700000000000;
+  const hPend = createHarness({ nowMs: now });
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1, 'absent OCR_PENDING should be read only once');
+
+  hPend.ctx.savePending_([{ id: 'p1', title: 'P1.pdf', source: 'selection' }], 'replace', 'por+eng', 'Notice');
+  const p1 = hPend.ctx.loadPending_();
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+  assert.deepEqual(Array.from(p1.ids), ['p1']);
+  assert.equal(p1.batchNotice, 'Notice');
+  // Mutating returned pending object does not corrupt cached state
+  p1.ids.push('mutated');
+  p1.entries[0].title = 'Mutated';
+  const p2 = hPend.ctx.loadPending_();
+  assert.deepEqual(Array.from(p2.ids), ['p1']);
+  assert.equal(p2.entries[0].title, 'P1.pdf');
+
+  // Advance clock past PENDING_TTL_MS: cached hit must expire and delete OCR_PENDING
+  hPend.advanceTime(hPend.ctx.PENDING_TTL_MS + 1);
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.propsStore.OCR_PENDING, undefined);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+
+  // clearPending_ writes through null so subsequent loadPending_() does not re-read
+  hPend.ctx.savePending_(['p2'], 'flatten', 'eng');
+  assert.deepEqual(Array.from(hPend.ctx.loadPending_().ids), ['p2']);
+  hPend.ctx.clearPending_();
+  assert.equal(hPend.ctx.loadPending_(), null);
+  assert.equal(hPend.propsStore.OCR_PENDING, undefined);
+  assert.equal(countPropGets(hPend, 'OCR_PENDING'), 1);
+
+  // 4. getServerHealth_ memoization, clone isolation, and unsupported_language invalidation (even if ScriptCache.remove throws)
+  let healthCalls = 0;
+  const hHealth = createHarness({
+    cacheRemoveThrows: true,
+    onHealth() {
+      healthCalls++;
+      const payload = healthCalls === 1
+        ? { languages: ['por', 'eng', 'fra'], max_active_jobs: 3 }
+        : { languages: ['por', 'eng'], max_active_jobs: 4 };
+      return {
+        getResponseCode() { return 200; },
+        getContentText() { return JSON.stringify(payload); },
+      };
+    },
+  });
+  const hh1 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 1);
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
+  hh1.languages.push('mutated');
+  hh1.maxActiveJobs = 99;
+  const hh2 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 1);
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 1);
+  assert.deepEqual(Array.from(hh2.languages), ['por', 'eng', 'fra']);
+  assert.equal(hh2.maxActiveJobs, 3);
+
+  // unsupported_language clears serverHealthCache_ even when cache.remove throws
+  const classified = hHealth.ctx.classifySubmissionHttpError_(400, { error_code: 'unsupported_language' });
+  assert.equal(classified.isStaleLanguage, true);
+  // Clear ScriptCache manually here since cacheRemoveThrows prevented ScriptCache deletion in this harness
+  hHealth.scriptCache.delete('OCR_SERVER_HEALTH');
+  const hh3 = hHealth.ctx.getServerHealth_();
+  assert.equal(healthCalls, 2, 'unsupported_language must invalidate in-memory serverHealthCache_');
+  assert.equal(countCacheGets(hHealth, 'OCR_SERVER_HEALTH'), 2);
+  assert.deepEqual(Array.from(hh3.languages), ['por', 'eng']);
+  assert.equal(hh3.maxActiveJobs, 4);
+
+  // 5. resetStorageCaches_() clears all 5 storage caches so direct store mutations are re-read
+  const hReset = createHarness({
+    nowMs: now,
+    initialProps: {
+      OCR_UI_LANG: 'en',
+      OCR_LANG: 'eng',
+      OCR_JOBS: JSON.stringify([{ jobId: 'j0', fileId: 'f0', title: 'Zero.pdf' }]),
+      OCR_PENDING: JSON.stringify({ ids: ['p0'], action: 'replace', lang: 'eng', t: now }),
+    },
+  });
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['eng'], maxActiveJobs: 2 }));
+  assert.equal(hReset.ctx.getUiLang_(), 'en');
+  assert.equal(hReset.ctx.getUserLang_(), 'eng');
+  assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j0');
+  assert.equal(hReset.ctx.loadPending_().ids[0], 'p0');
+  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 2);
+
+  hReset.propsStore.OCR_UI_LANG = 'pt-BR';
+  hReset.propsStore.OCR_LANG = 'por+fra';
+  hReset.propsStore.OCR_JOBS = JSON.stringify([{ jobId: 'j1', fileId: 'f1', title: 'One.pdf' }]);
+  hReset.propsStore.OCR_PENDING = JSON.stringify({ ids: ['p1'], action: 'flatten', lang: 'por', t: now });
+  hReset.scriptCache.set('OCR_SERVER_HEALTH', JSON.stringify({ languages: ['por', 'fra'], maxActiveJobs: 5 }));
+
+  hReset.ctx.resetStorageCaches_();
+  assert.equal(hReset.ctx.getUiLang_(), 'pt-BR');
+  assert.equal(hReset.ctx.getUserLang_(), 'por+fra');
+  assert.equal(hReset.ctx.loadJobs_()[0].jobId, 'j1');
+  assert.equal(hReset.ctx.loadPending_().ids[0], 'p1');
+  assert.equal(hReset.ctx.getServerHealth_().maxActiveJobs, 5);
+  assert.equal(countPropGets(hReset, 'OCR_UI_LANG'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_LANG'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_JOBS'), 2);
+  assert.equal(countPropGets(hReset, 'OCR_PENDING'), 2);
+  assert.equal(countCacheGets(hReset, 'OCR_SERVER_HEALTH'), 2);
 });
 
 test('buildReauthCard_ renders primary FILLED permissions OpenLink above secondary Back to OCR status button in en and pt-BR', () => {
