@@ -85,7 +85,7 @@
 </ul>
 
 <h2>Privacy</h2>
-<p>The content of your documents is not stored. Read the <a href="privacy.html">privacy policy</a>.</p>
+<p>The content of your documents is not stored. Read the <a href="privacy.html" data-doc-link="privacy.html">privacy policy</a>.</p>
 
 <h2>Support and source</h2>
 <p>Questions and problems: <a href="https://github.com/luascfl/drive-ocr-addon/issues">open an issue on GitHub</a>. The server code and its tests are public in the <a href="https://github.com/luascfl/drive-ocr-addon">project repository</a>.</p>
@@ -114,7 +114,7 @@
 </ul>
 
 <h2>Privacidade</h2>
-<p>O conteúdo dos seus documentos não é armazenado. Leia a <a href="privacy.html">política de privacidade</a>.</p>
+<p>O conteúdo dos seus documentos não é armazenado. Leia a <a href="privacy.html?lang=pt-BR" data-doc-link="privacy.html">política de privacidade</a>.</p>
 
 <h2>Suporte e código-fonte</h2>
 <p>Dúvidas e problemas: <a href="https://github.com/luascfl/drive-ocr-addon/issues">abra uma issue no GitHub</a>. O código do servidor e seus testes são públicos no <a href="https://github.com/luascfl/drive-ocr-addon">repositório do projeto</a>.</p>
@@ -130,6 +130,15 @@
   var nav = document.querySelector('.lang-switch');
   var buttons = document.querySelectorAll('[data-lang-btn]');
   var blocks = document.querySelectorAll('[data-lang-block]');
+  var docLinks = document.querySelectorAll('a[data-doc-link]');
+
+  function parseQueryLang(lang) {
+    if (typeof lang !== 'string') return null;
+    var tag = lang.trim().replace(/_/g, '-').toLowerCase();
+    if (tag === 'pt' || tag === 'pt-br') return 'pt-BR';
+    if (tag === 'en' || tag === 'en-us' || tag === 'en-gb') return 'en';
+    return null;
+  }
 
   function normalizeLang(lang) {
     if (typeof lang !== 'string') return 'en';
@@ -148,6 +157,12 @@
     buttons.forEach(function (btn) {
       btn.setAttribute('aria-pressed', String(btn.getAttribute('data-lang-btn') === active));
     });
+    docLinks.forEach(function (link) {
+      var target = link.getAttribute('data-doc-link');
+      if (target) {
+        link.setAttribute('href', active === 'pt-BR' ? target + '?lang=pt-BR' : target);
+      }
+    });
     if (persist) {
       try { window.localStorage.setItem(STORAGE_KEY, active); } catch (e) {}
     }
@@ -163,10 +178,11 @@
   try {
     queryLang = new URLSearchParams(window.location.search).get('lang');
   } catch (e) {}
+  var parsedQueryLang = parseQueryLang(queryLang);
   var saved = null;
   try { saved = window.localStorage.getItem(STORAGE_KEY); } catch (e) {}
-  var initial = (queryLang && queryLang.trim()) ? queryLang : saved;
-  applyLang(initial, false);
+  var initial = parsedQueryLang || saved;
+  applyLang(initial, Boolean(parsedQueryLang));
 })();
 </script>
 </body>
