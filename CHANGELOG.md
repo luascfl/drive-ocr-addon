@@ -2,6 +2,16 @@
 
 All notable changes are listed here. The version lives in `VERSION` and in `server/ocr_server.py` (`VERSION`); a test keeps them equal, and the server reports it at `GET /health`. This project follows [Semantic Versioning](https://semver.org/) and keeps a changelog in the [Keep a Changelog](https://keepachangelog.com/) style. Versions below 1.0.0 may still change behavior between minor releases.
 
+## [0.1.32] - 2026-12-26
+
+### Changed
+- Run OCR batches concurrently with a bounded thread pool (#95)
+- Consolidate dotenv and OAuth audience helpers into deploy/dotenv-helpers.sh (#90)
+- Extract shared PDF text mode and Form XObject helpers (#89)
+- docs: sync public copy with live add-on labels and link GitHub support (#87)
+- Add permissions OpenLink button to reauth card and 401 sync banners (#86)
+- Remove unused private helpers and actionLowerLabels maps (#85)
+
 ## [0.1.31] - 2026-12-25
 
 ### Changed
