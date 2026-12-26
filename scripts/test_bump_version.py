@@ -348,7 +348,38 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             r"      - deploy/update\.sh\n"
             r"      - deploy/push-addon\.sh\n"
             r"      - deploy/dotenv-helpers\.sh\n"
+            r"      - deploy/i18n\.sh\n"
+            r"      - deploy/init-self-host\.sh\n"
             r"  workflow_dispatch:$",
+        )
+        paths_block_match = re.search(
+            r"(?m)^    paths:\n((?:      - [^\n]+\n)+)",
+            before_jobs,
+        )
+        self.assertIsNotNone(paths_block_match)
+        assert paths_block_match is not None
+        push_paths = set(re.findall(r"(?m)^      - ([^\n]+)$", paths_block_match.group(1)))
+        deploy_scripts = sorted((REPO_ROOT / "deploy").glob("*.sh"))
+        self.assertGreater(len(deploy_scripts), 0)
+        expected_deploy_paths = {
+            f"deploy/{script.name}"
+            for script in deploy_scripts
+            if not script.name.startswith("test_")
+        }
+        excluded_deploy_test_paths = {
+            f"deploy/{script.name}"
+            for script in deploy_scripts
+            if script.name.startswith("test_")
+        }
+        self.assertTrue(
+            expected_deploy_paths.issubset(push_paths),
+            f"Missing runtime deploy scripts in bump-version.yml on.push.paths: "
+            f"{sorted(expected_deploy_paths - push_paths)}",
+        )
+        self.assertTrue(
+            push_paths.isdisjoint(excluded_deploy_test_paths),
+            f"Test-only deploy scripts must not appear in bump-version.yml on.push.paths: "
+            f"{sorted(push_paths & excluded_deploy_test_paths)}",
         )
 
         verify_match = re.search(r"^  verify:\n([\s\S]*?)^  lint:\n", workflow, re.MULTILINE)

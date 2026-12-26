@@ -13,6 +13,8 @@ on:
       - deploy/update.sh
       - deploy/push-addon.sh
       - deploy/dotenv-helpers.sh
+      - deploy/i18n.sh
+      - deploy/init-self-host.sh
   workflow_dispatch:
 
 permissions:
