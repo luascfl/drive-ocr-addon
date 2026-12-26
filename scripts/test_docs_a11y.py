@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -258,6 +260,170 @@ class DocsAccessibilityTest(unittest.TestCase):
                 self.assertIn("background-color", active_rule)
                 focus_rule = _extract_rule_body(css, ".lang-switch button:focus-visible")
                 self.assertIn("outline", focus_rule)
+
+
+def _extract_inline_script(html: str) -> str:
+    match = re.search(r"<script>(.*?)</script>", html, re.DOTALL)
+    if match is None:
+        raise AssertionError("Missing inline <script> block in docs page")
+    return match.group(1)
+
+
+def _run_docs_script(
+    page: Path,
+    *,
+    search: str = "",
+    initial_storage: dict[str, str] | None = None,
+    click_lang: str | None = None,
+) -> dict[str, object]:
+    script = _extract_inline_script(page.read_text(encoding="utf-8"))
+    target_link = "privacy.html" if page.name == "index.html" else "index.html"
+    harness = r"""
+const [scriptSrc, search, initialStorageJson, targetLink, clickLang] = process.argv.slice(1);
+const storage = Object.assign({}, JSON.parse(initialStorageJson));
+
+function makeEl(attrs) {
+  const map = Object.assign({}, attrs);
+  const listeners = {};
+  return {
+    hidden: false,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; },
+    setAttribute(k, v) { map[k] = String(v); },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    click() { (listeners.click || []).forEach((fn) => fn()); },
+    _attrs: map,
+  };
+}
+
+const nav = makeEl({ 'aria-label': 'Language' });
+const buttons = [
+  makeEl({ 'data-lang-btn': 'en', lang: 'en', 'aria-pressed': 'true' }),
+  makeEl({ 'data-lang-btn': 'pt-BR', lang: 'pt-BR', 'aria-pressed': 'false' }),
+];
+const blocks = [
+  makeEl({ 'data-lang-block': 'en' }),
+  makeEl({ 'data-lang-block': 'pt-BR' }),
+];
+blocks[1].hidden = true;
+const docLinks = [
+  makeEl({ href: targetLink, 'data-doc-link': targetLink }),
+  makeEl({ href: targetLink + '?lang=pt-BR', 'data-doc-link': targetLink }),
+];
+
+global.document = {
+  documentElement: { lang: 'en' },
+  title: '',
+  querySelector(sel) { return sel === '.lang-switch' ? nav : null; },
+  querySelectorAll(sel) {
+    if (sel === '[data-lang-btn]') return buttons;
+    if (sel === '[data-lang-block]') return blocks;
+    if (sel === 'a[data-doc-link]') return docLinks;
+    return [];
+  },
+};
+global.window = {
+  location: { search },
+  localStorage: {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
+    setItem(k, v) { storage[k] = String(v); },
+  },
+};
+
+eval(scriptSrc);
+if (clickLang) {
+  const btn = buttons.find((b) => b.getAttribute('data-lang-btn') === clickLang);
+  if (btn) btn.click();
+}
+
+process.stdout.write(JSON.stringify({
+  lang: global.document.documentElement.lang,
+  title: global.document.title,
+  navLabel: nav.getAttribute('aria-label'),
+  storage,
+  hrefs: docLinks.map((l) => l.getAttribute('href')),
+  hidden: blocks.map((b) => ({ lang: b.getAttribute('data-lang-block'), hidden: b.hidden })),
+  pressed: buttons.map((b) => ({ lang: b.getAttribute('data-lang-btn'), pressed: b.getAttribute('aria-pressed') })),
+}));
+"""
+    proc = subprocess.run(
+        [
+            "node",
+            "-e",
+            harness,
+            script,
+            search,
+            json.dumps(initial_storage or {}),
+            target_link,
+            click_lang or "",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(proc.stdout)
+
+
+class DocsLanguageLinkTest(unittest.TestCase):
+    def test_query_lang_persistence_and_cross_page_link_rewriting(self) -> None:
+        for page, expected_target in (
+            (REPO_ROOT / "docs" / "index.html", "privacy.html"),
+            (REPO_ROOT / "docs" / "privacy.html", "index.html"),
+        ):
+            with self.subTest(page=page.name):
+                html = page.read_text(encoding="utf-8")
+                self.assertIn(f'data-doc-link="{expected_target}"', html)
+
+                # Default: English, localStorage untouched, plain link without ?lang=
+                default_state = _run_docs_script(page)
+                self.assertEqual(default_state["lang"], "en")
+                self.assertEqual(default_state["storage"], {})
+                self.assertEqual(default_state["hrefs"], [expected_target, expected_target])
+
+                # ?lang=pt-BR persists pt-BR in localStorage and rewrites cross-page links
+                pt_state = _run_docs_script(page, search="?lang=pt-BR")
+                self.assertEqual(pt_state["lang"], "pt-BR")
+                self.assertEqual(pt_state["storage"], {"ocr_drive_ui_lang": "pt-BR"})
+                self.assertEqual(
+                    pt_state["hrefs"],
+                    [f"{expected_target}?lang=pt-BR", f"{expected_target}?lang=pt-BR"],
+                )
+
+                # ?lang=en overrides saved pt-BR, persists en, and strips ?lang=pt-BR from links
+                en_override = _run_docs_script(
+                    page,
+                    search="?lang=en",
+                    initial_storage={"ocr_drive_ui_lang": "pt-BR"},
+                )
+                self.assertEqual(en_override["lang"], "en")
+                self.assertEqual(en_override["storage"], {"ocr_drive_ui_lang": "en"})
+                self.assertEqual(en_override["hrefs"], [expected_target, expected_target])
+
+                # Invalid ?lang= does not overwrite saved preference or write localStorage
+                invalid_with_saved = _run_docs_script(
+                    page,
+                    search="?lang=fr",
+                    initial_storage={"ocr_drive_ui_lang": "pt-BR"},
+                )
+                self.assertEqual(invalid_with_saved["lang"], "pt-BR")
+                self.assertEqual(invalid_with_saved["storage"], {"ocr_drive_ui_lang": "pt-BR"})
+
+                invalid_empty = _run_docs_script(page, search="?lang=fr")
+                self.assertEqual(invalid_empty["lang"], "en")
+                self.assertEqual(invalid_empty["storage"], {})
+
+                # Clicking language switcher buttons updates localStorage and cross-page links
+                clicked_pt = _run_docs_script(page, click_lang="pt-BR")
+                self.assertEqual(clicked_pt["lang"], "pt-BR")
+                self.assertEqual(clicked_pt["storage"], {"ocr_drive_ui_lang": "pt-BR"})
+                self.assertEqual(
+                    clicked_pt["hrefs"],
+                    [f"{expected_target}?lang=pt-BR", f"{expected_target}?lang=pt-BR"],
+                )
+
+                clicked_en = _run_docs_script(page, search="?lang=pt-BR", click_lang="en")
+                self.assertEqual(clicked_en["lang"], "en")
+                self.assertEqual(clicked_en["storage"], {"ocr_drive_ui_lang": "en"})
+                self.assertEqual(clicked_en["hrefs"], [expected_target, expected_target])
 
 
 class DocsCopyRegressionTest(unittest.TestCase):

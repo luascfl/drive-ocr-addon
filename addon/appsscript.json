@@ -16,7 +16,12 @@
     "common": {
       "name": "OCR for Drive",
       "logoUrl": "https://www.gstatic.com/images/branding/product/1x/drive_2020q4_48dp.png",
-      "layoutProperties": { "primaryColor": "#1a73e8" }
+      "layoutProperties": { "primaryColor": "#1a73e8" },
+      "universalActions": [
+        { "label": "Language and settings", "runFunction": "onOpenSettings" },
+        { "label": "Help", "runFunction": "onOpenHelp" },
+        { "label": "Privacy", "runFunction": "onOpenPrivacy" }
+      ]
     },
     "drive": {
       "onItemsSelectedTrigger": { "runFunction": "onDriveItemsSelected" },

@@ -17,7 +17,7 @@ cp "$ROOT/deploy/dotenv-helpers.sh" "$MINI/deploy/dotenv-helpers.sh"
 chmod +x "$MINI/deploy/push-addon.sh"
 
 printf '0.1.6\n' > "$MINI/VERSION"
-printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.6';\n" > "$MINI/addon/Code.gs"
+printf "var OCR_URL = '__OCR_URL__';\nvar OCR_DOCS_URL = '__OCR_DOCS_URL__';\nvar OCR_VERSION = '0.1.6';\n" > "$MINI/addon/Code.gs"
 printf '{"timeZone":"Etc/UTC","runtimeVersion":"V8"}\n' > "$MINI/addon/appsscript.json"
 printf '// test only\n' > "$MINI/addon/test_addon.js"
 printf '{"scriptId":"SCRIPT_ID_123","rootDir":"addon"}\n' > "$MINI/.clasp.json"
@@ -65,11 +65,17 @@ grep -Fq 'Apps Script push complete: version 0.1.6, URL https://ocr.example.nip.
 EXPECTED_FILES=$'.clasp.json\nCode.gs\nappsscript.json'
 [ "$(cat "$CAPTURE/files")" = "$EXPECTED_FILES" ]
 grep -Fq "var OCR_URL = 'https://ocr.example.nip.io';" "$CAPTURE/Code.gs"
+grep -Fq "var OCR_DOCS_URL = 'https://luascfl.github.io/drive-ocr-addon';" "$CAPTURE/Code.gs"
 if grep -Fq '__OCR_URL__' "$CAPTURE/Code.gs"; then
   echo 'staged Code.gs still contains __OCR_URL__ placeholder' >&2
   exit 1
 fi
+if grep -Fq '__OCR_DOCS_URL__' "$CAPTURE/Code.gs"; then
+  echo 'staged Code.gs still contains __OCR_DOCS_URL__ placeholder' >&2
+  exit 1
+fi
 grep -Fq "var OCR_URL = '__OCR_URL__';" "$MINI/addon/Code.gs"  # source file untouched
+grep -Fq "var OCR_DOCS_URL = '__OCR_DOCS_URL__';" "$MINI/addon/Code.gs"  # source file untouched
 grep -Fq '"scriptId": "SCRIPT_ID_123"' "$CAPTURE/.clasp.json"
 grep -Fq '"rootDir": "."' "$CAPTURE/.clasp.json"
 
@@ -89,7 +95,7 @@ grep -Fq 'Warning: pushing add-on from a dirty git working tree (--allow-dirty).
 
 # 4. Mismatched OCR_VERSION refuses before calling clasp
 rm -f "$CAPTURE/args"
-printf "var OCR_URL = '__OCR_URL__';\nvar OCR_VERSION = '0.1.5';\n" > "$MINI/addon/Code.gs"
+printf "var OCR_URL = '__OCR_URL__';\nvar OCR_DOCS_URL = '__OCR_DOCS_URL__';\nvar OCR_VERSION = '0.1.5';\n" > "$MINI/addon/Code.gs"
 if run --allow-dirty >/dev/null 2>&1; then
   echo 'mismatched OCR_VERSION should have refused push' >&2
   exit 1
@@ -291,4 +297,25 @@ PY
 grep -Fq 'OCR_HOST=pt-addon.example.test' "$MINI/.env"
 grep -Fq 'CLASP_SCRIPT_ID=PT_SCRIPT_ID_2' "$MINI/.env"
 
-printf 'push-addon.sh contract: dry run, clean staging, URL substitution, dirty guard, --allow-dirty, version guard, env/.env/file precedence, non-interactive failure, interactive mode-600 persistence, and pt-BR i18n passed\n'
+# 11. Custom OCR_DOCS_URL staging (.env, env override, trailing slash trimming, and invalid URL rejection)
+cat > "$MINI/.env" <<'EOF'
+OCR_HOST=docs-addon.example.test
+CLASP_SCRIPT_ID=DOCS_SCRIPT_ID_1
+OCR_DOCS_URL=https://docs.example.test/custom///
+EOF
+chmod 600 "$MINI/.env"
+rm -f "$CAPTURE/Code.gs"
+PATH="$BIN:$PATH" CAPTURE_DIR="$CAPTURE" HOME="$TMP/empty_home" bash "$MINI/deploy/push-addon.sh" >/dev/null
+grep -Fq "var OCR_DOCS_URL = 'https://docs.example.test/custom';" "$CAPTURE/Code.gs"
+
+rm -f "$CAPTURE/Code.gs"
+PATH="$BIN:$PATH" CAPTURE_DIR="$CAPTURE" HOME="$TMP/empty_home" OCR_DOCS_URL="https://override-docs.example.test/help/" bash "$MINI/deploy/push-addon.sh" >/dev/null
+grep -Fq "var OCR_DOCS_URL = 'https://override-docs.example.test/help';" "$CAPTURE/Code.gs"
+
+BAD_DOCS_RC=0
+BAD_DOCS_ERR="$(PATH="$BIN:$PATH" HOME="$TMP/empty_home" OCR_DOCS_URL="http://insecure.example.test" bash "$MINI/deploy/push-addon.sh" --dry-run 2>&1)" || BAD_DOCS_RC=$?
+[ "$BAD_DOCS_RC" -eq 2 ]
+grep -Fq 'invalid OCR_DOCS_URL' <<< "$BAD_DOCS_ERR"
+rm -f "$MINI/.env"
+
+printf 'push-addon.sh contract: dry run, clean staging, URL and docs URL substitution, dirty guard, --allow-dirty, version guard, env/.env/file precedence, non-interactive failure, interactive mode-600 persistence, and pt-BR i18n passed\n'

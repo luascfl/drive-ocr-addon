@@ -66,7 +66,7 @@
 
 <main data-lang-block="en">
 <h1>Privacy policy: OCR for Drive</h1>
-<p>Last updated: 2026-12-26. <a href="index.html">Back to the home page</a>.</p>
+<p>Last updated: 2026-12-26. <a href="index.html" data-doc-link="index.html">Back to the home page</a>.</p>
 
 <h2>Who we are</h2>
 <p>OCR for Drive is a Google Drive add-on that creates a searchable copy of scanned PDFs using optical character recognition (OCR). It is a project maintained by an individual and is in a testing phase. Contact: <a href="https://github.com/luascfl/drive-ocr-addon/issues">open an issue in the project's GitHub repository</a>.</p>
@@ -105,7 +105,7 @@
 
 <main data-lang-block="pt-BR" hidden>
 <h1>Política de privacidade: OCR para Drive</h1>
-<p>Última atualização: 26/12/2026. <a href="index.html">Voltar para a página inicial</a>.</p>
+<p>Última atualização: 26/12/2026. <a href="index.html?lang=pt-BR" data-doc-link="index.html">Voltar para a página inicial</a>.</p>
 
 <h2>Quem somos</h2>
 <p>OCR para Drive é um complemento do Google Drive que cria uma versão pesquisável de PDFs digitalizados usando reconhecimento óptico de caracteres (OCR). É um projeto mantido por um desenvolvedor independente e está em fase de testes. Contato: <a href="https://github.com/luascfl/drive-ocr-addon/issues">abra uma issue no repositório do projeto no GitHub</a>.</p>
@@ -150,6 +150,15 @@
   var nav = document.querySelector('.lang-switch');
   var buttons = document.querySelectorAll('[data-lang-btn]');
   var blocks = document.querySelectorAll('[data-lang-block]');
+  var docLinks = document.querySelectorAll('a[data-doc-link]');
+
+  function parseQueryLang(lang) {
+    if (typeof lang !== 'string') return null;
+    var tag = lang.trim().replace(/_/g, '-').toLowerCase();
+    if (tag === 'pt' || tag === 'pt-br') return 'pt-BR';
+    if (tag === 'en' || tag === 'en-us' || tag === 'en-gb') return 'en';
+    return null;
+  }
 
   function normalizeLang(lang) {
     if (typeof lang !== 'string') return 'en';
@@ -168,6 +177,12 @@
     buttons.forEach(function (btn) {
       btn.setAttribute('aria-pressed', String(btn.getAttribute('data-lang-btn') === active));
     });
+    docLinks.forEach(function (link) {
+      var target = link.getAttribute('data-doc-link');
+      if (target) {
+        link.setAttribute('href', active === 'pt-BR' ? target + '?lang=pt-BR' : target);
+      }
+    });
     if (persist) {
       try { window.localStorage.setItem(STORAGE_KEY, active); } catch (e) {}
     }
@@ -183,10 +198,11 @@
   try {
     queryLang = new URLSearchParams(window.location.search).get('lang');
   } catch (e) {}
+  var parsedQueryLang = parseQueryLang(queryLang);
   var saved = null;
   try { saved = window.localStorage.getItem(STORAGE_KEY); } catch (e) {}
-  var initial = (queryLang && queryLang.trim()) ? queryLang : saved;
-  applyLang(initial, false);
+  var initial = parsedQueryLang || saved;
+  applyLang(initial, Boolean(parsedQueryLang));
 })();
 </script>
 </body>
