@@ -14,6 +14,18 @@ DOCS_PAGES = (
     REPO_ROOT / "docs" / "index.html",
     REPO_ROOT / "docs" / "privacy.html",
 )
+SETUP_DOC = REPO_ROOT / "docs" / "SETUP.md"
+GITHUB_REPO_URL = "https://github.com/luascfl/drive-ocr-addon"
+GITHUB_ISSUES_URL = f"{GITHUB_REPO_URL}/issues"
+RETIRED_LABELS = (
+    "Flatten and re-OCR",
+    "Achatar e refazer OCR",
+)
+INTERNAL_SERVER_TOKENS = (
+    "OCR_MAX_PAGES",
+    "deploy/setup.sh",
+    "server/ocr_server.py",
+)
 MIN_NON_TEXT_CONTRAST = 3.0
 EXPECTED_SWITCHER_BUTTONS = {
     "en": "English",
@@ -57,6 +69,8 @@ class _DocsHTMLParser(HTMLParser):
         super().__init__()
         self.styles: list[str] = []
         self.lang_buttons: list[tuple[dict[str, str | None], str]] = []
+        self.lang_block_texts: dict[str, str] = {}
+        self.lang_block_links: dict[str, list[str]] = {}
         self._in_style = False
         self._style_chunks: list[str] = []
         self._in_lang_nav = False
@@ -64,6 +78,8 @@ class _DocsHTMLParser(HTMLParser):
         self._in_button = False
         self._current_button_attrs: dict[str, str | None] = {}
         self._current_button_text: list[str] = []
+        self._current_lang_block: str | None = None
+        self._current_lang_chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
@@ -81,6 +97,16 @@ class _DocsHTMLParser(HTMLParser):
             self._in_button = True
             self._current_button_attrs = attr_map
             self._current_button_text = []
+        elif tag == "main" and attr_map.get("data-lang-block"):
+            lang_block = attr_map["data-lang-block"]
+            assert lang_block is not None
+            self._current_lang_block = lang_block
+            self._current_lang_chunks = []
+            self.lang_block_links.setdefault(lang_block, [])
+        elif tag == "a" and self._current_lang_block is not None:
+            href = attr_map.get("href")
+            if href is not None:
+                self.lang_block_links[self._current_lang_block].append(href)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "style" and self._in_style:
@@ -94,12 +120,20 @@ class _DocsHTMLParser(HTMLParser):
             self._nav_depth -= 1
             if self._nav_depth == 0:
                 self._in_lang_nav = False
+        elif tag == "main" and self._current_lang_block is not None:
+            self.lang_block_texts[self._current_lang_block] = "".join(
+                self._current_lang_chunks
+            )
+            self._current_lang_block = None
+            self._current_lang_chunks = []
 
     def handle_data(self, data: str) -> None:
         if self._in_style:
             self._style_chunks.append(data)
         if self._in_button:
             self._current_button_text.append(data)
+        if self._current_lang_block is not None:
+            self._current_lang_chunks.append(data)
 
 
 def _parse_custom_properties(css_block: str) -> dict[str, str]:
@@ -390,6 +424,73 @@ class DocsLanguageLinkTest(unittest.TestCase):
                 self.assertEqual(clicked_en["lang"], "en")
                 self.assertEqual(clicked_en["storage"], {"ocr_drive_ui_lang": "en"})
                 self.assertEqual(clicked_en["hrefs"], [expected_target, expected_target])
+
+
+class DocsCopyRegressionTest(unittest.TestCase):
+    def test_retired_labels_absent_from_docs(self) -> None:
+        for doc_path in (*DOCS_PAGES, SETUP_DOC):
+            content = doc_path.read_text(encoding="utf-8")
+            for retired_label in RETIRED_LABELS:
+                with self.subTest(doc=doc_path.name, label=retired_label):
+                    self.assertNotIn(
+                        retired_label,
+                        content,
+                        f"Retired label {retired_label!r} must not appear in {doc_path.name}",
+                    )
+
+    def test_public_html_docs_hide_internal_server_settings_and_paths(self) -> None:
+        for page in DOCS_PAGES:
+            content = page.read_text(encoding="utf-8")
+            for token in INTERNAL_SERVER_TOKENS:
+                with self.subTest(page=page.name, token=token):
+                    self.assertNotIn(
+                        token,
+                        content,
+                        f"Internal server token {token!r} must not appear in {page.name}",
+                    )
+
+    def test_public_html_docs_match_live_labels_and_batch_limit(self) -> None:
+        expected_labels = {
+            "en": "Create searchable copy",
+            "pt-BR": "Criar cópia pesquisável",
+        }
+        for page in DOCS_PAGES:
+            parser = _DocsHTMLParser()
+            parser.feed(page.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(parser.lang_block_texts),
+                set(expected_labels),
+                f"{page.name} must define en and pt-BR data-lang-block sections",
+            )
+            for lang, expected_label in expected_labels.items():
+                with self.subTest(page=page.name, lang=lang):
+                    block_text = parser.lang_block_texts[lang]
+                    self.assertIn(expected_label, block_text)
+                    self.assertIn("10 PDFs", block_text)
+
+    def test_setup_doc_uses_live_searchable_copy_label(self) -> None:
+        setup_text = SETUP_DOC.read_text(encoding="utf-8")
+        self.assertIn("**Create searchable copy**", setup_text)
+
+    def test_public_html_docs_link_github_support_in_both_languages(self) -> None:
+        index_parser = _DocsHTMLParser()
+        index_parser.feed((REPO_ROOT / "docs" / "index.html").read_text(encoding="utf-8"))
+        for lang in ("en", "pt-BR"):
+            with self.subTest(page="index.html", lang=lang):
+                links = index_parser.lang_block_links[lang]
+                self.assertIn(GITHUB_ISSUES_URL, links)
+                self.assertIn(GITHUB_REPO_URL, links)
+
+        privacy_parser = _DocsHTMLParser()
+        privacy_parser.feed((REPO_ROOT / "docs" / "privacy.html").read_text(encoding="utf-8"))
+        for lang in ("en", "pt-BR"):
+            with self.subTest(page="privacy.html", lang=lang):
+                links = privacy_parser.lang_block_links[lang]
+                self.assertGreaterEqual(
+                    links.count(GITHUB_ISSUES_URL),
+                    2,
+                    f"privacy.html ({lang}) must link GitHub issues in both contact sections",
+                )
 
 
 if __name__ == "__main__":
