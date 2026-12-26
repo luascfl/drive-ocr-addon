@@ -144,6 +144,7 @@ TOKEN1="$(grep '^OCR_TOKEN=' "$ETC_DIR/env" | cut -d= -f2-)"
 [ "${#TOKEN1}" -eq 40 ]
 grep -Fxq 'OCR_ALLOWED_AUD=111-aaa.apps.googleusercontent.com' "$ETC_DIR/env"
 grep -Fxq 'Environment=OCR_MAX_PAGES=60' "$SYSTEMD_DIR/ocr.service"
+grep -Fxq 'Environment=OCR_PARALLEL_BATCHES=1' "$SYSTEMD_DIR/ocr.service"
 
 # Re-run non-interactively with updated AUD: OCR_TOKEN must stay identical and no duplicate lines
 setup_env OCR_ALLOWED_AUD="222-bbb.apps.googleusercontent.com" bash "$MINI/deploy/setup.sh" </dev/null >/dev/null
@@ -625,4 +626,60 @@ grep -Fxq 'push:pt-BR' "$PT_CHILD_LANG_LOG"
 [ "$(cat "$PT_HOST_FILE")" = "203-0-113-60.nip.io" ]
 grep -Fxq 'OCR_ALLOWED_AUD=old-111.apps.googleusercontent.com' "$PT_ETC"
 
-printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, idempotent re-run, and en/pt-BR i18n passed\n'
+# 12. Direct assertions for shared helpers in deploy/dotenv-helpers.sh
+HELPER_ENV="$TMP/helper_edge_cases.env"
+{
+  printf '# leading comment\r\n'
+  printf '  \r\n'
+  printf 'NO_EQUALS_LINE\r\n'
+  printf '123INVALID=ignored\r\n'
+  printf 'OCR_HOST=\r\n'
+  printf '  export  OCR_HOST = "first.example.com"  \r\n'
+  printf 'OCR_HOST=second.example.com\r\n'
+  printf "SINGLE_QUOTED = 'value with spaces' \r\n"
+  printf 'DOUBLE_QUOTED="a=b=c"\r\n'
+  printf 'UNQUOTED=plain-val\r\n'
+} > "$HELPER_ENV"
+
+(
+  # shellcheck source=deploy/dotenv-helpers.sh
+  source "$MINI/deploy/dotenv-helpers.sh"
+
+  # read_dotenv_value must not mutate caller shell variables
+  OCR_HOST="caller-override.example.com"
+  [ "$(read_dotenv_value "$HELPER_ENV" OCR_HOST)" = "first.example.com" ]
+  [ "$OCR_HOST" = "caller-override.example.com" ]
+
+  # Edge cases: single/double quotes, unquoted, missing key, missing file
+  [ "$(read_dotenv_value "$HELPER_ENV" SINGLE_QUOTED)" = "value with spaces" ]
+  [ "$(read_dotenv_value "$HELPER_ENV" DOUBLE_QUOTED)" = "a=b=c" ]
+  [ "$(read_dotenv_value "$HELPER_ENV" UNQUOTED)" = "plain-val" ]
+  [ -z "$(read_dotenv_value "$HELPER_ENV" MISSING_KEY)" ]
+  [ -z "$(read_dotenv_value "$TMP/does-not-exist.env" OCR_HOST)" ]
+
+  # load_dotenv parity: preserves non-empty caller var, parses export/quotes/CRLF, first non-empty wins
+  SINGLE_QUOTED=""
+  DOUBLE_QUOTED=""
+  UNQUOTED=""
+  load_dotenv "$HELPER_ENV"
+  [ "$OCR_HOST" = "caller-override.example.com" ]
+  [ "$SINGLE_QUOTED" = "value with spaces" ]
+  [ "$DOUBLE_QUOTED" = "a=b=c" ]
+  [ "$UNQUOTED" = "plain-val" ]
+
+  OCR_HOST=""
+  load_dotenv "$HELPER_ENV"
+  [ "$OCR_HOST" = "first.example.com" ]
+
+  # validate_allowed_aud edge cases
+  validate_allowed_aud "111-aaa.apps.googleusercontent.com"
+  validate_allowed_aud "111-aaa.apps.googleusercontent.com,222_bbb.apps.googleusercontent.com"
+  for bad_aud in "" "bad aud" "aud1, aud2" ",aud1" "aud1," "aud1,,aud2" "bad!" "https://example.com"; do
+    if validate_allowed_aud "$bad_aud"; then
+      echo "expected validate_allowed_aud to reject '$bad_aud'" >&2
+      exit 1
+    fi
+  done
+)
+
+printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, idempotent re-run, en/pt-BR i18n, and dotenv-helpers passed\n'

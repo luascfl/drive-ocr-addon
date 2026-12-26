@@ -16,6 +16,9 @@ from scripts import bump_version as bv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "bump-version.yml"
+DEPLOY_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "deploy.yml"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LINT_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "lint.yml"
 BUMP_SCRIPT_PATH = REPO_ROOT / "scripts" / "bump_version.py"
 
 
@@ -340,7 +343,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         self.assertRegex(bump_block, skip_guard)
         self.assertRegex(
             bump_block,
-            r"(?m)^    outputs:\n      target_sha: \$\{\{ steps\.commit\.outputs\.target_sha \}\}$",
+            r"(?m)^    outputs:\n"
+            r"      target_sha: \$\{\{ steps\.commit\.outputs\.target_sha \}\}\n"
+            r"      verified: \$\{\{ steps\.commit\.outputs\.verified \}\}$",
         )
         self.assertRegex(bump_block, r"(?m)^\s+fetch-depth: 0$")
         self.assertRegex(bump_block, r"(?m)^        id: commit$")
@@ -348,12 +353,18 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             bump_block,
             r"(?m)^        env:\n"
             r"          EVENT_NAME: \$\{\{ github\.event_name \}\}\n"
-            r"          BEFORE_SHA: \$\{\{ github\.event\.before \}\}$",
+            r"          BEFORE_SHA: \$\{\{ github\.event\.before \}\}\n"
+            r"          VERIFIED_SHA: \$\{\{ github\.sha \}\}$",
         )
 
         deploy_block = deploy_match.group(1)
         self.assertRegex(deploy_block, r"(?m)^    needs: bump$")
         self.assertRegex(deploy_block, r"(?m)^\s+ref: \$\{\{ needs\.bump\.outputs\.target_sha \}\}$")
+        self.assertRegex(
+            deploy_block,
+            r"(?m)^\s+verified: \$\{\{ needs\.bump\.outputs\.verified == 'true' \}\}$",
+        )
+        self.assertNotRegex(deploy_block, r"(?m)^\s+verified:\s*true$")
 
         # No run: block interpolates ${{ github.event.* }} directly
         run_blocks = re.findall(r"^        run:[^\n]*(?:\n          [^\n]*|\n)*", workflow, re.MULTILINE)
@@ -375,7 +386,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         self.assertRegex(bump_script, r'RETRY_DELAY_SECONDS="\$\{RETRY_DELAY_SECONDS:-2\}"')
         self.assertRegex(bump_script, r'for\s+attempt\s+in\s+\$\(seq 1 "\$MAX_ATTEMPTS"\)')
         self.assertIn("git fetch origin main", bump_script)
+        self.assertIn('FETCHED_SHA="$(git rev-parse FETCH_HEAD)"', bump_script)
         self.assertIn("git reset --hard FETCH_HEAD", bump_script)
+        self.assertIn('if [ -n "${VERIFIED_SHA:-}" ] && [ "$FETCHED_SHA" = "$VERIFIED_SHA" ]; then', bump_script)
         self.assertIn('if [ "$EVENT_NAME" = "workflow_dispatch" ]; then', bump_script)
         self.assertIn("python3 scripts/bump_version.py", bump_script)
         self.assertIn('python3 scripts/bump_version.py --if-unchanged-since "$BEFORE_SHA"', bump_script)
@@ -387,6 +400,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         self.assertIn('git commit -m "chore: bump version to ${NEXT_VERSION} [skip ci]"', bump_script)
         self.assertIn("if git push origin HEAD:main; then", bump_script)
         self.assertIn('echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"', bump_script)
+        self.assertIn('echo "verified=${VERIFIED}" >> "$GITHUB_OUTPUT"', bump_script)
         self.assertIn('sleep "$RETRY_DELAY_SECONDS"', bump_script)
         self.assertRegex(bump_script, r"exit 1\s*$")
 
@@ -408,6 +422,62 @@ class BumpVersionWorkflowTest(unittest.TestCase):
         positions = [bump_script.index(marker) for marker in ordered_markers]
         self.assertEqual(positions, sorted(positions), "Expected strict fetch -> reset -> bump -> validate -> commit -> push order")
 
+    def test_workflow_emits_verified_true_when_fetch_head_matches_verified_sha(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.before_sha,
+                    "VERIFIED_SHA": fixture.trigger_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                    "TEST_UPDATE_LOG": str(fixture.test_update_log),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected success, stderr: {result.stderr}")
+            self.assertIn("Pushed version bump 0.1.6 on attempt 1/5.", result.stdout)
+            self.assertEqual(fixture.test_update_log.read_text(encoding="utf-8").splitlines(), ["ran"])
+
+            remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
+            self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), remote_head)
+            self.assertEqual(outputs.get("verified"), "true")
+
+    def test_workflow_emits_verified_true_on_clean_no_bump_exit(self) -> None:
+        bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _setup_workflow_fixture(Path(tmp))
+
+            bv.apply_version_update(fixture.other_dir, "0.1.5", "0.2.0", "2026-12-20", ["Manual release."])
+            _git(fixture.other_dir, "add", ".")
+            _git(fixture.other_dir, "commit", "-m", "release: 0.2.0")
+            _git(fixture.other_dir, "push", "origin", "main")
+            manual_release_sha = _bare_git(fixture.bare_dir, "rev-parse", "main")
+
+            result = _run_bump_script(
+                bump_script,
+                fixture.work_dir,
+                env_overrides={
+                    "EVENT_NAME": "push",
+                    "BEFORE_SHA": fixture.trigger_sha,
+                    "VERIFIED_SHA": manual_release_sha,
+                    "RETRY_DELAY_SECONDS": "0",
+                    "GITHUB_OUTPUT": str(fixture.github_output),
+                },
+            )
+            self.assertEqual(result.returncode, 0, f"Expected clean skip, stderr: {result.stderr}")
+            self.assertIn("No version bump needed.", result.stdout)
+
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), manual_release_sha)
+            self.assertEqual(outputs.get("verified"), "true")
+
     def test_workflow_syncs_concurrent_non_runtime_merge(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,6 +494,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                 env_overrides={
                     "EVENT_NAME": "push",
                     "BEFORE_SHA": fixture.before_sha,
+                    "VERIFIED_SHA": fixture.trigger_sha,
                     "RETRY_DELAY_SECONDS": "0",
                     "GITHUB_OUTPUT": str(fixture.github_output),
                     "TEST_UPDATE_LOG": str(fixture.test_update_log),
@@ -440,7 +511,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                 _bare_git(fixture.bare_dir, "log", "-1", "--format=%s", "main"),
                 "chore: bump version to 0.1.6 [skip ci]",
             )
-            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), remote_head)
+            self.assertEqual(outputs.get("verified"), "false")
 
     def test_workflow_skips_when_concurrent_merge_already_bumped_version(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -459,6 +532,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                 env_overrides={
                     "EVENT_NAME": "push",
                     "BEFORE_SHA": fixture.before_sha,
+                    "VERIFIED_SHA": fixture.trigger_sha,
                     "RETRY_DELAY_SECONDS": "0",
                     "GITHUB_OUTPUT": str(fixture.github_output),
                 },
@@ -468,7 +542,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
 
             head_after = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(head_after, head_before)
-            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), head_before)
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), head_before)
+            self.assertEqual(outputs.get("verified"), "false")
 
     def test_workflow_retries_transient_non_fast_forward_push_rejection(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -501,6 +577,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                     "PATH": f"{shim_dir}:{os.environ['PATH']}",
                     "EVENT_NAME": "push",
                     "BEFORE_SHA": fixture.before_sha,
+                    "VERIFIED_SHA": fixture.trigger_sha,
                     "RETRY_DELAY_SECONDS": "0",
                     "GITHUB_OUTPUT": str(fixture.github_output),
                     "TEST_UPDATE_LOG": str(fixture.test_update_log),
@@ -514,7 +591,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.6")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:RACE.md"), "race commit")
-            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), remote_head)
+            self.assertEqual(outputs.get("verified"), "false")
 
     def test_workflow_dispatch_bumps_after_concurrent_merge(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -532,6 +611,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                 env_overrides={
                     "EVENT_NAME": "workflow_dispatch",
                     "BEFORE_SHA": "",
+                    "VERIFIED_SHA": fixture.trigger_sha,
                     "RETRY_DELAY_SECONDS": "0",
                     "GITHUB_OUTPUT": str(fixture.github_output),
                 },
@@ -541,7 +621,9 @@ class BumpVersionWorkflowTest(unittest.TestCase):
 
             remote_head = _bare_git(fixture.bare_dir, "rev-parse", "main")
             self.assertEqual(_bare_git(fixture.bare_dir, "show", "main:VERSION"), "0.1.7")
-            self.assertEqual(_read_github_outputs(fixture.github_output).get("target_sha"), remote_head)
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertEqual(outputs.get("target_sha"), remote_head)
+            self.assertEqual(outputs.get("verified"), "false")
 
     def test_workflow_fails_clearly_when_push_retries_exhausted(self) -> None:
         bump_script = _extract_bump_run_script(WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -571,6 +653,7 @@ class BumpVersionWorkflowTest(unittest.TestCase):
                     "PATH": f"{shim_dir}:{os.environ['PATH']}",
                     "EVENT_NAME": "push",
                     "BEFORE_SHA": fixture.before_sha,
+                    "VERIFIED_SHA": fixture.trigger_sha,
                     "RETRY_DELAY_SECONDS": "0",
                     "GITHUB_OUTPUT": str(fixture.github_output),
                 },
@@ -579,7 +662,66 @@ class BumpVersionWorkflowTest(unittest.TestCase):
             self.assertIn("Push attempt 4/5 failed; retrying", result.stderr)
             self.assertIn("Failed to push bumped version after 5 attempts.", result.stderr)
             self.assertEqual(_bare_git(fixture.bare_dir, "rev-parse", "main"), head_before)
-            self.assertNotIn("target_sha", _read_github_outputs(fixture.github_output))
+            outputs = _read_github_outputs(fixture.github_output)
+            self.assertNotIn("target_sha", outputs)
+            self.assertNotIn("verified", outputs)
+
+    def test_deploy_ci_and_lint_workflows_forward_ref(self) -> None:
+        deploy_wf = DEPLOY_WORKFLOW_PATH.read_text(encoding="utf-8")
+        ci_wf = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        lint_wf = LINT_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        self.assertRegex(
+            deploy_wf,
+            r"(?m)^  ci:\n"
+            r"    if: \$\{\{ inputs\.verified != true \}\}\n"
+            r"    uses: \./\.github/workflows/ci\.yml\n"
+            r"    with:\n"
+            r"      ref: \$\{\{ inputs\.ref \|\| github\.sha \}\}$",
+        )
+        self.assertRegex(
+            deploy_wf,
+            r"(?m)^  lint:\n"
+            r"    if: \$\{\{ inputs\.verified != true \}\}\n"
+            r"    uses: \./\.github/workflows/lint\.yml\n"
+            r"    with:\n"
+            r"      ref: \$\{\{ inputs\.ref \|\| github\.sha \}\}$",
+        )
+
+        ref_input_pattern = (
+            r"(?m)^  workflow_call:\n"
+            r"    inputs:\n"
+            r"      ref:\n"
+            r"        description: [^\n]+\n"
+            r"        required: false\n"
+            r"        type: string\n"
+            r"        default: ''$"
+        )
+        self.assertRegex(ci_wf, ref_input_pattern)
+        self.assertRegex(lint_wf, ref_input_pattern)
+
+        checkout_with_ref_pattern = (
+            r"uses: actions/checkout@[0-9a-f]{40}[^\n]*\n"
+            r"        with:\n"
+            r"          ref: \$\{\{ inputs\.ref \|\| github\.sha \}\}"
+        )
+        ci_checkouts = re.findall(r"uses: actions/checkout@", ci_wf)
+        ci_checkouts_with_ref = re.findall(checkout_with_ref_pattern, ci_wf)
+        self.assertEqual(len(ci_checkouts), 6, "Expected six jobs with actions/checkout in ci.yml")
+        self.assertEqual(
+            len(ci_checkouts_with_ref),
+            6,
+            "Expected every actions/checkout in ci.yml to forward inputs.ref || github.sha",
+        )
+
+        lint_checkouts = re.findall(r"uses: actions/checkout@", lint_wf)
+        lint_checkouts_with_ref = re.findall(checkout_with_ref_pattern, lint_wf)
+        self.assertEqual(len(lint_checkouts), 1, "Expected one actions/checkout in lint.yml")
+        self.assertEqual(
+            len(lint_checkouts_with_ref),
+            1,
+            "Expected actions/checkout in lint.yml to forward inputs.ref || github.sha",
+        )
 
 
 if __name__ == "__main__":

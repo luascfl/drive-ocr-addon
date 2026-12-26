@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Shared dotenv and path helpers sourced by deploy/push-addon.sh and deploy/update.sh.
+# Shared dotenv, path, and OAuth audience helpers sourced by deploy/init-self-host.sh,
+# deploy/push-addon.sh, deploy/setup.sh, and deploy/update.sh.
 
 expand_tilde() {
   case "$1" in
@@ -9,31 +10,63 @@ expand_tilde() {
   esac
 }
 
+_parse_dotenv_line() {
+  local _line="$1" _key_var="$2" _val_var="$3"
+  local _key _val
+  _line="${_line%$'\r'}"
+  _line="${_line#"${_line%%[![:space:]]*}"}"
+  case "$_line" in ''|'#'*) return 1 ;; esac
+  case "$_line" in
+    export[[:space:]]*)
+      _line="${_line#export}"
+      _line="${_line#"${_line%%[![:space:]]*}"}"
+      ;;
+  esac
+  case "$_line" in *=*) ;; *) return 1 ;; esac
+  _key="${_line%%=*}"
+  _val="${_line#*=}"
+  _key="${_key%"${_key##*[![:space:]]}"}"
+  [[ "$_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  _val="${_val#"${_val%%[![:space:]]*}"}"
+  _val="${_val%"${_val##*[![:space:]]}"}"
+  if [[ "$_val" =~ ^\"(.*)\"$ ]]; then
+    _val="${BASH_REMATCH[1]}"
+  elif [[ "$_val" =~ ^\'(.*)\'$ ]]; then
+    _val="${BASH_REMATCH[1]}"
+  fi
+  printf -v "$_key_var" '%s' "$_key"
+  printf -v "$_val_var" '%s' "$_val"
+}
+
 load_dotenv() {
   local env_file="$1"
   [ -f "$env_file" ] || return 0
-  local line key val
+  local line key="" val=""
   while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "$line" in ''|'#'*) continue ;; esac
-    case "$line" in export\ *) line="${line#export }" ;; esac
-    case "$line" in *=*) ;; *) continue ;; esac
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
+    _parse_dotenv_line "$line" key val || continue
     if [ -z "${!key:-}" ]; then
       printf -v "$key" '%s' "$val"
     fi
   done < "$env_file"
+}
+
+read_dotenv_value() {
+  local env_file="$1" target_key="$2"
+  [ -f "$env_file" ] || return 0
+  local line key="" val="" result=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    _parse_dotenv_line "$line" key val || continue
+    [ "$key" = "$target_key" ] || continue
+    if [ -z "$result" ]; then
+      result="$val"
+    fi
+  done < "$env_file"
+  printf '%s' "$result"
+}
+
+validate_allowed_aud() {
+  local val="$1"
+  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]
 }
 
 save_dotenv_values() {
