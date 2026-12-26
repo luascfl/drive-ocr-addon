@@ -779,6 +779,170 @@ function hasPendingJobForItems_(items, jobs, startedIds) {
   return false;
 }
 
+function buildDriveShortcutReq_(fileId, token) {
+  return {
+    url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
+      '?fields=id,name,mimeType,shortcutDetails&supportsAllDrives=true',
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  };
+}
+
+function buildDriveTargetReq_(targetId, token) {
+  return {
+    url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(targetId) +
+      '?fields=id,name,mimeType,md5Checksum,appProperties&supportsAllDrives=true',
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  };
+}
+
+function buildDriveOurResultReq_(fileId, token) {
+  return {
+    url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
+      '?fields=md5Checksum,appProperties&supportsAllDrives=true',
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  };
+}
+
+function buildDriveRecoveryReq_(fileId, token) {
+  return {
+    url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
+      '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  };
+}
+
+function buildJobsStatusReq_(activeIds, token) {
+  return {
+    url: OCR_URL + '/jobs/status',
+    method: 'post',
+    contentType: 'application/json',
+    muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + token },
+    payload: JSON.stringify({ jobIds: activeIds })
+  };
+}
+
+function buildHealthReq_() {
+  return {
+    url: OCR_URL + '/health',
+    method: 'get',
+    muteHttpExceptions: true
+  };
+}
+
+function parseOurResultResponse_(res) {
+  try {
+    if (res && res.getResponseCode() === 200) {
+      var f = JSON.parse(res.getContentText());
+      var p = f.appProperties || {};
+      return !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum);
+    }
+  } catch (err) { /* ignore malformed metadata */ }
+  return false;
+}
+
+/**
+ * Executes labeled Drive v3 and OCR server requests in one UrlFetchApp.fetchAll() wave.
+ * On transport exceptions in a mixed-host batch, falls back to host-separated fetchAll() calls
+ * so an unreachable OCR server never breaks Drive v3 metadata lookups.
+ */
+function executeRequestBatch_(entries, opts) {
+  var results = {};
+  if (!entries || !entries.length) return results;
+  var forceFetchAll = !!(opts && opts.forceFetchAll);
+
+  function normalizeReq_(req) {
+    var out = {};
+    Object.keys(req || {}).forEach(function (k) { out[k] = req[k]; });
+    out.muteHttpExceptions = true;
+    return out;
+  }
+
+  function runSingleFetch_(entry) {
+    var req = normalizeReq_(entry.request);
+    var params = { muteHttpExceptions: true };
+    if (req.method) params.method = req.method;
+    if (req.contentType) params.contentType = req.contentType;
+    if (req.headers) params.headers = req.headers;
+    if (req.payload !== undefined) params.payload = req.payload;
+    try {
+      results[entry.key] = { response: UrlFetchApp.fetch(req.url, params), error: null };
+    } catch (err) {
+      results[entry.key] = { response: null, error: err };
+    }
+  }
+
+  function runGroupFetchAll_(group) {
+    var reqs = group.map(function (entry) { return normalizeReq_(entry.request); });
+    try {
+      var responses = UrlFetchApp.fetchAll(reqs) || [];
+      for (var i = 0; i < group.length; i++) {
+        results[group[i].key] = { response: responses[i] || null, error: null };
+      }
+      return true;
+    } catch (err) {
+      for (var j = 0; j < group.length; j++) {
+        results[group[j].key] = { response: null, error: err };
+      }
+      return false;
+    }
+  }
+
+  if (entries.length === 1 && entries[0].host === 'ocr' && !forceFetchAll) {
+    runSingleFetch_(entries[0]);
+    return results;
+  }
+
+  var reqs = entries.map(function (entry) { return normalizeReq_(entry.request); });
+  try {
+    var responses = UrlFetchApp.fetchAll(reqs) || [];
+    for (var i = 0; i < entries.length; i++) {
+      results[entries[i].key] = { response: responses[i] || null, error: null };
+    }
+    return results;
+  } catch (err) {
+    var hostOrder = [];
+    var byHost = {};
+    for (var h = 0; h < entries.length; h++) {
+      var host = entries[h].host || 'default';
+      if (!byHost[host]) {
+        byHost[host] = [];
+        hostOrder.push(host);
+      }
+      byHost[host].push(entries[h]);
+    }
+    if (hostOrder.length <= 1) {
+      for (var k = 0; k < entries.length; k++) {
+        results[entries[k].key] = { response: null, error: err };
+      }
+      return results;
+    }
+    for (var g = 0; g < hostOrder.length; g++) {
+      runGroupFetchAll_(byHost[hostOrder[g]]);
+    }
+    return results;
+  }
+}
+
+function hasAnyPendingJob_(jobs) {
+  var now = Date.now();
+  for (var i = 0; i < (jobs || []).length; i++) {
+    var j = jobs[i];
+    if (j && j.jobId && !isTerminalStatus_(j.status) && (!j.startedAt || now - j.startedAt <= JOB_TTL_MS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildFreshStatusOpts_(newJobs) {
   if (!newJobs || !newJobs.length) return null;
   var skipJobIds = [];
@@ -792,7 +956,27 @@ function buildFreshStatusOpts_(newJobs) {
   return { skipJobIds: skipJobIds, initialStates: initialStates };
 }
 
-function syncActiveJobs_(jobs, opts) {
+function mergeSyncSnapshotWithNewJobs_(syncSnapshot, newJobs, currentJobs) {
+  if (!syncSnapshot || !Array.isArray(syncSnapshot.jobs) || !syncSnapshot.liveStates) return null;
+  var liveStates = {};
+  Object.keys(syncSnapshot.liveStates).forEach(function (id) {
+    liveStates[id] = syncSnapshot.liveStates[id];
+  });
+  (newJobs || []).forEach(function (j) {
+    if (j && j.jobId) {
+      liveStates[j.jobId] = { status: 'queued', action: j.action };
+    }
+  });
+  return {
+    jobs: Array.isArray(currentJobs) ? currentJobs : syncSnapshot.jobs,
+    liveStates: liveStates,
+    banner: syncSnapshot.banner || null,
+    unreachable: !!syncSnapshot.unreachable,
+    dirty: false
+  };
+}
+
+function prepareSyncActiveJobs_(jobs, opts) {
   jobs = jobs || loadJobs_();
   var now = Date.now();
   var skipSet = {};
@@ -837,86 +1021,114 @@ function syncActiveJobs_(jobs, opts) {
   if (activeIds.length > MAX_JOBS) {
     activeIds = activeIds.slice(-MAX_JOBS);
   }
+  return {
+    jobs: jobs,
+    activeIds: activeIds,
+    liveStates: liveStates,
+    dirty: dirty
+  };
+}
 
+function applySyncActiveJobsResponse_(prep, statusResult, token) {
+  var jobs = prep.jobs;
+  var activeIds = prep.activeIds;
+  var liveStates = prep.liveStates;
+  var dirty = prep.dirty;
   var banner = null;
   var unreachable = false;
 
   if (activeIds.length > 0) {
-    var token = ScriptApp.getOAuthToken();
-    try {
-      var res = UrlFetchApp.fetch(OCR_URL + '/jobs/status', {
-        method: 'post',
-        contentType: 'application/json',
-        muteHttpExceptions: true,
-        headers: { Authorization: 'Bearer ' + token },
-        payload: JSON.stringify({ jobIds: activeIds })
-      });
-      var code = res.getResponseCode();
-      if (code === 200) {
-        var remoteJobs = (parseJsonSafe_(res.getContentText()).jobs) || {};
-        jobs.forEach(function (j) {
-          if (!j || isTerminalStatus_(j.status)) return;
-          var st = remoteJobs[j.jobId];
-          if (!st) return;
-          if (st.status === 'done' || st.status === 'error') {
-            cacheTerminalJob_(j, st);
-            dirty = true;
-          } else if (st.status === 'expired') {
-            j.status = 'expired';
-            j.finishedAt = Date.now();
-            dirty = true;
-          } else {
-            liveStates[j.jobId] = st;
-          }
-        });
-      } else if (code === 404) {
-        var activeSet = {};
-        activeIds.forEach(function (id) { activeSet[id] = true; });
-        jobs.forEach(function (j) {
-          if (!j || isTerminalStatus_(j.status) || !activeSet[j.jobId]) return;
-          try {
-            var sres = UrlFetchApp.fetch(OCR_URL + '/jobs/' + j.jobId, {
-              headers: { Authorization: 'Bearer ' + token },
-              muteHttpExceptions: true
-            });
-            var scode = sres.getResponseCode();
-            if (scode === 200) {
-              var st = parseJsonSafe_(sres.getContentText());
-              if (st.status === 'done' || st.status === 'error') {
-                cacheTerminalJob_(j, st);
-                dirty = true;
-              } else {
-                liveStates[j.jobId] = st;
-              }
-            } else if (scode === 404) {
+    if (!statusResult || statusResult.error || !statusResult.response) {
+      banner = t_('banner_server_unreachable');
+      unreachable = true;
+    } else {
+      try {
+        var res = statusResult.response;
+        var code = res.getResponseCode();
+        if (code === 200) {
+          var remoteJobs = (parseJsonSafe_(res.getContentText()).jobs) || {};
+          jobs.forEach(function (j) {
+            if (!j || isTerminalStatus_(j.status)) return;
+            var st = remoteJobs[j.jobId];
+            if (!st) return;
+            if (st.status === 'done' || st.status === 'error') {
+              cacheTerminalJob_(j, st);
+              dirty = true;
+            } else if (st.status === 'expired') {
               j.status = 'expired';
               j.finishedAt = Date.now();
               dirty = true;
-            } else if (scode === 401) {
-              banner = t_('banner_auth_expired');
-              unreachable = true;
             } else {
-              banner = t_('banner_refresh_http');
+              liveStates[j.jobId] = st;
+            }
+          });
+        } else if (code === 404) {
+          var authToken = token || ScriptApp.getOAuthToken();
+          var activeSet = {};
+          var fallbackEntries = [];
+          activeIds.forEach(function (id) {
+            activeSet[id] = true;
+            fallbackEntries.push({
+              key: 'job:' + id,
+              host: 'ocr',
+              request: {
+                url: OCR_URL + '/jobs/' + encodeURIComponent(id),
+                method: 'get',
+                headers: { Authorization: 'Bearer ' + authToken },
+                muteHttpExceptions: true
+              }
+            });
+          });
+          var fallbackResults = executeRequestBatch_(fallbackEntries, { forceFetchAll: true });
+          jobs.forEach(function (j) {
+            if (!j || isTerminalStatus_(j.status) || !activeSet[j.jobId]) return;
+            var entryRes = fallbackResults['job:' + j.jobId];
+            if (!entryRes || entryRes.error || !entryRes.response) {
+              banner = t_('banner_server_unreachable');
+              unreachable = true;
+              return;
+            }
+            try {
+              var sres = entryRes.response;
+              var scode = sres.getResponseCode();
+              if (scode === 200) {
+                var st = parseJsonSafe_(sres.getContentText());
+                if (st.status === 'done' || st.status === 'error') {
+                  cacheTerminalJob_(j, st);
+                  dirty = true;
+                } else {
+                  liveStates[j.jobId] = st;
+                }
+              } else if (scode === 404) {
+                j.status = 'expired';
+                j.finishedAt = Date.now();
+                dirty = true;
+              } else if (scode === 401) {
+                banner = t_('banner_auth_expired');
+                unreachable = true;
+              } else {
+                banner = t_('banner_refresh_http');
+                unreachable = true;
+              }
+            } catch (err) {
+              banner = t_('banner_server_unreachable');
               unreachable = true;
             }
-          } catch (err) {
-            banner = t_('banner_server_unreachable');
-            unreachable = true;
-          }
-        });
-      } else if (code === 401) {
-        banner = t_('banner_auth_expired');
-        unreachable = true;
-      } else if (code === 503) {
-        banner = t_('banner_server_unavailable');
-        unreachable = true;
-      } else {
-        banner = t_('banner_refresh_http');
+          });
+        } else if (code === 401) {
+          banner = t_('banner_auth_expired');
+          unreachable = true;
+        } else if (code === 503) {
+          banner = t_('banner_server_unavailable');
+          unreachable = true;
+        } else {
+          banner = t_('banner_refresh_http');
+          unreachable = true;
+        }
+      } catch (err) {
+        banner = t_('banner_server_unreachable');
         unreachable = true;
       }
-    } catch (err) {
-      banner = t_('banner_server_unreachable');
-      unreachable = true;
     }
   }
 
@@ -928,6 +1140,22 @@ function syncActiveJobs_(jobs, opts) {
     unreachable: unreachable,
     dirty: dirty
   };
+}
+
+function syncActiveJobs_(jobs, opts) {
+  var prep = prepareSyncActiveJobs_(jobs, opts);
+  var statusResult = null;
+  var token = null;
+  if (prep.activeIds.length > 0) {
+    token = ScriptApp.getOAuthToken();
+    var batchRes = executeRequestBatch_([{
+      key: 'status',
+      host: 'ocr',
+      request: buildJobsStatusReq_(prep.activeIds, token)
+    }]);
+    statusResult = batchRes.status;
+  }
+  return applySyncActiveJobsResponse_(prep, statusResult, token);
 }
 
 function countActiveJobs_(jobs) {
@@ -1041,8 +1269,7 @@ function orderLangs_(langs) {
   return ordered;
 }
 
-/** Fetches and caches server languages and active-job limit from GET /health. */
-function getServerHealth_() {
+function readCachedServerHealth_() {
   var cache = CacheService.getScriptCache();
   try {
     var cached = cache.get(HEALTH_CACHE_KEY);
@@ -1054,12 +1281,16 @@ function getServerHealth_() {
       }
     }
   } catch (err) { /* ignore corrupt cache */ }
+  return null;
+}
+
+function parseServerHealthResponse_(res) {
   var result = {
     languages: FALLBACK_LANGS.slice(),
     maxActiveJobs: FALLBACK_MAX_ACTIVE_JOBS
   };
+  if (!res) return result;
   try {
-    var res = UrlFetchApp.fetch(OCR_URL + '/health', { muteHttpExceptions: true });
     if (res.getResponseCode() === 200) {
       var body = JSON.parse(res.getContentText());
       var gotAny = false;
@@ -1075,11 +1306,23 @@ function getServerHealth_() {
         gotAny = true;
       }
       if (gotAny) {
-        try { cache.put(HEALTH_CACHE_KEY, JSON.stringify(result), LANG_CACHE_TTL_S); } catch (err) { /* ignore */ }
+        try { CacheService.getScriptCache().put(HEALTH_CACHE_KEY, JSON.stringify(result), LANG_CACHE_TTL_S); } catch (err) { /* ignore */ }
       }
     }
   } catch (err) { /* fall back to default server settings */ }
   return result;
+}
+
+/** Fetches and caches server languages and active-job limit from GET /health. */
+function getServerHealth_() {
+  var cached = readCachedServerHealth_();
+  if (cached) return cached;
+  try {
+    var res = UrlFetchApp.fetch(OCR_URL + '/health', { muteHttpExceptions: true });
+    return parseServerHealthResponse_(res);
+  } catch (err) {
+    return parseServerHealthResponse_(null);
+  }
 }
 
 /** Returns installed server language codes, cached in ScriptCache with a 4-language fallback. */
@@ -1284,34 +1527,21 @@ function formatButtonFileName_(title) {
 }
 
 /** Fetches md5Checksum and appProperties for permitted PDFs in one parallel wave via Drive v3 REST API. */
-function fetchOurResults_(ids) {
+function fetchOurResults_(ids, token) {
   var out = {};
   if (!ids || !ids.length) return out;
-  var token = ScriptApp.getOAuthToken();
-  var reqs = ids.map(function (id) {
+  var authToken = token || ScriptApp.getOAuthToken();
+  var entries = ids.map(function (id, idx) {
     return {
-      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?fields=md5Checksum,appProperties&supportsAllDrives=true',
-      method: 'get',
-      headers: { Authorization: 'Bearer ' + token },
-      muteHttpExceptions: true
+      key: 'our:' + idx,
+      host: 'drive',
+      request: buildDriveOurResultReq_(id, authToken)
     };
   });
-  try {
-    var responses = UrlFetchApp.fetchAll(reqs);
-    for (var i = 0; i < ids.length; i++) {
-      try {
-        var res = responses[i];
-        if (res && res.getResponseCode() === 200) {
-          var f = JSON.parse(res.getContentText());
-          var p = f.appProperties || {};
-          out[ids[i]] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === f.md5Checksum);
-        } else {
-          out[ids[i]] = false;
-        }
-      } catch (err) { out[ids[i]] = false; }
-    }
-  } catch (err) {
-    for (var j = 0; j < ids.length; j++) out[ids[j]] = false;
+  var batchRes = executeRequestBatch_(entries, { forceFetchAll: true });
+  for (var i = 0; i < ids.length; i++) {
+    var entryRes = batchRes['our:' + i];
+    out[ids[i]] = (entryRes && !entryRes.error) ? parseOurResultResponse_(entryRes.response) : false;
   }
   return out;
 }
@@ -1395,15 +1625,7 @@ function savePending_(entriesOrIds, action, lang, batchNotice) {
 
 function clearPending_() { PropertiesService.getUserProperties().deleteProperty(PROP_PENDING); }
 
-/** Resolves granted Google Drive PDF shortcuts to their underlying target PDFs in at most two batched waves. */
-function resolveSelectedItems_(rawItems) {
-  var input = (rawItems || []).slice(0, MAX_SELECTION);
-  var out = {
-    items: [],
-    prefetchedOurResults: {},
-    aliasMap: {},
-    authFailed: false
-  };
+function collectShortcutIndexes_(input) {
   var shortcutIndexes = [];
   for (var i = 0; i < input.length; i++) {
     var raw = input[i];
@@ -1411,149 +1633,16 @@ function resolveSelectedItems_(rawItems) {
       shortcutIndexes.push(i);
     }
   }
-  var resolvedByIndex = {};
-  if (shortcutIndexes.length) {
-    var token = ScriptApp.getOAuthToken();
-    var wave1Reqs = shortcutIndexes.map(function (idx) {
-      var it = input[idx];
-      return {
-        url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(it.id) +
-          '?fields=id,name,mimeType,shortcutDetails&supportsAllDrives=true',
-        method: 'get',
-        headers: { Authorization: 'Bearer ' + token },
-        muteHttpExceptions: true
-      };
-    });
-    var wave1Res = [];
-    try {
-      wave1Res = UrlFetchApp.fetchAll(wave1Reqs);
-    } catch (err) {
-      wave1Res = [];
-    }
-    var targetLookups = [];
-    for (var w = 0; w < shortcutIndexes.length; w++) {
-      var idx = shortcutIndexes[w];
-      var srcItem = input[idx];
-      var res1 = wave1Res[w];
-      if (!res1) {
-        resolvedByIndex[idx] = {
-          id: srcItem.id,
-          title: srcItem.title,
-          mimeType: SHORTCUT,
-          addonHasFileScopePermission: true,
-          _shortcutLookupError: true
-        };
-        continue;
-      }
-      var code1 = res1.getResponseCode();
-      if (code1 === 401) {
-        out.authFailed = true;
-        return out;
-      }
-      if (code1 !== 200) {
-        resolvedByIndex[idx] = {
-          id: srcItem.id,
-          title: srcItem.title,
-          mimeType: SHORTCUT,
-          addonHasFileScopePermission: true,
-          _shortcutLookupError: true
-        };
-        continue;
-      }
-      var meta1 = parseJsonSafe_(res1.getContentText());
-      var details = meta1.shortcutDetails || {};
-      var targetId = typeof details.targetId === 'string' ? details.targetId : '';
-      var targetMime = typeof details.targetMimeType === 'string' ? details.targetMimeType : '';
-      if (meta1.mimeType === SHORTCUT && targetId && targetMime === PDF) {
-        targetLookups.push({ idx: idx, srcItem: srcItem, targetId: targetId });
-      } else {
-        resolvedByIndex[idx] = {
-          id: srcItem.id,
-          title: srcItem.title,
-          mimeType: targetMime || SHORTCUT,
-          addonHasFileScopePermission: true,
-          _shortcutNonPdf: true
-        };
-      }
-    }
-    if (targetLookups.length) {
-      var wave2Reqs = targetLookups.map(function (entry) {
-        return {
-          url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(entry.targetId) +
-            '?fields=id,name,mimeType,md5Checksum,appProperties&supportsAllDrives=true',
-          method: 'get',
-          headers: { Authorization: 'Bearer ' + token },
-          muteHttpExceptions: true
-        };
-      });
-      var wave2Res = [];
-      try {
-        wave2Res = UrlFetchApp.fetchAll(wave2Reqs);
-      } catch (err) {
-        wave2Res = [];
-      }
-      for (var t = 0; t < targetLookups.length; t++) {
-        var lookup = targetLookups[t];
-        var res2 = wave2Res[t];
-        var titleFallback = String(lookup.srcItem.title || 'PDF').slice(0, MAX_TITLE_LEN);
-        if (!res2) {
-          resolvedByIndex[lookup.idx] = {
-            id: lookup.srcItem.id,
-            title: lookup.srcItem.title,
-            mimeType: SHORTCUT,
-            addonHasFileScopePermission: true,
-            _shortcutLookupError: true
-          };
-          continue;
-        }
-        var code2 = res2.getResponseCode();
-        if (code2 === 401) {
-          out.authFailed = true;
-          return out;
-        }
-        if (code2 === 200) {
-          var meta2 = parseJsonSafe_(res2.getContentText());
-          if (meta2.mimeType === PDF) {
-            var p = meta2.appProperties || {};
-            resolvedByIndex[lookup.idx] = {
-              id: lookup.targetId,
-              title: String(meta2.name || titleFallback).slice(0, MAX_TITLE_LEN),
-              mimeType: PDF,
-              addonHasFileScopePermission: true,
-              _shortcutId: lookup.srcItem.id
-            };
-            out.prefetchedOurResults[lookup.targetId] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta2.md5Checksum);
-          } else {
-            resolvedByIndex[lookup.idx] = {
-              id: lookup.srcItem.id,
-              title: lookup.srcItem.title,
-              mimeType: meta2.mimeType || SHORTCUT,
-              addonHasFileScopePermission: true,
-              _shortcutNonPdf: true
-            };
-          }
-        } else if (code2 === 403 || code2 === 404) {
-          resolvedByIndex[lookup.idx] = {
-            id: lookup.targetId,
-            title: titleFallback,
-            mimeType: PDF,
-            addonHasFileScopePermission: false,
-            _shortcutId: lookup.srcItem.id,
-            _pendingSource: 'recovery'
-          };
-        } else {
-          resolvedByIndex[lookup.idx] = {
-            id: lookup.srcItem.id,
-            title: lookup.srcItem.title,
-            mimeType: SHORTCUT,
-            addonHasFileScopePermission: true,
-            _shortcutLookupError: true
-          };
-        }
-      }
-    }
-  }
+  return shortcutIndexes;
+}
 
+function finalizeResolvedSelection_(input, resolvedByIndex, prefetchedOurResults) {
+  var out = {
+    items: [],
+    prefetchedOurResults: prefetchedOurResults || {},
+    aliasMap: {},
+    authFailed: false
+  };
   var dedupedById = {};
   for (var k = 0; k < input.length; k++) {
     var candidate = Object.prototype.hasOwnProperty.call(resolvedByIndex, k) ? resolvedByIndex[k] : input[k];
@@ -1578,50 +1667,164 @@ function resolveSelectedItems_(rawItems) {
   return out;
 }
 
-/** Fetches Drive v3 metadata for unselected recovery entries in up to two parallel UrlFetchApp.fetchAll waves. */
-function fetchRecoveryItemsBatch_(entries, token) {
-  var list = entries || [];
-  var results = new Array(list.length);
-  if (!list.length) return results;
-
-  var wave1Items = [];
-  for (var i = 0; i < list.length; i++) {
-    var entry = list[i];
-    if (!entry || !entry.id) {
-      results[i] = { status: 'denied', code: 404 };
+/** Completes shortcut resolution given Wave 1 responses (running Wave 2 target lookups when needed). */
+function finishResolveSelectedItems_(input, shortcutIndexes, wave1ResByPos, token) {
+  var resolvedByIndex = {};
+  var prefetchedOurResults = {};
+  var targetLookups = [];
+  for (var w = 0; w < shortcutIndexes.length; w++) {
+    var idx = shortcutIndexes[w];
+    var srcItem = input[idx];
+    var res1 = wave1ResByPos[w];
+    if (!res1) {
+      resolvedByIndex[idx] = {
+        id: srcItem.id,
+        title: srcItem.title,
+        mimeType: SHORTCUT,
+        addonHasFileScopePermission: true,
+        _shortcutLookupError: true
+      };
+      continue;
+    }
+    var code1 = res1.getResponseCode();
+    if (code1 === 401) {
+      return { items: [], prefetchedOurResults: {}, aliasMap: {}, authFailed: true };
+    }
+    if (code1 !== 200) {
+      resolvedByIndex[idx] = {
+        id: srcItem.id,
+        title: srcItem.title,
+        mimeType: SHORTCUT,
+        addonHasFileScopePermission: true,
+        _shortcutLookupError: true
+      };
+      continue;
+    }
+    var meta1 = parseJsonSafe_(res1.getContentText());
+    var details = meta1.shortcutDetails || {};
+    var targetId = typeof details.targetId === 'string' ? details.targetId : '';
+    var targetMime = typeof details.targetMimeType === 'string' ? details.targetMimeType : '';
+    if (meta1.mimeType === SHORTCUT && targetId && targetMime === PDF) {
+      targetLookups.push({ idx: idx, srcItem: srcItem, targetId: targetId });
     } else {
-      wave1Items.push({ idx: i, entry: entry });
+      resolvedByIndex[idx] = {
+        id: srcItem.id,
+        title: srcItem.title,
+        mimeType: targetMime || SHORTCUT,
+        addonHasFileScopePermission: true,
+        _shortcutNonPdf: true
+      };
     }
   }
-  if (!wave1Items.length) return results;
+  if (targetLookups.length) {
+    var authToken = token || ScriptApp.getOAuthToken();
+    var wave2Reqs = targetLookups.map(function (entry) {
+      return buildDriveTargetReq_(entry.targetId, authToken);
+    });
+    var wave2Res = [];
+    try {
+      wave2Res = UrlFetchApp.fetchAll(wave2Reqs);
+    } catch (err) {
+      wave2Res = [];
+    }
+    for (var t = 0; t < targetLookups.length; t++) {
+      var lookup = targetLookups[t];
+      var res2 = wave2Res[t];
+      var titleFallback = String(lookup.srcItem.title || 'PDF').slice(0, MAX_TITLE_LEN);
+      if (!res2) {
+        resolvedByIndex[lookup.idx] = {
+          id: lookup.srcItem.id,
+          title: lookup.srcItem.title,
+          mimeType: SHORTCUT,
+          addonHasFileScopePermission: true,
+          _shortcutLookupError: true
+        };
+        continue;
+      }
+      var code2 = res2.getResponseCode();
+      if (code2 === 401) {
+        return { items: [], prefetchedOurResults: {}, aliasMap: {}, authFailed: true };
+      }
+      if (code2 === 200) {
+        var meta2 = parseJsonSafe_(res2.getContentText());
+        if (meta2.mimeType === PDF) {
+          var p = meta2.appProperties || {};
+          resolvedByIndex[lookup.idx] = {
+            id: lookup.targetId,
+            title: String(meta2.name || titleFallback).slice(0, MAX_TITLE_LEN),
+            mimeType: PDF,
+            addonHasFileScopePermission: true,
+            _shortcutId: lookup.srcItem.id
+          };
+          prefetchedOurResults[lookup.targetId] = !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta2.md5Checksum);
+        } else {
+          resolvedByIndex[lookup.idx] = {
+            id: lookup.srcItem.id,
+            title: lookup.srcItem.title,
+            mimeType: meta2.mimeType || SHORTCUT,
+            addonHasFileScopePermission: true,
+            _shortcutNonPdf: true
+          };
+        }
+      } else if (code2 === 403 || code2 === 404) {
+        resolvedByIndex[lookup.idx] = {
+          id: lookup.targetId,
+          title: titleFallback,
+          mimeType: PDF,
+          addonHasFileScopePermission: false,
+          _shortcutId: lookup.srcItem.id,
+          _pendingSource: 'recovery'
+        };
+      } else {
+        resolvedByIndex[lookup.idx] = {
+          id: lookup.srcItem.id,
+          title: lookup.srcItem.title,
+          mimeType: SHORTCUT,
+          addonHasFileScopePermission: true,
+          _shortcutLookupError: true
+        };
+      }
+    }
+  }
+  return finalizeResolvedSelection_(input, resolvedByIndex, prefetchedOurResults);
+}
 
-  var authToken = token || ScriptApp.getOAuthToken();
-  var wave1Reqs = wave1Items.map(function (item) {
-    return {
-      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(item.entry.id) +
-        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
-      method: 'get',
-      headers: { Authorization: 'Bearer ' + authToken },
-      muteHttpExceptions: true
-    };
+/** Resolves granted Google Drive PDF shortcuts to their underlying target PDFs in at most two batched waves. */
+function resolveSelectedItems_(rawItems) {
+  var input = (rawItems || []).slice(0, MAX_SELECTION);
+  var shortcutIndexes = collectShortcutIndexes_(input);
+  if (!shortcutIndexes.length) {
+    return finalizeResolvedSelection_(input, {}, {});
+  }
+  var token = ScriptApp.getOAuthToken();
+  var wave1Reqs = shortcutIndexes.map(function (idx) {
+    return buildDriveShortcutReq_(input[idx].id, token);
   });
-
-  var wave1Res;
+  var wave1Res = [];
   try {
-    wave1Res = UrlFetchApp.fetchAll(wave1Reqs) || [];
+    wave1Res = UrlFetchApp.fetchAll(wave1Reqs);
   } catch (err) {
-    var errMsg1 = String((err && err.message) || err).slice(0, 140);
-    for (var e1 = 0; e1 < wave1Items.length; e1++) {
-      results[wave1Items[e1].idx] = { status: 'error', message: errMsg1 };
-    }
-    return results;
+    wave1Res = [];
   }
+  return finishResolveSelectedItems_(input, shortcutIndexes, wave1Res, token);
+}
 
+/** Processes recovery Wave 1 responses and runs Wave 2 target lookups for any recovery shortcuts. */
+function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, authToken) {
   var wave2Lookups = [];
   var authFailed = false;
   for (var w = 0; w < wave1Items.length; w++) {
     var item1 = wave1Items[w];
-    var res1 = wave1Res[w];
+    var entryRes = wave1ResultsByPos[w];
+    if (!entryRes) {
+      results[item1.idx] = { status: 'error' };
+      continue;
+    }
+    if (entryRes.error) {
+      results[item1.idx] = { status: 'error', message: String((entryRes.error && entryRes.error.message) || entryRes.error).slice(0, 140) };
+      continue;
+    }
+    var res1 = entryRes.response;
     if (!res1) {
       results[item1.idx] = { status: 'error' };
       continue;
@@ -1676,13 +1879,7 @@ function fetchRecoveryItemsBatch_(entries, token) {
   if (!wave2Lookups.length) return results;
 
   var wave2Reqs = wave2Lookups.map(function (lookup) {
-    return {
-      url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(lookup.targetId) +
-        '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
-      method: 'get',
-      headers: { Authorization: 'Bearer ' + authToken },
-      muteHttpExceptions: true
-    };
+    return buildDriveRecoveryReq_(lookup.targetId, authToken);
   });
 
   var wave2Res;
@@ -1732,6 +1929,36 @@ function fetchRecoveryItemsBatch_(entries, token) {
   }
 
   return results;
+}
+
+/** Fetches Drive v3 metadata for unselected recovery entries in up to two parallel UrlFetchApp.fetchAll waves. */
+function fetchRecoveryItemsBatch_(entries, token) {
+  var list = entries || [];
+  var results = new Array(list.length);
+  if (!list.length) return results;
+
+  var wave1Items = [];
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i];
+    if (!entry || !entry.id) {
+      results[i] = { status: 'denied', code: 404 };
+    } else {
+      wave1Items.push({ idx: i, entry: entry });
+    }
+  }
+  if (!wave1Items.length) return results;
+
+  var authToken = token || ScriptApp.getOAuthToken();
+  var batchEntries = wave1Items.map(function (item, pos) {
+    return {
+      key: 'rec:' + pos,
+      host: 'drive',
+      request: buildDriveRecoveryReq_(item.entry.id, authToken)
+    };
+  });
+  var batchRes = executeRequestBatch_(batchEntries, { forceFetchAll: true });
+  var wave1ResultsByPos = wave1Items.map(function (_, pos) { return batchRes['rec:' + pos]; });
+  return finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, authToken);
 }
 
 /** Fetches Drive v3 metadata for a single unselected recovery file using the drive.file OAuth token. */
@@ -1791,37 +2018,69 @@ function reconcilePendingQueue_(allItems, options) {
     ourResults[id] = resolved.prefetchedOurResults[id];
   });
   var permittedIds = [];
+  var permittedSeen = {};
+  var needOurResults = (pending.action === 'replace' || pending.action === 'revert');
+  var recoveryEntries = [];
   pending.entries.forEach(function (entry) {
     var it = itemsById[entry.id];
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
-        it.addonHasFileScopePermission === true &&
-        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
-      permittedIds.push(it.id);
+    if (it) {
+      if (needOurResults && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
+          it.addonHasFileScopePermission === true &&
+          !Object.prototype.hasOwnProperty.call(ourResults, it.id) &&
+          !permittedSeen[it.id]) {
+        permittedSeen[it.id] = true;
+        permittedIds.push(it.id);
+      }
+    } else if (entry.source === 'recovery') {
+      recoveryEntries.push(entry);
     }
   });
-  if (permittedIds.length) {
-    var fetchedOur = (pending.action === 'replace' || pending.action === 'revert') ? fetchOurResults_(permittedIds) : {};
-    Object.keys(fetchedOur).forEach(function (id) {
-      ourResults[id] = fetchedOur[id];
-    });
+
+  var recoveryLookupsById = {};
+  var recoveryResults = new Array(recoveryEntries.length);
+  var recoveryWave1Items = [];
+  for (var ri = 0; ri < recoveryEntries.length; ri++) {
+    var recEntry = recoveryEntries[ri];
+    if (!recEntry || !recEntry.id) {
+      recoveryResults[ri] = { status: 'denied', code: 404 };
+    } else {
+      recoveryWave1Items.push({ idx: ri, entry: recEntry });
+    }
+  }
+
+  if (permittedIds.length || recoveryWave1Items.length) {
+    var token = ScriptApp.getOAuthToken();
+    var combinedBatch = [];
+    for (var pi = 0; pi < permittedIds.length; pi++) {
+      combinedBatch.push({
+        key: 'our:' + pi,
+        host: 'drive',
+        request: buildDriveOurResultReq_(permittedIds[pi], token)
+      });
+    }
+    for (var rw = 0; rw < recoveryWave1Items.length; rw++) {
+      combinedBatch.push({
+        key: 'rec:' + rw,
+        host: 'drive',
+        request: buildDriveRecoveryReq_(recoveryWave1Items[rw].entry.id, token)
+      });
+    }
+    var combinedRes = executeRequestBatch_(combinedBatch, { forceFetchAll: true });
+    for (var po = 0; po < permittedIds.length; po++) {
+      var ourRes = combinedRes['our:' + po];
+      ourResults[permittedIds[po]] = (ourRes && !ourRes.error) ? parseOurResultResponse_(ourRes.response) : false;
+    }
+    if (recoveryWave1Items.length) {
+      var recWave1ByPos = recoveryWave1Items.map(function (_, pos) { return combinedRes['rec:' + pos]; });
+      finishRecoveryBatchFromWave1_(recoveryResults, recoveryWave1Items, recWave1ByPos, token);
+    }
+  }
+  for (var r = 0; r < recoveryEntries.length; r++) {
+    recoveryLookupsById[recoveryEntries[r].id] = recoveryResults[r];
   }
   result.prefetchedOurResults = ourResults;
 
   var eligible = [];
-  var recoveryEntries = [];
-  pending.entries.forEach(function (entry) {
-    if (!itemsById[entry.id] && entry.source === 'recovery') {
-      recoveryEntries.push(entry);
-    }
-  });
-  var recoveryLookupsById = {};
-  if (recoveryEntries.length) {
-    var token = ScriptApp.getOAuthToken();
-    var batchLookups = fetchRecoveryItemsBatch_(recoveryEntries, token);
-    for (var r = 0; r < recoveryEntries.length; r++) {
-      recoveryLookupsById[recoveryEntries[r].id] = batchLookups[r];
-    }
-  }
 
   pending.entries.forEach(function (entry) {
     if (result.authFailed) return;
@@ -2252,7 +2511,7 @@ function startJobsBatch_(items, action, lang) {
   return out;
 }
 
-function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner, resolvedSelection) {
+function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner, resolvedSelection, prefetchedSync) {
   allItems = allItems || [];
   startedMessages = startedMessages || [];
   startedIds = startedIds || {};
@@ -2264,28 +2523,33 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   pendingAction = pendingAction || 'replace';
 
   var truncated = allItems.length > MAX_SELECTION;
-  var resolved = (resolvedSelection && typeof resolvedSelection === 'object') ? resolvedSelection : resolveSelectedItems_(allItems);
-  if (resolved.authFailed) {
+  var input = allItems.slice(0, MAX_SELECTION);
+  var hasResolvedSelection = !!(resolvedSelection && typeof resolvedSelection === 'object');
+  var resolved = hasResolvedSelection ? resolvedSelection : null;
+  if (resolved && resolved.authFailed) {
     return buildReauthCard_();
   }
-  var items = resolved.items;
-  var queuedSet = {};
-  remainingQueue.forEach(function (id) { queuedSet[id] = true; });
-  var jobs = loadJobs_();
-  var syncBanner = null;
-  var syncUnreachable = false;
-  if (!Object.keys(startedIds).length && hasPendingJobForItems_(items, jobs, startedIds)) {
-    var sync = syncActiveJobs_(jobs);
-    jobs = sync.jobs;
-    syncBanner = sync.banner;
-    syncUnreachable = sync.unreachable;
+  var shortcutIndexes = hasResolvedSelection ? [] : collectShortcutIndexes_(input);
+  var baseItems = hasResolvedSelection ? resolved.items : input;
+
+  var hasPrefetchedSync = !!(prefetchedSync && typeof prefetchedSync === 'object' && Array.isArray(prefetchedSync.jobs));
+  var jobs = hasPrefetchedSync ? prefetchedSync.jobs : loadJobs_();
+  var syncBanner = hasPrefetchedSync ? (prefetchedSync.banner || null) : null;
+  var syncUnreachable = hasPrefetchedSync ? !!prefetchedSync.unreachable : false;
+  var syncPrep = null;
+  var shouldSync = !hasPrefetchedSync && !Object.keys(startedIds).length && (
+    shortcutIndexes.length
+      ? (hasPendingJobForItems_(input, jobs, startedIds) || hasAnyPendingJob_(jobs))
+      : hasPendingJobForItems_(baseItems, jobs, startedIds)
+  );
+  if (shouldSync) {
+    syncPrep = prepareSyncActiveJobs_(jobs);
   }
-  var activeFiles = activeFileActions_(jobs);
-  var latestJobs = latestJobByFile_(jobs);
-  var activeJobCount = countActiveJobs_(jobs);
+  var willPollStatus = !!(syncPrep && syncPrep.activeIds.length > 0);
+  var initialActiveFiles = activeFileActions_(syncPrep ? syncPrep.jobs : jobs);
 
   var ourResults = {};
-  if (resolved.prefetchedOurResults) {
+  if (resolved && resolved.prefetchedOurResults) {
     Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
       ourResults[id] = resolved.prefetchedOurResults[id];
     });
@@ -2295,17 +2559,113 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       ourResults[id] = prefetchedOurResults[id];
     });
   }
+
   var missingIds = [];
-  items.forEach(function (it) {
-    if (it.mimeType !== PDF || startedIds[it.id] || it.addonHasFileScopePermission !== true) return;
-    if (Object.prototype.hasOwnProperty.call(ourResults, it.id)) return;
-    var blockingAction = blockingActionFor_(activeFiles[it.id]);
-    if (!blockingAction || (syncUnreachable && blockingAction === 'replace')) {
+  var missingSeen = {};
+  baseItems.forEach(function (it) {
+    if (!it || it.mimeType !== PDF || startedIds[it.id] || it.addonHasFileScopePermission !== true) return;
+    if (Object.prototype.hasOwnProperty.call(ourResults, it.id) || missingSeen[it.id]) return;
+    var blockingAction = blockingActionFor_(initialActiveFiles[it.id]);
+    if (!blockingAction || willPollStatus || (syncUnreachable && blockingAction === 'replace')) {
+      missingSeen[it.id] = true;
       missingIds.push(it.id);
     }
   });
-  if (missingIds.length) {
-    var fetched = fetchOurResults_(missingIds);
+
+  var cachedHealth = readCachedServerHealth_();
+  var needHealth = !cachedHealth;
+  var wave1Batch = [];
+  var token = null;
+  if (shortcutIndexes.length || missingIds.length || willPollStatus) {
+    token = ScriptApp.getOAuthToken();
+  }
+  for (var si = 0; si < shortcutIndexes.length; si++) {
+    wave1Batch.push({
+      key: 'sc:' + si,
+      host: 'drive',
+      request: buildDriveShortcutReq_(input[shortcutIndexes[si]].id, token)
+    });
+  }
+  for (var mi = 0; mi < missingIds.length; mi++) {
+    wave1Batch.push({
+      key: 'our:' + mi,
+      host: 'drive',
+      request: buildDriveOurResultReq_(missingIds[mi], token)
+    });
+  }
+  if (willPollStatus) {
+    wave1Batch.push({
+      key: 'status',
+      host: 'ocr',
+      request: buildJobsStatusReq_(syncPrep.activeIds, token)
+    });
+  }
+  if (needHealth) {
+    wave1Batch.push({
+      key: 'health',
+      host: 'ocr',
+      request: buildHealthReq_()
+    });
+  }
+
+  var wave1Results = wave1Batch.length ? executeRequestBatch_(wave1Batch) : {};
+
+  if (!hasResolvedSelection) {
+    if (shortcutIndexes.length) {
+      var scWave1ByPos = shortcutIndexes.map(function (_, pos) {
+        var entryRes = wave1Results['sc:' + pos];
+        return (entryRes && !entryRes.error) ? entryRes.response : null;
+      });
+      resolved = finishResolveSelectedItems_(input, shortcutIndexes, scWave1ByPos, token);
+      if (resolved.authFailed) {
+        return buildReauthCard_();
+      }
+      if (resolved.prefetchedOurResults) {
+        Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
+          ourResults[id] = resolved.prefetchedOurResults[id];
+        });
+      }
+    } else {
+      resolved = finalizeResolvedSelection_(input, {}, {});
+    }
+  }
+
+  for (var mo = 0; mo < missingIds.length; mo++) {
+    var ourEntryRes = wave1Results['our:' + mo];
+    ourResults[missingIds[mo]] = (ourEntryRes && !ourEntryRes.error) ? parseOurResultResponse_(ourEntryRes.response) : false;
+  }
+
+  if (syncPrep) {
+    var sync = applySyncActiveJobsResponse_(syncPrep, willPollStatus ? wave1Results.status : null, token);
+    jobs = sync.jobs;
+    syncBanner = sync.banner;
+    syncUnreachable = sync.unreachable;
+  }
+
+  var serverHealth = cachedHealth || parseServerHealthResponse_(
+    (wave1Results.health && !wave1Results.health.error) ? wave1Results.health.response : null
+  );
+
+  var items = resolved.items;
+  var queuedSet = {};
+  remainingQueue.forEach(function (id) { queuedSet[id] = true; });
+  var activeFiles = activeFileActions_(jobs);
+  var latestJobs = latestJobByFile_(jobs);
+  var activeJobCount = countActiveJobs_(jobs);
+
+  var stillMissingIds = [];
+  var stillMissingSeen = {};
+  items.forEach(function (it) {
+    if (!it || it.mimeType !== PDF || startedIds[it.id] || it.addonHasFileScopePermission !== true) return;
+    if (Object.prototype.hasOwnProperty.call(ourResults, it.id) || stillMissingSeen[it.id]) return;
+    var blockingAction = blockingActionFor_(activeFiles[it.id]);
+    if (!blockingAction || (syncUnreachable && blockingAction === 'replace')) {
+      stillMissingSeen[it.id] = true;
+      stillMissingIds.push(it.id);
+    }
+  });
+  if (stillMissingIds.length) {
+    var fetched = fetchOurResults_(stillMissingIds, token);
     Object.keys(fetched).forEach(function (id) {
       ourResults[id] = fetched[id];
     });
@@ -2438,7 +2798,6 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   card.addSection(summarySection);
 
-  var serverHealth = getServerHealth_();
   var promoteFlatten = needsFlattenCount > 0 && toFlatten > 0;
   var freshStartCount = toStart - needsFlattenCount;
   var startInPrimary = toStart > 0 && (!promoteFlatten || freshStartCount > 0);
@@ -2593,46 +2952,121 @@ function notify_(text) {
  */
 function runAction_(e, action) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var resolved = resolveSelectedItems_(allItems);
-  if (resolved.authFailed) {
-    return CardService.newActionResponseBuilder()
-      .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
-      .build();
-  }
-  var items = resolved.items;
+  var input = allItems.slice(0, MAX_SELECTION);
+  var shortcutIndexes = collectShortcutIndexes_(input);
   var formLangs = extractLangSelection_(e);
   var lang = (formLangs && formLangs.length) ? formLangs.join('+') : getUserLang_();
   var jobs = loadJobs_();
   var activeFiles = activeFileActions_(jobs);
-  var needsSync = items.some(function (it) {
+  var needsSync = input.some(function (it) {
     if (!it || it.mimeType !== PDF) return false;
     var entry = activeFiles[it.id];
     if (!entry) return false;
     if (action === 'flatten') return !!(entry.flatten || blockingActionFor_(entry));
     return (action === 'replace' || action === 'revert') && !!blockingActionFor_(entry);
   });
+  if (!needsSync && shortcutIndexes.length) {
+    needsSync = Object.keys(activeFiles).some(function (fileId) {
+      var entry = activeFiles[fileId];
+      if (!entry) return false;
+      if (action === 'flatten') return !!(entry.flatten || blockingActionFor_(entry));
+      return (action === 'replace' || action === 'revert') && !!blockingActionFor_(entry);
+    });
+  }
+  var syncPrep = needsSync ? prepareSyncActiveJobs_(jobs) : null;
+  var willPollStatus = !!(syncPrep && syncPrep.activeIds.length > 0);
+  var initialActiveFiles = activeFileActions_(syncPrep ? syncPrep.jobs : jobs);
+
+  var needOurResults = (action === 'replace' || action === 'revert');
+  var permittedIds = [];
+  var permittedSeen = {};
+  if (needOurResults) {
+    input.forEach(function (it) {
+      if (!it || it.mimeType !== PDF || it.addonHasFileScopePermission !== true || permittedSeen[it.id]) return;
+      if (!blockingActionFor_(initialActiveFiles[it.id]) || willPollStatus) {
+        permittedSeen[it.id] = true;
+        permittedIds.push(it.id);
+      }
+    });
+  }
+
+  var wave1Batch = [];
+  var token = null;
+  if (shortcutIndexes.length || permittedIds.length || willPollStatus) {
+    token = ScriptApp.getOAuthToken();
+  }
+  for (var si = 0; si < shortcutIndexes.length; si++) {
+    wave1Batch.push({
+      key: 'sc:' + si,
+      host: 'drive',
+      request: buildDriveShortcutReq_(input[shortcutIndexes[si]].id, token)
+    });
+  }
+  for (var pi = 0; pi < permittedIds.length; pi++) {
+    wave1Batch.push({
+      key: 'our:' + pi,
+      host: 'drive',
+      request: buildDriveOurResultReq_(permittedIds[pi], token)
+    });
+  }
+  if (willPollStatus) {
+    wave1Batch.push({
+      key: 'status',
+      host: 'ocr',
+      request: buildJobsStatusReq_(syncPrep.activeIds, token)
+    });
+  }
+  var wave1Results = wave1Batch.length ? executeRequestBatch_(wave1Batch) : {};
+
+  var resolved;
+  if (shortcutIndexes.length) {
+    var scWave1ByPos = shortcutIndexes.map(function (_, pos) {
+      var entryRes = wave1Results['sc:' + pos];
+      return (entryRes && !entryRes.error) ? entryRes.response : null;
+    });
+    resolved = finishResolveSelectedItems_(input, shortcutIndexes, scWave1ByPos, token);
+  } else {
+    resolved = finalizeResolvedSelection_(input, {}, {});
+  }
+  if (resolved.authFailed) {
+    return CardService.newActionResponseBuilder()
+      .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
+      .build();
+  }
+  var items = resolved.items;
+
   var initialSync = null;
-  if (needsSync) {
-    initialSync = syncActiveJobs_(jobs);
+  if (syncPrep) {
+    initialSync = applySyncActiveJobsResponse_(syncPrep, willPollStatus ? wave1Results.status : null, token);
     jobs = initialSync.jobs;
     activeFiles = activeFileActions_(jobs);
   }
+
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false, activeLimit: false };
   var needAccessEntries = [];
   var ourResults = {};
   Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
     ourResults[id] = resolved.prefetchedOurResults[id];
   });
-  var permittedIds = [];
-  items.forEach(function (it) {
-    if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
-        it.addonHasFileScopePermission === true &&
-        !Object.prototype.hasOwnProperty.call(ourResults, it.id)) {
-      permittedIds.push(it.id);
-    }
-  });
-  if (permittedIds.length) {
-    var fetchedOur = (action === 'replace' || action === 'revert') ? fetchOurResults_(permittedIds) : {};
+  for (var po = 0; po < permittedIds.length; po++) {
+    var ourRes = wave1Results['our:' + po];
+    ourResults[permittedIds[po]] = (ourRes && !ourRes.error) ? parseOurResultResponse_(ourRes.response) : false;
+  }
+  var stillPermittedIds = [];
+  var stillPermittedSeen = {};
+  if (needOurResults) {
+    items.forEach(function (it) {
+      if (it && it.mimeType === PDF && !blockingActionFor_(activeFiles[it.id]) &&
+          it.addonHasFileScopePermission === true &&
+          !Object.prototype.hasOwnProperty.call(ourResults, it.id) &&
+          !stillPermittedSeen[it.id]) {
+        stillPermittedSeen[it.id] = true;
+        stillPermittedIds.push(it.id);
+      }
+    });
+  }
+  if (stillPermittedIds.length) {
+    var fetchedOur = fetchOurResults_(stillPermittedIds, token);
     Object.keys(fetchedOur).forEach(function (id) {
       ourResults[id] = fetchedOur[id];
     });
@@ -2671,15 +3105,16 @@ function runAction_(e, action) {
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
       .build();
   }
+  var currentJobs = createdJobs.length ? loadJobs_() : jobs;
+  var mergedSync = initialSync ? mergeSyncSnapshotWithNewJobs_(initialSync, createdJobs, currentJobs) : null;
   var activeLimitSync = null;
   if (needAccessEntries.length && !capacityLimited) {
-    var currentJobs = createdJobs.length ? loadJobs_() : jobs;
     var activeCount = countActiveJobs_(currentJobs);
     if (activeCount > 0) {
       var maxActiveJobs = getMaxActiveJobs_();
       if (activeCount >= maxActiveJobs) {
-        if (initialSync && !createdJobs.length) {
-          activeLimitSync = initialSync;
+        if (mergedSync) {
+          activeLimitSync = mergedSync;
         } else {
           var syncOpts = createdJobs.length ? buildFreshStatusOpts_(createdJobs) : undefined;
           activeLimitSync = syncActiveJobs_(currentJobs, syncOpts);
@@ -2712,9 +3147,10 @@ function runAction_(e, action) {
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(needAccessEntries[0].id).build();
   }
   var summary = formatBatchSummary_(action, counts);
+  var reusableSync = activeLimitSync || mergedSync;
   if (counts.started > 0) {
     var statusNotice = counts.failed > 0 ? formatBatchFailureNotice_(counts) : null;
-    var freshOpts = activeLimitSync || buildFreshStatusOpts_(createdJobs);
+    var freshOpts = reusableSync || buildFreshStatusOpts_(createdJobs);
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(statusNotice, freshOpts)))
@@ -2725,13 +3161,13 @@ function runAction_(e, action) {
     if (counts.activeLimit) {
       return CardService.newActionResponseBuilder()
         .setNotification(CardService.newNotification().setText(summary))
-        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice, activeLimitSync)))
+        .setNavigation(CardService.newNavigation().pushCard(buildStatusCard_(failureNotice, reusableSync)))
         .build();
     }
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(summary))
       .setNavigation(CardService.newNavigation().updateCard(
-        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice, resolved)
+        buildDriveCard_(allItems, [], {}, [], action, ourResults, failureNotice, resolved, reusableSync)
       ))
       .build();
   }
