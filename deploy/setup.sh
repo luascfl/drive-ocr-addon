@@ -9,12 +9,15 @@
 #                       instance metadata). Caddy gets a Let's Encrypt certificate for it on the first request.
 #   OCR_MAX_PAGES       page limit per file (default 60; the smallest Always Free VM does about 15 s per page;
 #                       running server/ocr_server.py directly defaults to 100)
+#   OCR_PARALLEL_BATCHES  concurrent OCR batches per PDF (default 1 for 1 GB RAM VMs; raise on multi-core hosts)
 #   OCR_USER_ACTIVE_MAX, OCR_USER_DAILY_MAX, OCR_QUEUE_MAX   usage limits (defaults 2, 30, 5)
 #   SETUP_SKIP_SYSTEMD=1  install files and packages only (used to test inside a container)
 #   SETUP_SKIP_CADDY=1    do not install or configure Caddy (you bring your own HTTPS proxy)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/dotenv-helpers.sh
+source "$HERE/dotenv-helpers.sh"
 # shellcheck source=deploy/i18n.sh
 . "$HERE/i18n.sh"
 i18n_init ""
@@ -51,11 +54,6 @@ OCR_JOURNALD_CONF="${OCR_JOURNALD_CONF:-/etc/systemd/journald.conf.d/retention.c
 if [ "${SETUP_SKIP_ROOT_CHECK:-0}" != "1" ]; then
   [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 fi
-
-validate_allowed_aud() {
-  local val="$1"
-  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]
-}
 
 if [ -z "${OCR_ALLOWED_AUD:-}" ]; then
   if [ -t 0 ]; then
@@ -134,6 +132,7 @@ After=network.target
 EnvironmentFile=$OCR_ENV_FILE
 Environment=OCR_PORT=8080
 Environment=OCR_MAX_PAGES=${OCR_MAX_PAGES:-60}
+Environment=OCR_PARALLEL_BATCHES=${OCR_PARALLEL_BATCHES:-1}
 Environment=OCR_QUEUE_MAX=${OCR_QUEUE_MAX:-5}
 Environment=OCR_USER_ACTIVE_MAX=${OCR_USER_ACTIVE_MAX:-2}
 Environment=OCR_USER_DAILY_MAX=${OCR_USER_DAILY_MAX:-30}

@@ -4873,6 +4873,14 @@ test('Switching UI language to pt-BR persists in UserProperties and re-renders h
   // Reauth card renders in Portuguese
   const reauthPt = h.ctx.buildReauthCard_();
   assert.equal(reauthPt.header.title, 'Reautorização necessária');
+  const reauthButtonsPt = reauthPt.sections[0].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(reauthButtonsPt.length, 2);
+  assert.equal(reauthButtonsPt[0].text, 'Gerenciar permissões do Google');
+  assert.equal(reauthButtonsPt[0].style, 'FILLED');
+  assert.equal(reauthButtonsPt[0].openLink.url, 'https://myaccount.google.com/permissions');
+  assert.equal(reauthButtonsPt[1].text, 'Voltar para o status do OCR');
+  assert.equal(reauthButtonsPt[1].style, 'TEXT');
+  assert.equal(reauthButtonsPt[1].action.functionName, 'onOcrStatusRefresh');
 
   // Switching back to English restores English immediately and persists
   const backRes = h.ctx.onUiLangChange({ formInputs: { ui_lang: ['en'] } });
@@ -5651,19 +5659,19 @@ test('Batched recovery handles mixed queue, 401 short-circuit before Wave 2, 403
   assert.deepEqual(JSON.parse(hThrow.propsStore.OCR_PENDING).ids, ['err_1', 'err_2']);
   assert.ok(allParagraphTexts(errCards[0]).some((t) => t.includes('DNS timeout')));
 
-  // 4. fetchRecoveryItem_ single-entry wrapper preserves compatibility and isOurResult checks
+  // 4. fetchRecoveryItemsBatch_ handles null entries and preserves isOurResult checks on resolved shortcuts
   const hWrap = createHarness({
     driveFiles: {
       our_sc: { id: 'our_sc', name: 'OurSc.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'our_tgt', targetMimeType: 'application/pdf' } },
       our_tgt: { id: 'our_tgt', name: 'OurTarget.pdf', mimeType: 'application/pdf', md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc123' } },
     },
   });
-  const nullLookup = hWrap.ctx.fetchRecoveryItem_(null, 'tok');
+  const nullLookup = hWrap.ctx.fetchRecoveryItemsBatch_([null], 'tok')[0];
   assert.equal(nullLookup.status, 'denied');
   assert.equal(nullLookup.code, 404);
   assert.equal(hWrap.stats.fetchAllCalls, 0);
 
-  const scLookup = hWrap.ctx.fetchRecoveryItem_({ id: 'our_sc', title: 'OurSc.pdf' }, 'tok');
+  const scLookup = hWrap.ctx.fetchRecoveryItemsBatch_([{ id: 'our_sc', title: 'OurSc.pdf' }], 'tok')[0];
   assert.equal(scLookup.status, 'ok');
   assert.equal(scLookup.item.id, 'our_tgt');
   assert.equal(scLookup.item.title, 'OurTarget.pdf');
@@ -6466,7 +6474,6 @@ test('getUiLang_ memoizes OCR_UI_LANG per execution across card renders, onUiLan
   assert.equal(hExplicit.ctx.plural_(2, 'activity_active_one', 'activity_active_other', null, 'pt-BR'), '2 tarefas ativas');
   assert.equal(hExplicit.ctx.getLangName_('por', 'pt-BR'), 'Português');
   assert.equal(hExplicit.ctx.getActionLabel_('flatten', 'pt-BR'), 'Cópia pesquisável');
-  assert.equal(hExplicit.ctx.getActionLowerLabel_('flatten', 'pt-BR'), 'cópia pesquisável');
   assert.equal(countUiLangGets(hExplicit), 0);
 
   // resetUiLangCache_() clears cached value so direct propsStore mutation is re-read
@@ -6913,6 +6920,150 @@ test('Storage memoization supports write-through, mutation isolation, pending TT
   assert.equal(countPropGets(hReset, 'OCR_JOBS'), 2);
   assert.equal(countPropGets(hReset, 'OCR_PENDING'), 2);
   assert.equal(countCacheGets(hReset, 'OCR_SERVER_HEALTH'), 2);
+});
+
+test('buildReauthCard_ renders primary FILLED permissions OpenLink above secondary Back to OCR status button in en and pt-BR', () => {
+  const cases = [
+    {
+      lang: 'en',
+      title: 'Re-authorization required',
+      permsLabel: 'Manage Google permissions',
+      backLabel: 'Back to OCR status',
+    },
+    {
+      lang: 'pt-BR',
+      title: 'Reautorização necessária',
+      permsLabel: 'Gerenciar permissões do Google',
+      backLabel: 'Voltar para o status do OCR',
+    },
+  ];
+
+  for (const tc of cases) {
+    const h = createHarness({ initialProps: { OCR_UI_LANG: tc.lang } });
+    const card = h.ctx.buildReauthCard_();
+    assert.equal(card.header.title, tc.title);
+    assert.equal(card.sections.length, 1);
+    const buttons = card.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(buttons.length, 2, `${tc.lang}: expected 2 buttons on reauth card`);
+
+    assert.equal(buttons[0].text, tc.permsLabel);
+    assert.equal(buttons[0].style, 'FILLED');
+    assert.ok(buttons[0].openLink, `${tc.lang}: expected openLink on permissions button`);
+    assert.equal(buttons[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(buttons[0].action, null);
+
+    assert.equal(buttons[1].text, tc.backLabel);
+    assert.equal(buttons[1].style, 'TEXT');
+    assert.equal(buttons[1].openLink, null);
+    assert.equal(buttons[1].action.functionName, 'onOcrStatusRefresh');
+  }
+});
+
+test('syncActiveJobs_ sets sticky authFailed on HTTP 401 and renders permissions OpenLink in Drive and Status banners only on 401', () => {
+  const activeJob = { jobId: 'j_401', fileId: 'f_401', title: 'Locked.pdf', action: 'replace', startedAt: 1700000000000 };
+  const activeJob2 = { jobId: 'j_500', fileId: 'f_500', title: 'Other.pdf', action: 'replace', startedAt: 1700000000000 };
+  const locales = [
+    { lang: 'en', permsLabel: 'Manage Google permissions', refreshDrive: 'Refresh status', refreshStatus: 'Refresh' },
+    { lang: 'pt-BR', permsLabel: 'Gerenciar permissões do Google', refreshDrive: 'Atualizar status', refreshStatus: 'Atualizar' },
+  ];
+
+  for (const loc of locales) {
+    // 1. /jobs/status HTTP 401 -> authFailed: true, permissions OpenLink rendered in Drive and Status cards
+    const h401 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [401, { error: 'unauthorized' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const sync401 = h401.ctx.syncActiveJobs_(h401.ctx.loadJobs_());
+    assert.equal(sync401.authFailed, true, `${loc.lang}: expected authFailed=true on /jobs/status 401`);
+    assert.equal(sync401.unreachable, true);
+    assert.equal(sync401.banner, h401.ctx.t_('banner_auth_expired'));
+
+    const driveCard401 = h401.ctx.buildDriveCard_([pdfItem('f_401', 'Locked.pdf', true)]);
+    const driveBannerBtns401 = driveCard401.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(driveBannerBtns401.length, 2, `${loc.lang}: Drive 401 banner should include permissions link and refresh`);
+    assert.equal(driveBannerBtns401[0].text, loc.permsLabel);
+    assert.equal(driveBannerBtns401[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(driveBannerBtns401[1].text, loc.refreshDrive);
+    assert.equal(driveBannerBtns401[1].action.functionName, 'onOcrDriveRefresh');
+
+    const statusCard401 = h401.ctx.buildStatusCard_();
+    const statusBannerBtns401 = statusCard401.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(statusBannerBtns401.length, 2, `${loc.lang}: Status 401 banner should include permissions link and refresh`);
+    assert.equal(statusBannerBtns401[0].text, loc.permsLabel);
+    assert.equal(statusBannerBtns401[0].openLink.url, 'https://myaccount.google.com/permissions');
+    assert.equal(statusBannerBtns401[1].text, loc.refreshStatus);
+    assert.equal(statusBannerBtns401[1].action.functionName, 'onOcrStatusRefresh');
+
+    // 2. /jobs/<id> 404-fallback HTTP 401 stays sticky even when a later job returns HTTP 500
+    const hFallback401 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob, activeJob2]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [404, { error: 'not found' }];
+        if (url.endsWith('/jobs/j_401')) return [401, { error: 'unauthorized' }];
+        if (url.endsWith('/jobs/j_500')) return [500, { error: 'internal' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const syncFallback = hFallback401.ctx.syncActiveJobs_(hFallback401.ctx.loadJobs_());
+    assert.equal(syncFallback.authFailed, true, `${loc.lang}: authFailed must stay sticky across /jobs/<id> fallback loop`);
+    assert.ok(syncFallback.banner);
+
+    const statusFallbackCard = hFallback401.ctx.buildStatusCard_();
+    const fallbackPermsBtn = statusFallbackCard.sections[0].widgets.find((w) => w.type === 'TextButton' && w.openLink);
+    assert.ok(fallbackPermsBtn, `${loc.lang}: expected permissions link on sticky fallback 401 banner`);
+    assert.equal(fallbackPermsBtn.text, loc.permsLabel);
+    assert.equal(fallbackPermsBtn.openLink.url, 'https://myaccount.google.com/permissions');
+
+    // 3. Non-401 banner (HTTP 503) sets authFailed: false and omits permissions OpenLink
+    const h503 = createHarness({
+      initialProps: {
+        OCR_UI_LANG: loc.lang,
+        OCR_JOBS: JSON.stringify([activeJob]),
+      },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) return [503, { error: 'unavailable' }];
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const sync503 = h503.ctx.syncActiveJobs_(h503.ctx.loadJobs_());
+    assert.equal(sync503.authFailed, false, `${loc.lang}: expected authFailed=false on HTTP 503`);
+    assert.equal(sync503.unreachable, true);
+
+    const driveCard503 = h503.ctx.buildDriveCard_([pdfItem('f_401', 'Locked.pdf', true)]);
+    const driveBannerBtns503 = driveCard503.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(driveBannerBtns503.length, 1, `${loc.lang}: Drive non-401 banner must omit permissions link`);
+    assert.equal(driveBannerBtns503[0].openLink, null);
+    assert.equal(driveBannerBtns503[0].action.functionName, 'onOcrDriveRefresh');
+
+    const statusCard503 = h503.ctx.buildStatusCard_();
+    const statusBannerBtns503 = statusCard503.sections[0].widgets.filter((w) => w.type === 'TextButton');
+    assert.equal(statusBannerBtns503.length, 1, `${loc.lang}: Status non-401 banner must omit permissions link`);
+    assert.equal(statusBannerBtns503[0].openLink, null);
+    assert.equal(statusBannerBtns503[0].action.functionName, 'onOcrStatusRefresh');
+  }
+
+  // 4. Pre-synced opts without authFailed safely default to false in buildStatusCard_
+  const hPreSynced = createHarness();
+  const preSyncedCard = hPreSynced.ctx.buildStatusCard_(null, {
+    jobs: [activeJob],
+    liveStates: {},
+    banner: 'Could not refresh job status right now. Click Refresh to try again.',
+    unreachable: true,
+    dirty: false,
+  });
+  const preSyncedBtns = preSyncedCard.sections[0].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(preSyncedBtns.length, 1, 'pre-synced opts without authFailed must omit permissions link');
+  assert.equal(preSyncedBtns[0].openLink, null);
+  assert.equal(preSyncedBtns[0].action.functionName, 'onOcrStatusRefresh');
 });
 
 let passed = 0;
