@@ -781,27 +781,106 @@ def detect_rotation(src, work, pages):
     orientation detection (OSD) over a few sampled pages. Pages where OSD is unsure (blank, few characters, low
     confidence) do not vote. A rotation needs a strict majority of the confident votes, and sampling stops early as
     soon as one orientation locks a strict majority over all possible remaining votes."""
-    votes = []
     env = dict(os.environ, OMP_THREAD_LIMIT="1")
     sampled = sample_pages(pages)
-    for idx, n in enumerate(sampled):
+
+    def _osd_page(n, stop_event=None):
+        if stop_event is not None and stop_event.is_set():
+            return None
         base = os.path.join(work, f"osd{n:04d}")
-        if run(["pdftoppm", "-r", "150", "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base]).returncode != 0:
-            continue
-        r = run(["tesseract", base + ".pgm", "stdout", "--psm", "0", *_thresholding_args()], env=env)
-        os.remove(base + ".pgm")
+        pgm = base + ".pgm"
+        try:
+            if run(["pdftoppm", "-r", "150", "-gray", "-f", str(n), "-l", str(n), "-singlefile", src, base]).returncode != 0:
+                return None
+            if stop_event is not None and stop_event.is_set():
+                return None
+            r = run(["tesseract", pgm, "stdout", "--psm", "0", *_thresholding_args()], env=env)
+        finally:
+            try:
+                os.remove(pgm)
+            except FileNotFoundError:
+                pass
         rot = re.search(r"^Rotate:\s+(\d+)", r.stdout, re.MULTILINE)
         conf = re.search(r"^Orientation confidence:\s+([\d.]+)", r.stdout, re.MULTILINE)
         if rot and conf and float(conf.group(1)) >= OSD_MIN_CONF:
-            votes.append(int(rot.group(1)) % 360)
-            remaining = len(sampled) - idx - 1
-            top_rot, top_count = collections.Counter(votes).most_common(1)[0]
-            if top_count * 2 > len(votes) + remaining:
-                return top_rot
-    if not votes:
+            return int(rot.group(1)) % 360
+        return None
+
+    parallel_workers = max(1, int(OCR_PARALLEL_BATCHES))
+    if parallel_workers == 1 or len(sampled) <= 1:
+        votes = []
+        for idx, n in enumerate(sampled):
+            vote = _osd_page(n)
+            if vote is not None:
+                votes.append(vote)
+                remaining = len(sampled) - idx - 1
+                top_rot, top_count = collections.Counter(votes).most_common(1)[0]
+                if top_count * 2 > len(votes) + remaining:
+                    return top_rot
+        if not votes:
+            return 0
+        rot, count = collections.Counter(votes).most_common(1)[0]
+        return rot if rot and count * 2 > len(votes) else 0
+
+    max_workers = min(parallel_workers, len(sampled))
+    stop_event = threading.Event()
+    outcomes = [None] * len(sampled)
+    votes = []
+    completed = 0
+    early_rot = None
+    first_exc = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_idx = {
+            pool.submit(_osd_page, n, stop_event): idx
+            for idx, n in enumerate(sampled)
+        }
+        try:
+            for fut in concurrent.futures.as_completed(future_to_idx):
+                if fut.cancelled():
+                    continue
+                idx = future_to_idx[fut]
+                try:
+                    vote = fut.result()
+                except BaseException as exc:
+                    if first_exc is None or (
+                        isinstance(exc, subprocess.TimeoutExpired)
+                        and not isinstance(first_exc, subprocess.TimeoutExpired)
+                    ):
+                        first_exc = exc
+                    stop_event.set()
+                    for pending in future_to_idx:
+                        pending.cancel()
+                    continue
+                completed += 1
+                if first_exc is not None:
+                    continue
+                outcomes[idx] = vote
+                if vote is not None:
+                    votes.append(vote)
+                if votes:
+                    remaining = len(sampled) - completed
+                    top_rot, top_count = collections.Counter(votes).most_common(1)[0]
+                    if top_count * 2 > len(votes) + remaining:
+                        early_rot = top_rot
+                        stop_event.set()
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        break
+        finally:
+            if early_rot is not None or first_exc is not None:
+                stop_event.set()
+                for pending in future_to_idx:
+                    pending.cancel()
+
+    if first_exc is not None:
+        raise first_exc
+    if early_rot is not None:
+        return early_rot
+    final_votes = [v for v in outcomes if v is not None]
+    if not final_votes:
         return 0
-    rot, count = collections.Counter(votes).most_common(1)[0]
-    return rot if rot and count * 2 > len(votes) else 0
+    rot, count = collections.Counter(final_votes).most_common(1)[0]
+    return rot if rot and count * 2 > len(final_votes) else 0
 
 
 def _parse_pdfinfo_displayed_sizes(output):

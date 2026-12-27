@@ -5471,16 +5471,18 @@ class DetectRotationTests(unittest.TestCase):
             return "Orientation in degrees: 0\nRotate: 0\nOrientation confidence: 0.50\n"
         return f"Orientation in degrees: {outcome}\nRotate: {outcome}\nOrientation confidence: {S.OSD_MIN_CONF + 1.0:.2f}\n"
 
-    def _run_with_outcomes(self, pages, outcomes, fail_pages=()):
+    def _run_with_outcomes(self, pages, outcomes, fail_pages=(), parallel_batches=1):
         """Runs S.detect_rotation with mocked S.run returning the given outcome per sampled page."""
         sampled = S.sample_pages(pages)
         outcome_by_page = dict(zip(sampled, outcomes, strict=True))
         fail_set = set(fail_pages)
         calls = []
+        calls_lock = threading.Lock()
         orig_run = S.run
 
         def fake_run(cmd, **kw):
-            calls.append(list(cmd))
+            with calls_lock:
+                calls.append(list(cmd))
             if cmd[0] == "pdftoppm":
                 page_num = int(cmd[cmd.index("-f") + 1])
                 if page_num in fail_set:
@@ -5495,7 +5497,7 @@ class DetectRotationTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(outcome_by_page[page_num]), "")
             raise AssertionError(f"unexpected subprocess command: {cmd}")
 
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(S, "OCR_PARALLEL_BATCHES", parallel_batches):
             S.run = fake_run
             try:
                 result = S.detect_rotation("/fake/input.pdf", work, pages)
@@ -5550,7 +5552,7 @@ class DetectRotationTests(unittest.TestCase):
 
         alphabet = (None, 0, 90, 180, 270)
         orig_run = S.run
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(S, "OCR_PARALLEL_BATCHES", 1):
             for num_pages in range(1, 6):
                 sampled = S.sample_pages(num_pages)
                 for seq in itertools.product(alphabet, repeat=num_pages):
@@ -5581,7 +5583,7 @@ class DetectRotationTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c[0] == "tesseract"), 4)
         self.assertEqual(leftover, [])
 
-        # TimeoutExpired from tesseract propagates out of detect_rotation
+        # TimeoutExpired from tesseract propagates out of detect_rotation and cleans up temp .pgm
         orig_run = S.run
 
         def timeout_run(cmd, **kw):
@@ -5591,13 +5593,207 @@ class DetectRotationTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise subprocess.TimeoutExpired(cmd, timeout=1)
 
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(S, "OCR_PARALLEL_BATCHES", 1):
             S.run = timeout_run
             try:
                 with self.assertRaises(subprocess.TimeoutExpired):
                     S.detect_rotation("/fake/input.pdf", work, 5)
             finally:
                 S.run = orig_run
+            self.assertEqual([f for f in os.listdir(work) if f.endswith(".pgm")], [])
+
+    def test_parallel_osd_executes_concurrently_and_speeds_up(self):
+        barrier = threading.Barrier(4, timeout=5.0)
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        outcomes = {1: 90, 2: 0, 3: 90, 4: 0, 5: 90}
+
+        def fake_run(cmd, env=None, **kw):
+            nonlocal active, max_active
+            if cmd[0] == "pdftoppm":
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"P5\n1 1\n255\n\x00")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "tesseract":
+                self.assertEqual(env.get("OMP_THREAD_LIMIT"), "1")
+                m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                assert m is not None
+                page_num = int(m.group(1))
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    if page_num <= 4:
+                        barrier.wait()
+                    time.sleep(0.06)
+                finally:
+                    with lock:
+                        active -= 1
+                return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(outcomes[page_num]), "")
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(S, "run", side_effect=fake_run),
+            mock.patch.object(S, "OCR_PARALLEL_BATCHES", 4),
+        ):
+            t0 = time.monotonic()
+            result = S.detect_rotation("/fake/input.pdf", work, 5)
+            elapsed = time.monotonic() - t0
+            leftover = [f for f in os.listdir(work) if f.endswith(".pgm")]
+
+        self.assertEqual(result, 90)
+        self.assertEqual(max_active, 4)
+        # 5 pages * 60 ms serially would be >= 300 ms; with 4 workers it finishes in ~2 waves (~120 ms)
+        self.assertLess(elapsed, 0.28)
+        self.assertEqual(leftover, [])
+
+    def test_parallel_early_exit_cancels_queued_pages(self):
+        lock = threading.Lock()
+        started_tesseract = []
+        outcomes = {1: 180, 2: 180, 3: 180, 4: 90, 5: 270}
+        first_two_started = threading.Barrier(2, timeout=5.0)
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                page_num = int(cmd[cmd.index("-f") + 1])
+                if page_num >= 4:
+                    # Simulate render time so stop_event/cancellation takes effect before tesseract starts
+                    time.sleep(0.05)
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"P5\n1 1\n255\n\x00")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "tesseract":
+                m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                assert m is not None
+                page_num = int(m.group(1))
+                with lock:
+                    started_tesseract.append(page_num)
+                if page_num in (1, 2):
+                    first_two_started.wait()
+                return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(outcomes[page_num]), "")
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(S, "run", side_effect=fake_run),
+            mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+        ):
+            result = S.detect_rotation("/fake/input.pdf", work, 5)
+            leftover = [f for f in os.listdir(work) if f.endswith(".pgm")]
+
+        self.assertEqual(result, 180)
+        self.assertEqual(leftover, [])
+        self.assertNotIn(5, started_tesseract)
+
+    def test_parallel_voting_deterministic_across_completion_orders(self):
+        cases = [
+            # (outcomes, delays_by_idx, expected)
+            ([90, 0, 90, 0, 90], [0.05, 0.01, 0.04, 0.02, 0.03], 90),
+            ([90, 0, 90, 0, None], [0.01, 0.05, 0.02, 0.04, 0.03], 0),
+            ([270, 270, None, None, 90], [0.01, 0.02, 0.03, 0.04, 0.08], 270),
+            ([0, 0, 0, 90, 180], [0.04, 0.03, 0.02, 0.01, 0.05], 0),
+            ([None, None, None, None, None], [0.04, 0.03, 0.02, 0.01, 0.0], 0),
+        ]
+        for outcomes, delays, expected in cases:
+            with self.subTest(outcomes=outcomes, delays=delays):
+                sampled = S.sample_pages(5)
+                outcome_by_page = dict(zip(sampled, outcomes, strict=True))
+                delay_by_page = dict(zip(sampled, delays, strict=True))
+
+                def fake_run(cmd, _outcomes=outcome_by_page, _delays=delay_by_page, **kw):
+                    if cmd[0] == "pdftoppm":
+                        with open(cmd[-1] + ".pgm", "wb") as fh:
+                            fh.write(b"")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                    assert m is not None
+                    page_num = int(m.group(1))
+                    time.sleep(_delays[page_num])
+                    return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(_outcomes[page_num]), "")
+
+                with (
+                    tempfile.TemporaryDirectory() as work,
+                    mock.patch.object(S, "run", side_effect=fake_run),
+                    mock.patch.object(S, "OCR_PARALLEL_BATCHES", 4),
+                ):
+                    actual = S.detect_rotation("/fake/input.pdf", work, 5)
+                    leftover = [f for f in os.listdir(work) if f.endswith(".pgm")]
+                self.assertEqual(actual, expected)
+                self.assertEqual(leftover, [])
+
+    def test_parallel_bypasses_thread_pool_for_single_worker_or_single_page(self):
+        def fake_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(90), "")
+
+        with tempfile.TemporaryDirectory() as work:
+            # 1) OCR_PARALLEL_BATCHES=1 with multiple pages must not instantiate ThreadPoolExecutor
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 1),
+                mock.patch.object(
+                    S.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be used when OCR_PARALLEL_BATCHES=1"),
+                ),
+            ):
+                self.assertEqual(S.detect_rotation("/fake/input.pdf", work, 5), 90)
+
+            # 2) OCR_PARALLEL_BATCHES=4 with a single page must also bypass ThreadPoolExecutor
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_PARALLEL_BATCHES", 4),
+                mock.patch.object(
+                    S.concurrent.futures,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be used for a single page"),
+                ),
+            ):
+                self.assertEqual(S.detect_rotation("/fake/input.pdf", work, 1), 90)
+
+    def test_parallel_timeout_propagates_and_cleans_up_pgms(self):
+        lock = threading.Lock()
+        started_pages = []
+        both_started = threading.Barrier(2, timeout=5.0)
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "pdftoppm":
+                page_num = int(cmd[cmd.index("-f") + 1])
+                with lock:
+                    started_pages.append(page_num)
+                with open(cmd[-1] + ".pgm", "wb") as fh:
+                    fh.write(b"P5\n1 1\n255\n\x00")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "tesseract":
+                m = re.search(r"osd(\d{4})\.pgm$", cmd[1])
+                assert m is not None
+                page_num = int(m.group(1))
+                if page_num in (1, 2):
+                    both_started.wait()
+                if page_num == 1:
+                    raise RuntimeError("non-timeout worker failure")
+                if page_num == 2:
+                    time.sleep(0.03)
+                    raise subprocess.TimeoutExpired(cmd, timeout=1)
+                return subprocess.CompletedProcess(cmd, 0, self._osd_stdout(0), "")
+            raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(S, "run", side_effect=fake_run),
+            mock.patch.object(S, "OCR_PARALLEL_BATCHES", 2),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                S.detect_rotation("/fake/input.pdf", work, 5)
+            leftover = [f for f in os.listdir(work) if f.endswith(".pgm")]
+
+        self.assertEqual(leftover, [])
+        self.assertLess(len(started_pages), 5)
 
 
 class CreatedElsewhereTests(unittest.TestCase):
