@@ -17,9 +17,10 @@
  * still equals that stored md5; if someone edits it afterwards, the add-on offers Start OCR again and the server
  * refuses to revert, so an edit is never thrown away.
  *
- * Privacy: the add-on keeps only the last 10 job ids and file names, plus a short-lived pending permission queue
- * (up to 10 file ids), in the user's own script properties. It never stores document content. The server URL below is
- * a placeholder replaced locally when the code is pasted into the editor; the repository does not hold the real value.
+ * Privacy: the add-on keeps only the last 10 job ids and file names, a short-lived pending permission queue,
+ * and a chunked persistent background queue (file ids, titles, and action settings) in the user's own script
+ * properties. It never stores document content. The server URL below is a placeholder replaced locally when
+ * the code is pasted into the editor; the repository does not hold the real value.
  */
 var OCR_URL = '__OCR_URL__';
 var OCR_DOCS_URL = '__OCR_DOCS_URL__';
@@ -27,6 +28,10 @@ var DEFAULT_DOCS_URL = 'https://luascfl.github.io/drive-ocr-addon';
 var OCR_VERSION = '0.1.38';
 var PROP_JOBS = 'OCR_JOBS';
 var PROP_PENDING = 'OCR_PENDING';
+var PROP_PENDING_PREFIX = 'OCR_PENDING_';
+var PROP_BG_QUEUE_META = 'OCR_BG_QUEUE_META';
+var PROP_BG_QUEUE_PREFIX = 'OCR_BG_QUEUE_';
+var PROP_BG_STATE = 'OCR_BG_STATE';
 var PROP_LANG = 'OCR_LANG';
 var PROP_UI_LANG = 'OCR_UI_LANG';
 var PROP_TRASH_SHORTCUT = 'OCR_TRASH_SHORTCUT';
@@ -41,7 +46,12 @@ var FALLBACK_LANGS = ['por', 'eng', 'ara', 'heb'];
 var HEALTH_CACHE_KEY = 'OCR_SERVER_HEALTH';
 var LANG_CACHE_TTL_S = 6 * 60 * 60;
 var MAX_JOBS = 10;
-var MAX_SELECTION = 10;
+var MAX_VISIBLE_SELECTION_ROWS = 10;
+var BG_FEED_BATCH_SIZE = 10;
+var PROP_CHUNK_MAX_BYTES = 7000;
+var FETCH_ALL_CHUNK_SIZE = 50;
+var BG_TRIGGER_HANDLER = 'onBackgroundQueueTick';
+var BG_LOCK_TIMEOUT_MS = 5000;
 var PENDING_TTL_MS = 5 * 60 * 1000;
 var JOB_TTL_MS = 60 * 60 * 1000;
 var MAX_TITLE_LEN = 120;
@@ -210,6 +220,8 @@ var I18N = {
     activity_active_other: '{n} active jobs',
     activity_recent_one: '{n} recent job',
     activity_recent_other: '{n} recent jobs',
+    activity_bg_queued_one: '{n} PDF queued in background',
+    activity_bg_queued_other: '{n} PDFs queued in background',
     home_activity_summary: '{parts}. Open View OCR status below for details.',
     btn_view_status: 'View OCR status',
     recovery_not_pdf: '{title} is not a PDF and could not be processed.',
@@ -227,6 +239,7 @@ var I18N = {
       revert: 'Started revert for {n} PDFs.'
     },
     batch_queued: '{n} queued for access.',
+    batch_bg_queued: '{n} queued for background processing.',
     batch_skipped_one: '{n} skipped.',
     batch_skipped_other: '{n} skipped.',
     batch_failed_detail: '{n} failed ({error}).',
@@ -244,6 +257,7 @@ var I18N = {
     row_shortcut_lookup_error: 'Temporary Drive error (refresh to retry)',
     row_revert_in_progress: 'Revert in progress',
     row_ocr_in_progress: 'OCR in progress',
+    row_bg_queued: 'Queued in background',
     row_needs_permission: 'Needs permission',
     row_revertible: 'OCR done, can be reverted',
     row_ready: 'Ready',
@@ -256,7 +270,7 @@ var I18N = {
     },
     btn_refresh_status: 'Refresh status',
     section_selected_files: 'Selected files ({count})',
-    selection_truncated: 'Only the first {max} of {total} selected files are shown and processed.',
+    selection_rows_capped: 'Showing first {shown} of {total} selected files. All {total} will be processed.',
     summary_ready_one: '{n} PDF ready',
     summary_ready_other: '{n} PDFs ready',
     summary_needs_flatten_one: '{n} needs a searchable copy',
@@ -267,6 +281,8 @@ var I18N = {
     summary_revertible_other: '{n} revertible',
     summary_started_one: '{n} started',
     summary_started_other: '{n} started',
+    summary_bg_queued_one: '{n} queued in background',
+    summary_bg_queued_other: '{n} queued in background',
     summary_skipped_one: '{n} skipped',
     summary_skipped_other: '{n} skipped',
     summary_lookup_error_one: '{n} temporary Drive error',
@@ -317,6 +333,14 @@ var I18N = {
     status_empty_step3: '3. Return here to track progress and open finished files.',
     section_active_jobs: 'Active jobs',
     active_jobs_refresh_hint: 'Status updates when you click Refresh.',
+    section_bg_queue: 'Background queue',
+    bg_status_active: 'Background processing active (runs every minute even if Drive is closed).',
+    bg_status_paused_auth: 'Background queue paused: authorization expired. Re-authorize and try again.',
+    bg_status_complete: 'Background batch complete.',
+    bg_status_idle: 'Background queue idle.',
+    bg_counts_summary: 'Queued: {queued} \u00b7 Running: {running} \u00b7 Done: {done} \u00b7 Failed: {failed}',
+    btn_cancel_bg_queue: 'Cancel background queue',
+    notice_bg_queue_cleared: 'Background queue cancelled.',
     section_recent_jobs: 'Recent jobs',
     btn_open_file: 'Open {title}',
     btn_clear_finished: 'Clear finished',
@@ -484,6 +508,8 @@ var I18N = {
     activity_active_other: '{n} tarefas ativas',
     activity_recent_one: '{n} tarefa recente',
     activity_recent_other: '{n} tarefas recentes',
+    activity_bg_queued_one: '{n} PDF na fila em segundo plano',
+    activity_bg_queued_other: '{n} PDFs na fila em segundo plano',
     home_activity_summary: '{parts}. Abra Ver status do OCR abaixo para detalhes.',
     btn_view_status: 'Ver status do OCR',
     recovery_not_pdf: '{title} n\u00e3o \u00e9 um PDF e n\u00e3o p\u00f4de ser processado.',
@@ -501,6 +527,7 @@ var I18N = {
       revert: 'Revers\u00e3o iniciada para {n} PDFs.'
     },
     batch_queued: '{n} na fila de permiss\u00e3o.',
+    batch_bg_queued: '{n} na fila para processamento em segundo plano.',
     batch_skipped_one: '{n} ignorado.',
     batch_skipped_other: '{n} ignorados.',
     batch_failed_detail: '{n} com falha ({error}).',
@@ -518,6 +545,7 @@ var I18N = {
     row_shortcut_lookup_error: 'Erro tempor\u00e1rio no Drive (atualize para tentar novamente)',
     row_revert_in_progress: 'Revers\u00e3o em andamento',
     row_ocr_in_progress: 'OCR em andamento',
+    row_bg_queued: 'Na fila em segundo plano',
     row_needs_permission: 'Precisa de permiss\u00e3o',
     row_revertible: 'OCR conclu\u00eddo, pode ser revertido',
     row_ready: 'Pronto',
@@ -530,7 +558,7 @@ var I18N = {
     },
     btn_refresh_status: 'Atualizar status',
     section_selected_files: 'Arquivos selecionados ({count})',
-    selection_truncated: 'Apenas os primeiros {max} de {total} arquivos selecionados s\u00e3o exibidos e processados.',
+    selection_rows_capped: 'Mostrando os primeiros {shown} de {total} arquivos selecionados. Todos os {total} ser\u00e3o processados.',
     summary_ready_one: '{n} PDF pronto',
     summary_ready_other: '{n} PDFs prontos',
     summary_needs_flatten_one: '{n} precisa de c\u00f3pia pesquis\u00e1vel',
@@ -541,6 +569,8 @@ var I18N = {
     summary_revertible_other: '{n} revers\u00edveis',
     summary_started_one: '{n} iniciado',
     summary_started_other: '{n} iniciados',
+    summary_bg_queued_one: '{n} na fila em segundo plano',
+    summary_bg_queued_other: '{n} na fila em segundo plano',
     summary_skipped_one: '{n} ignorado',
     summary_skipped_other: '{n} ignorados',
     summary_lookup_error_one: '{n} erro tempor\u00e1rio no Drive',
@@ -591,6 +621,14 @@ var I18N = {
     status_empty_step3: '3. Volte aqui para acompanhar o progresso e abrir os arquivos conclu\u00eddos.',
     section_active_jobs: 'Tarefas ativas',
     active_jobs_refresh_hint: 'O status \u00e9 atualizado quando voc\u00ea clica em Atualizar.',
+    section_bg_queue: 'Fila em segundo plano',
+    bg_status_active: 'Processamento em segundo plano ativo (executa a cada minuto mesmo com o Drive fechado).',
+    bg_status_paused_auth: 'Fila em segundo plano pausada: autoriza\u00e7\u00e3o expirada. Reautorize e tente novamente.',
+    bg_status_complete: 'Lote em segundo plano conclu\u00eddo.',
+    bg_status_idle: 'Fila em segundo plano inativa.',
+    bg_counts_summary: 'Na fila: {queued} \u00b7 Em andamento: {running} \u00b7 Conclu\u00eddos: {done} \u00b7 Com falha: {failed}',
+    btn_cancel_bg_queue: 'Cancelar fila em segundo plano',
+    notice_bg_queue_cleared: 'Fila em segundo plano cancelada.',
     section_recent_jobs: 'Tarefas recentes',
     btn_open_file: 'Abrir {title}',
     btn_clear_finished: 'Limpar conclu\u00eddas',
@@ -614,6 +652,12 @@ function resetStorageCaches_() {
   trashShortcutCache_ = null;
   pendingCache_ = null;
   pendingLoaded_ = false;
+  pendingChunkCount_ = 0;
+  bgQueueCache_ = null;
+  bgQueueLoaded_ = false;
+  bgQueueChunkCount_ = 0;
+  bgStateCache_ = null;
+  bgStateLoaded_ = false;
   serverHealthCache_ = null;
 }
 
@@ -890,10 +934,23 @@ function executeRequestBatch_(entries, opts) {
     }
   }
 
+  function fetchAllChunked_(reqs) {
+    if (!reqs || !reqs.length) return [];
+    if (reqs.length <= FETCH_ALL_CHUNK_SIZE) {
+      return UrlFetchApp.fetchAll(reqs) || [];
+    }
+    var out = [];
+    for (var start = 0; start < reqs.length; start += FETCH_ALL_CHUNK_SIZE) {
+      var part = UrlFetchApp.fetchAll(reqs.slice(start, start + FETCH_ALL_CHUNK_SIZE)) || [];
+      for (var p = 0; p < part.length; p++) out.push(part[p]);
+    }
+    return out;
+  }
+
   function runGroupFetchAll_(group) {
     var reqs = group.map(function (entry) { return normalizeReq_(entry.request); });
     try {
-      var responses = UrlFetchApp.fetchAll(reqs) || [];
+      var responses = fetchAllChunked_(reqs);
       for (var i = 0; i < group.length; i++) {
         results[group[i].key] = { response: responses[i] || null, error: null };
       }
@@ -913,7 +970,7 @@ function executeRequestBatch_(entries, opts) {
 
   var reqs = entries.map(function (entry) { return normalizeReq_(entry.request); });
   try {
-    var responses = UrlFetchApp.fetchAll(reqs) || [];
+    var responses = fetchAllChunked_(reqs);
     for (var i = 0; i < entries.length; i++) {
       results[entries[i].key] = { response: responses[i] || null, error: null };
     }
@@ -1147,6 +1204,7 @@ function applySyncActiveJobsResponse_(prep, statusResult, token) {
   }
 
   if (dirty) saveJobs_(jobs);
+  reconcileBgStateFromJobs_(jobs);
   return {
     jobs: jobs,
     liveStates: liveStates,
@@ -1509,8 +1567,11 @@ function buildHomepageCard_(notices, remainingQueue) {
     .addSection(CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText(t_('home_intro'))));
 
-  if (activeCount > 0 || recentCount > 0) {
+  var bgQueue = loadBgQueue_();
+  var bgQueuedCount = bgQueue.length;
+  if (activeCount > 0 || recentCount > 0 || bgQueuedCount > 0) {
     var activityParts = [];
+    if (bgQueuedCount) activityParts.push(plural_(bgQueuedCount, 'activity_bg_queued_one', 'activity_bg_queued_other'));
     if (activeCount) activityParts.push(plural_(activeCount, 'activity_active_one', 'activity_active_other'));
     if (recentCount) activityParts.push(plural_(recentCount, 'activity_recent_one', 'activity_recent_other'));
     card.addSection(CardService.newCardSection()
@@ -1717,37 +1778,94 @@ function resolveOurResults_(items, activeFiles, options) {
   return ourResults;
 }
 
+function utf8ByteLength_(str) {
+  var s = String(str == null ? '' : str);
+  var bytes = 0;
+  for (var i = 0; i < s.length; i++) {
+    var code = s.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function packArrayIntoChunks_(items, maxBytes) {
+  var limit = maxBytes || PROP_CHUNK_MAX_BYTES;
+  var chunks = [];
+  var current = [];
+  var currentBytes = 2; // '[]'
+  for (var i = 0; i < (items || []).length; i++) {
+    var item = items[i];
+    var serialized = JSON.stringify(item);
+    var itemBytes = utf8ByteLength_(serialized);
+    var addedBytes = current.length ? itemBytes + 1 : itemBytes; // comma separator
+    if (current.length && currentBytes + addedBytes > limit) {
+      chunks.push(JSON.stringify(current));
+      current = [item];
+      currentBytes = 2 + itemBytes;
+    } else {
+      current.push(item);
+      currentBytes += addedBytes;
+    }
+  }
+  if (current.length) {
+    chunks.push(JSON.stringify(current));
+  }
+  return chunks;
+}
+
+function deletePropertyChunks_(props, prefix, count) {
+  for (var i = 0; i < count; i++) {
+    props.deleteProperty(prefix + i);
+  }
+}
+
 function normalizePendingEntries_(rawEntries) {
   var entries = [];
   var seen = {};
   (rawEntries || []).forEach(function (item) {
-    if (entries.length >= MAX_SELECTION) return;
     var id = '';
     var title = '';
     var source = 'selection';
+    var shortcutId = '';
     if (typeof item === 'string') {
       id = item;
     } else if (item && typeof item === 'object' && typeof item.id === 'string') {
       id = item.id;
       if (typeof item.title === 'string') title = item.title.slice(0, MAX_TITLE_LEN);
       if (item.source === 'recovery') source = 'recovery';
+      if (typeof item.shortcutId === 'string' && item.shortcutId) shortcutId = item.shortcutId;
+      else if (typeof item._shortcutId === 'string' && item._shortcutId) shortcutId = item._shortcutId;
     }
     if (!id || seen[id]) return;
     seen[id] = true;
-    entries.push({ id: id, title: title, source: source });
+    var entry = { id: id, title: title, source: source };
+    if (shortcutId) entry.shortcutId = shortcutId;
+    entries.push(entry);
   });
   return entries;
 }
 
 var pendingCache_ = null;
 var pendingLoaded_ = false;
+var pendingChunkCount_ = 0;
 
 function clonePending_(p) {
   if (!p) return null;
   return {
     ids: (p.ids || []).slice(),
     entries: (p.entries || []).map(function (entry) {
-      return { id: entry.id, title: entry.title, source: entry.source };
+      var copy = { id: entry.id, title: entry.title, source: entry.source };
+      if (entry.shortcutId) copy.shortcutId = entry.shortcutId;
+      return copy;
     }),
     action: p.action || 'replace',
     lang: typeof p.lang === 'string' && p.lang ? p.lang : null,
@@ -1765,20 +1883,40 @@ function loadPending_() {
     }
     return clonePending_(pendingCache_);
   }
-  var raw = PropertiesService.getUserProperties().getProperty(PROP_PENDING);
+  var props = PropertiesService.getUserProperties();
+  var raw = props.getProperty(PROP_PENDING);
   if (!raw) {
     pendingCache_ = null;
+    pendingChunkCount_ = 0;
     pendingLoaded_ = true;
     return null;
   }
   var p;
   try { p = JSON.parse(raw); } catch (err) { clearPending_(); return null; }
+  if (p && p.chunked && typeof p.chunks === 'number' && p.chunks > 0) {
+    pendingChunkCount_ = p.chunks;
+  } else {
+    pendingChunkCount_ = 0;
+  }
   if (!p || typeof p.t !== 'number' || Date.now() - p.t >= PENDING_TTL_MS) {
     clearPending_();
     return null;
   }
   var entries = [];
-  if (Array.isArray(p.entries)) {
+  if (p.chunked && typeof p.chunks === 'number' && p.chunks > 0) {
+    var combined = [];
+    for (var ci = 0; ci < p.chunks; ci++) {
+      var chunkRaw = props.getProperty(PROP_PENDING_PREFIX + ci);
+      if (!chunkRaw) continue;
+      try {
+        var parsedChunk = JSON.parse(chunkRaw);
+        if (Array.isArray(parsedChunk)) {
+          for (var cj = 0; cj < parsedChunk.length; cj++) combined.push(parsedChunk[cj]);
+        }
+      } catch (err) { /* skip corrupt chunk */ }
+    }
+    entries = normalizePendingEntries_(combined);
+  } else if (Array.isArray(p.entries)) {
     entries = normalizePendingEntries_(p.entries);
   } else if (Array.isArray(p.ids)) {
     entries = normalizePendingEntries_(p.ids);
@@ -1807,25 +1945,333 @@ function savePending_(entriesOrIds, action, lang, batchNotice) {
     clearPending_();
     return;
   }
+  var props = PropertiesService.getUserProperties();
+  var prevChunks = pendingChunkCount_;
+  if (!prevChunks && !pendingLoaded_) {
+    var existingRaw = props.getProperty(PROP_PENDING);
+    if (existingRaw) {
+      var existingMeta = parseJsonSafe_(existingRaw);
+      if (existingMeta && existingMeta.chunked && typeof existingMeta.chunks === 'number') {
+        prevChunks = existingMeta.chunks;
+      }
+    }
+  }
+  var now = Date.now();
   var payload = {
     ids: entries.map(function (entry) { return entry.id; }),
     entries: entries,
     action: action || 'replace',
     lang: lang || getUserLang_(),
-    t: Date.now()
+    t: now
   };
   if (typeof batchNotice === 'string' && batchNotice) {
     payload.batchNotice = batchNotice.slice(0, 240);
   }
-  PropertiesService.getUserProperties().setProperty(PROP_PENDING, JSON.stringify(payload));
+  var serialized = JSON.stringify(payload);
+  if (utf8ByteLength_(serialized) <= PROP_CHUNK_MAX_BYTES) {
+    props.setProperty(PROP_PENDING, serialized);
+    if (prevChunks > 0) {
+      deletePropertyChunks_(props, PROP_PENDING_PREFIX, prevChunks);
+    }
+    pendingChunkCount_ = 0;
+  } else {
+    var chunks = packArrayIntoChunks_(entries, PROP_CHUNK_MAX_BYTES);
+    for (var i = 0; i < chunks.length; i++) {
+      props.setProperty(PROP_PENDING_PREFIX + i, chunks[i]);
+    }
+    for (var old = chunks.length; old < prevChunks; old++) {
+      props.deleteProperty(PROP_PENDING_PREFIX + old);
+    }
+    var meta = {
+      chunked: true,
+      chunks: chunks.length,
+      count: entries.length,
+      action: payload.action,
+      lang: payload.lang,
+      t: now
+    };
+    if (payload.batchNotice) meta.batchNotice = payload.batchNotice;
+    props.setProperty(PROP_PENDING, JSON.stringify(meta));
+    pendingChunkCount_ = chunks.length;
+  }
   pendingCache_ = clonePending_(payload);
   pendingLoaded_ = true;
 }
 
 function clearPending_() {
-  PropertiesService.getUserProperties().deleteProperty(PROP_PENDING);
+  var props = PropertiesService.getUserProperties();
+  var prevChunks = pendingChunkCount_;
+  if (!prevChunks && !pendingLoaded_) {
+    var existingRaw = props.getProperty(PROP_PENDING);
+    if (existingRaw) {
+      var existingMeta = parseJsonSafe_(existingRaw);
+      if (existingMeta && existingMeta.chunked && typeof existingMeta.chunks === 'number') {
+        prevChunks = existingMeta.chunks;
+      }
+    }
+  }
+  props.deleteProperty(PROP_PENDING);
+  if (prevChunks > 0) {
+    deletePropertyChunks_(props, PROP_PENDING_PREFIX, prevChunks);
+  }
+  pendingChunkCount_ = 0;
   pendingCache_ = null;
   pendingLoaded_ = true;
+}
+
+var bgQueueCache_ = null;
+var bgQueueLoaded_ = false;
+var bgQueueChunkCount_ = 0;
+var bgStateCache_ = null;
+var bgStateLoaded_ = false;
+
+function normalizeBgQueueEntry_(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  var fileId = typeof raw.fileId === 'string' ? raw.fileId : (typeof raw.id === 'string' ? raw.id : '');
+  if (!fileId) return null;
+  var action = (raw.action === 'flatten' || raw.action === 'revert') ? raw.action : 'replace';
+  var entry = {
+    fileId: fileId,
+    title: String(raw.title || '').slice(0, MAX_TITLE_LEN),
+    action: action,
+    lang: (typeof raw.lang === 'string' && raw.lang) ? raw.lang : DEFAULT_LANG
+  };
+  if (action === 'flatten' && typeof raw.uiLang === 'string' && raw.uiLang) {
+    entry.uiLang = raw.uiLang;
+  }
+  var scId = typeof raw.shortcutId === 'string' ? raw.shortcutId : (typeof raw._shortcutId === 'string' ? raw._shortcutId : '');
+  if (action !== 'revert' && scId) {
+    entry.shortcutId = scId;
+  }
+  return entry;
+}
+
+function cloneBgQueue_(items) {
+  return (items || []).map(function (it) {
+    var copy = { fileId: it.fileId, title: it.title, action: it.action, lang: it.lang };
+    if (it.uiLang) copy.uiLang = it.uiLang;
+    if (it.shortcutId) copy.shortcutId = it.shortcutId;
+    return copy;
+  });
+}
+
+function loadBgQueue_() {
+  if (bgQueueLoaded_) return cloneBgQueue_(bgQueueCache_ || []);
+  var props = PropertiesService.getUserProperties();
+  var metaRaw = props.getProperty(PROP_BG_QUEUE_META);
+  if (!metaRaw) {
+    bgQueueCache_ = [];
+    bgQueueChunkCount_ = 0;
+    bgQueueLoaded_ = true;
+    return [];
+  }
+  var meta = parseJsonSafe_(metaRaw);
+  var numChunks = (meta && typeof meta.chunks === 'number' && meta.chunks > 0) ? meta.chunks : 0;
+  var items = [];
+  for (var i = 0; i < numChunks; i++) {
+    var chunkRaw = props.getProperty(PROP_BG_QUEUE_PREFIX + i);
+    if (!chunkRaw) continue;
+    try {
+      var parsed = JSON.parse(chunkRaw);
+      if (Array.isArray(parsed)) {
+        for (var j = 0; j < parsed.length; j++) {
+          var norm = normalizeBgQueueEntry_(parsed[j]);
+          if (norm) items.push(norm);
+        }
+      }
+    } catch (err) { /* ignore corrupt chunk */ }
+  }
+  bgQueueCache_ = items;
+  bgQueueChunkCount_ = numChunks;
+  bgQueueLoaded_ = true;
+  return cloneBgQueue_(bgQueueCache_);
+}
+
+function saveBgQueue_(items) {
+  var normalized = [];
+  (items || []).forEach(function (it) {
+    var norm = normalizeBgQueueEntry_(it);
+    if (norm) normalized.push(norm);
+  });
+  if (!normalized.length) {
+    clearBgQueue_();
+    return;
+  }
+  var props = PropertiesService.getUserProperties();
+  var prevChunks = bgQueueChunkCount_;
+  if (!prevChunks && !bgQueueLoaded_) {
+    var existingRaw = props.getProperty(PROP_BG_QUEUE_META);
+    if (existingRaw) {
+      var existingMeta = parseJsonSafe_(existingRaw);
+      if (existingMeta && typeof existingMeta.chunks === 'number' && existingMeta.chunks > 0) {
+        prevChunks = existingMeta.chunks;
+      }
+    }
+  }
+  var chunks = packArrayIntoChunks_(normalized, PROP_CHUNK_MAX_BYTES);
+  for (var i = 0; i < chunks.length; i++) {
+    props.setProperty(PROP_BG_QUEUE_PREFIX + i, chunks[i]);
+  }
+  for (var old = chunks.length; old < prevChunks; old++) {
+    props.deleteProperty(PROP_BG_QUEUE_PREFIX + old);
+  }
+  props.setProperty(PROP_BG_QUEUE_META, JSON.stringify({
+    count: normalized.length,
+    chunks: chunks.length,
+    updatedAt: Date.now()
+  }));
+  bgQueueCache_ = normalized;
+  bgQueueChunkCount_ = chunks.length;
+  bgQueueLoaded_ = true;
+}
+
+function clearBgQueue_() {
+  var props = PropertiesService.getUserProperties();
+  var prevChunks = bgQueueChunkCount_;
+  if (!prevChunks && !bgQueueLoaded_) {
+    var existingRaw = props.getProperty(PROP_BG_QUEUE_META);
+    if (existingRaw) {
+      var existingMeta = parseJsonSafe_(existingRaw);
+      if (existingMeta && typeof existingMeta.chunks === 'number' && existingMeta.chunks > 0) {
+        prevChunks = existingMeta.chunks;
+      }
+    }
+  }
+  props.deleteProperty(PROP_BG_QUEUE_META);
+  if (prevChunks > 0) {
+    deletePropertyChunks_(props, PROP_BG_QUEUE_PREFIX, prevChunks);
+  }
+  bgQueueCache_ = [];
+  bgQueueChunkCount_ = 0;
+  bgQueueLoaded_ = true;
+}
+
+function cloneBgState_(st) {
+  if (!st) return null;
+  var activeJobIds = {};
+  if (st.activeJobIds && typeof st.activeJobIds === 'object') {
+    Object.keys(st.activeJobIds).forEach(function (jid) {
+      var v = st.activeJobIds[jid];
+      if (v && typeof v === 'object') {
+        activeJobIds[jid] = { fileId: v.fileId || '', action: v.action || 'replace', startedAt: v.startedAt || 0 };
+      }
+    });
+  }
+  return {
+    total: st.total || 0,
+    submitted: st.submitted || 0,
+    done: st.done || 0,
+    failed: st.failed || 0,
+    activeJobIds: activeJobIds,
+    triggerActive: !!st.triggerActive,
+    authFailed: !!st.authFailed,
+    lastError: typeof st.lastError === 'string' ? st.lastError : '',
+    updatedAt: st.updatedAt || 0
+  };
+}
+
+function loadBgState_() {
+  if (bgStateLoaded_) return cloneBgState_(bgStateCache_);
+  var raw = PropertiesService.getUserProperties().getProperty(PROP_BG_STATE);
+  if (!raw) {
+    bgStateCache_ = null;
+    bgStateLoaded_ = true;
+    return null;
+  }
+  var parsed = parseJsonSafe_(raw);
+  if (!parsed || typeof parsed !== 'object' || (!parsed.total && !parsed.submitted && !parsed.done && !parsed.failed && !parsed.triggerActive)) {
+    bgStateCache_ = null;
+    bgStateLoaded_ = true;
+    return null;
+  }
+  bgStateCache_ = cloneBgState_(parsed);
+  bgStateLoaded_ = true;
+  return cloneBgState_(bgStateCache_);
+}
+
+function saveBgState_(st) {
+  if (!st) {
+    clearBgState_();
+    return;
+  }
+  var snapshot = cloneBgState_(st);
+  snapshot.updatedAt = Date.now();
+  PropertiesService.getUserProperties().setProperty(PROP_BG_STATE, JSON.stringify(snapshot));
+  bgStateCache_ = cloneBgState_(snapshot);
+  bgStateLoaded_ = true;
+}
+
+function clearBgState_() {
+  PropertiesService.getUserProperties().deleteProperty(PROP_BG_STATE);
+  bgStateCache_ = null;
+  bgStateLoaded_ = true;
+}
+
+function withUserLock_(timeoutMs, fn) {
+  var lock = null;
+  var acquired = false;
+  try {
+    if (typeof LockService !== 'undefined' && LockService && typeof LockService.getUserLock === 'function') {
+      lock = LockService.getUserLock();
+      if (lock && typeof lock.tryLock === 'function') {
+        acquired = !!lock.tryLock(timeoutMs != null ? timeoutMs : BG_LOCK_TIMEOUT_MS);
+        if (!acquired) return { locked: false, value: null };
+      }
+    }
+    return { locked: true, value: fn() };
+  } finally {
+    if (acquired && lock && typeof lock.releaseLock === 'function') {
+      try { lock.releaseLock(); } catch (e) { /* ignore */ }
+    }
+  }
+}
+
+function getBgTriggers_() {
+  if (typeof ScriptApp === 'undefined' || !ScriptApp || typeof ScriptApp.getProjectTriggers !== 'function') {
+    return [];
+  }
+  try {
+    var all = ScriptApp.getProjectTriggers() || [];
+    return all.filter(function (tr) {
+      return tr && typeof tr.getHandlerFunction === 'function' && tr.getHandlerFunction() === BG_TRIGGER_HANDLER;
+    });
+  } catch (err) {
+    return [];
+  }
+}
+
+function ensureBgTrigger_() {
+  if (typeof ScriptApp === 'undefined' || !ScriptApp || typeof ScriptApp.newTrigger !== 'function') {
+    return false;
+  }
+  try {
+    var existing = getBgTriggers_();
+    if (existing.length > 0) {
+      for (var i = 1; i < existing.length; i++) {
+        try { ScriptApp.deleteTrigger(existing[i]); } catch (e) { /* ignore */ }
+      }
+      return true;
+    }
+    ScriptApp.newTrigger(BG_TRIGGER_HANDLER).timeBased().everyMinutes(1).create();
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function deleteBgTriggers_() {
+  if (typeof ScriptApp === 'undefined' || !ScriptApp || typeof ScriptApp.deleteTrigger !== 'function') {
+    return 0;
+  }
+  var deleted = 0;
+  var existing = getBgTriggers_();
+  for (var i = 0; i < existing.length; i++) {
+    try {
+      ScriptApp.deleteTrigger(existing[i]);
+      deleted++;
+    } catch (err) { /* ignore */ }
+  }
+  return deleted;
 }
 
 function collectShortcutIndexes_(input) {
@@ -1921,15 +2367,14 @@ function finishResolveSelectedItems_(input, shortcutIndexes, wave1ResByPos, toke
   }
   if (targetLookups.length) {
     var authToken = token || ScriptApp.getOAuthToken();
-    var wave2Reqs = targetLookups.map(function (entry) {
-      return buildDriveTargetReq_(entry.targetId, authToken);
+    var wave2Entries = targetLookups.map(function (entry, pos) {
+      return { key: 't:' + pos, host: 'drive', request: buildDriveTargetReq_(entry.targetId, authToken) };
     });
-    var wave2Res = [];
-    try {
-      wave2Res = UrlFetchApp.fetchAll(wave2Reqs);
-    } catch (err) {
-      wave2Res = [];
-    }
+    var wave2Batch = executeRequestBatch_(wave2Entries, { forceFetchAll: true });
+    var wave2Res = targetLookups.map(function (_, pos) {
+      var entryRes = wave2Batch['t:' + pos];
+      return (entryRes && !entryRes.error) ? entryRes.response : null;
+    });
     for (var t = 0; t < targetLookups.length; t++) {
       var lookup = targetLookups[t];
       var res2 = wave2Res[t];
@@ -1993,21 +2438,20 @@ function finishResolveSelectedItems_(input, shortcutIndexes, wave1ResByPos, toke
 
 /** Resolves granted Google Drive PDF shortcuts to their underlying target PDFs in at most two batched waves. */
 function resolveSelectedItems_(rawItems) {
-  var input = (rawItems || []).slice(0, MAX_SELECTION);
+  var input = (rawItems || []).slice();
   var shortcutIndexes = collectShortcutIndexes_(input);
   if (!shortcutIndexes.length) {
     return finalizeResolvedSelection_(input, {}, {});
   }
   var token = ScriptApp.getOAuthToken();
-  var wave1Reqs = shortcutIndexes.map(function (idx) {
-    return buildDriveShortcutReq_(input[idx].id, token);
+  var wave1Entries = shortcutIndexes.map(function (idx, pos) {
+    return { key: 'sc:' + pos, host: 'drive', request: buildDriveShortcutReq_(input[idx].id, token) };
   });
-  var wave1Res = [];
-  try {
-    wave1Res = UrlFetchApp.fetchAll(wave1Reqs);
-  } catch (err) {
-    wave1Res = [];
-  }
+  var wave1Batch = executeRequestBatch_(wave1Entries, { forceFetchAll: true });
+  var wave1Res = shortcutIndexes.map(function (_, pos) {
+    var entryRes = wave1Batch['sc:' + pos];
+    return (entryRes && !entryRes.error) ? entryRes.response : null;
+  });
   return finishResolveSelectedItems_(input, shortcutIndexes, wave1Res, token);
 }
 
@@ -2321,6 +2765,9 @@ function reconcilePendingQueue_(allItems, options) {
 
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), pending.action, it ? activeFiles[it.id] : null);
     if (decision === 'run') {
+      if (it && !it._shortcutId && entry.shortcutId) {
+        it = Object.assign({}, it, { _shortcutId: entry.shortcutId });
+      }
       var eligibleEntry = (it && it.id && it.id !== entry.id)
         ? {
           id: it.id,
@@ -2328,6 +2775,7 @@ function reconcilePendingQueue_(allItems, options) {
           source: it._pendingSource || entry.source
         }
         : entry;
+      if (it && it._shortcutId) eligibleEntry.shortcutId = it._shortcutId;
       eligible.push(it);
       eligibleEntries.push(eligibleEntry);
     } else if (decision === 'need_access') {
@@ -2339,6 +2787,7 @@ function reconcilePendingQueue_(allItems, options) {
           source: it._pendingSource || entry.source
         }
         : entry;
+      if (it && it._shortcutId) queuedEntry.shortcutId = it._shortcutId;
       if (replacedShortcut) {
         result.startedMessages.push(
           t_('shortcut_target_needs_access', { title: queuedEntry.title || t_('this_pdf') })
@@ -2352,10 +2801,10 @@ function reconcilePendingQueue_(allItems, options) {
   });
 
   if (!result.authFailed && eligible.length) {
-    var batch = startJobsBatch_(eligible, pending.action, pending.lang);
-    appendJobs_(batch.newJobs);
+    var batch = enqueueAndFeedBgQueue_(eligible, pending.action, pending.lang);
     result.newJobs = batch.newJobs || [];
     result.counts.started += batch.started;
+    result.counts.bgQueued = (result.counts.bgQueued || 0) + (batch.bgQueued || 0);
     result.counts.failed += batch.failed;
     if (batch.lastError) result.counts.lastError = batch.lastError;
     if (batch.authFailed) result.authFailed = true;
@@ -2364,6 +2813,9 @@ function reconcilePendingQueue_(allItems, options) {
       result.startedIds[job.fileId] = pending.action;
       result.startedMessages.push(prefix + job.title);
     });
+    if (batch.bgQueued > 0) {
+      result.startedMessages.push(t_('batch_bg_queued', { n: batch.bgQueued }));
+    }
     if (batch.failed > 0) {
       var failNotice = formatBatchFailureNotice_(batch);
       if (failNotice) result.startedMessages.push(failNotice);
@@ -2444,6 +2896,7 @@ function actionEligibility_(state, action, activeEntry) {
 
 function formatBatchSummary_(action, counts) {
   var started = counts.started || 0;
+  var bgQueued = counts.bgQueued || 0;
   var queued = counts.queued || 0;
   var skipped = counts.skipped || 0;
   var failed = counts.failed || 0;
@@ -2451,6 +2904,7 @@ function formatBatchSummary_(action, counts) {
   if (started) {
     parts.push(tAction_(started === 1 ? 'batchStartedOne' : 'batchStartedOther', action, { n: started }));
   }
+  if (bgQueued) parts.push(t_('batch_bg_queued', { n: bgQueued }));
   if (queued) parts.push(t_('batch_queued', { n: queued }));
   if (skipped) parts.push(plural_(skipped, 'batch_skipped_one', 'batch_skipped_other'));
   if (failed) {
@@ -2553,13 +3007,23 @@ function classifySubmissionHttpError_(code, body) {
   };
 }
 
+function isBackpressureHttpError_(code, body) {
+  var structuredCode = (body && typeof body.error_code === 'string') ? body.error_code : '';
+  var legacyError = (body && typeof body.error === 'string') ? body.error : '';
+  return code === 503 || code === 429 ||
+    structuredCode === 'queue_full' || structuredCode === 'rate_limited' ||
+    legacyError === 'queue_full' || legacyError === 'rate_limited';
+}
+
 /** Builds a queued job record for PROP_JOBS with title truncated to MAX_TITLE_LEN. */
 function buildQueuedJobRecord_(jobId, item, action, startedAt) {
+  var fileId = (item && (item.id || item.fileId)) || '';
+  var itemAction = (item && item.action) || action || 'replace';
   return {
     jobId: jobId,
-    fileId: item.id,
-    title: String(item.title || '').slice(0, MAX_TITLE_LEN),
-    action: action,
+    fileId: fileId,
+    title: String((item && item.title) || '').slice(0, MAX_TITLE_LEN),
+    action: itemAction,
     startedAt: startedAt != null ? startedAt : Date.now()
   };
 }
@@ -2610,12 +3074,38 @@ function applyBatchSubmissionError_(out, httpCode, body) {
   return classified;
 }
 
+function buildSubmissionItemPayload_(it, defaultAction, defaultLang, defaultUiLang, defaultTrashShortcut) {
+  var itemAction = (it && it.action) || defaultAction || 'replace';
+  var itemLang = (it && it.lang) || defaultLang || DEFAULT_LANG;
+  var entry = {
+    fileId: (it && (it.fileId || it.id)) || '',
+    action: itemAction,
+    lang: itemLang
+  };
+  if (itemAction === 'flatten') {
+    var itemUiLang = (it && it.uiLang) || defaultUiLang || getUiLang_();
+    if (itemUiLang) entry.uiLang = itemUiLang;
+  }
+  if (itemAction !== 'revert') {
+    if (it && it.shortcutId) {
+      entry.shortcutId = it.shortcutId;
+    } else if (defaultTrashShortcut && it && it._shortcutId) {
+      entry.shortcutId = it._shortcutId;
+    }
+  }
+  return entry;
+}
+
 /** Sends a batch of jobs in one request (falls back to serial /jobs with early stop on 400 stale language/401/429/503 if server returns 404). */
-function startJobsBatch_(items, action, lang) {
+function startJobsBatch_(items, action, lang, oauthToken) {
   var out = {
     newJobs: [],
     started: 0,
     failed: 0,
+    hardFailed: 0,
+    deferredItems: [],
+    unsentItems: [],
+    transportError: false,
     lastError: '',
     authFailed: false,
     staleLanguage: false,
@@ -2626,7 +3116,7 @@ function startJobsBatch_(items, action, lang) {
   var activeLang = lang || getUserLang_();
   var uiLang = action === 'flatten' ? getUiLang_() : null;
   var trashShortcut = action !== 'revert' && getTrashShortcut_();
-  var token = ScriptApp.getOAuthToken();
+  var token = oauthToken || ScriptApp.getOAuthToken();
   var now = Date.now();
   try {
     var res = UrlFetchApp.fetch(OCR_URL + '/jobs/batch', {
@@ -2634,10 +3124,7 @@ function startJobsBatch_(items, action, lang) {
       headers: { Authorization: 'Bearer ' + token },
       payload: JSON.stringify({
         items: items.map(function (it) {
-          var entry = { fileId: it.id, action: action, lang: activeLang };
-          if (uiLang) entry.uiLang = uiLang;
-          if (trashShortcut && it && it._shortcutId) entry.shortcutId = it._shortcutId;
-          return entry;
+          return buildSubmissionItemPayload_(it, action, activeLang, uiLang, trashShortcut);
         })
       })
     });
@@ -2650,23 +3137,31 @@ function startJobsBatch_(items, action, lang) {
           out.newJobs.push(buildQueuedJobRecord_(r.jobId, it, action, now));
           out.started++;
         } else {
-          var itemErr = applyBatchSubmissionError_(out, r.http || code, r);
-          if (itemErr.isAuthError) return out;
+          var itemHttp = r.http || code;
+          var itemErr = applyBatchSubmissionError_(out, itemHttp, r);
+          if (itemErr.isAuthError) {
+            for (var ai = i; ai < items.length; ai++) out.unsentItems.push(items[ai]);
+            return out;
+          }
           out.failed++;
+          if (isBackpressureHttpError_(itemHttp, r)) {
+            out.deferredItems.push(it);
+          } else {
+            out.hardFailed++;
+          }
         }
       }
       return out;
     }
     if (code === 401) {
       out.authFailed = true;
+      out.unsentItems = items.slice();
       return out;
     }
     if (code === 404) {
       for (var j = 0; j < items.length; j++) {
         var item = items[j];
-        var singlePayload = { fileId: item.id, action: action, lang: activeLang };
-        if (uiLang) singlePayload.uiLang = uiLang;
-        if (trashShortcut && item && item._shortcutId) singlePayload.shortcutId = item._shortcutId;
+        var singlePayload = buildSubmissionItemPayload_(item, action, activeLang, uiLang, trashShortcut);
         var sres = UrlFetchApp.fetch(OCR_URL + '/jobs', {
           method: 'post', contentType: 'application/json', muteHttpExceptions: true,
           headers: { Authorization: 'Bearer ' + token },
@@ -2679,25 +3174,402 @@ function startJobsBatch_(items, action, lang) {
           out.started++;
         } else {
           var sErr = applyBatchSubmissionError_(out, scode, sbody);
-          if (sErr.isAuthError) break;
+          if (sErr.isAuthError) {
+            for (var aj = j; aj < items.length; aj++) out.unsentItems.push(items[aj]);
+            break;
+          }
           if (sErr.stopBatch) {
-            out.failed += items.length - j;
+            var remainingCount = items.length - j;
+            out.failed += remainingCount;
+            if (isBackpressureHttpError_(scode, sbody)) {
+              for (var dj = j; dj < items.length; dj++) out.deferredItems.push(items[dj]);
+            } else {
+              out.hardFailed += remainingCount;
+            }
             break;
           }
           out.failed++;
+          out.hardFailed++;
         }
       }
       return out;
     }
     var errBody = parseJsonSafe_(res.getContentText());
     var batchErr = applyBatchSubmissionError_(out, code, errBody);
-    if (batchErr.isAuthError) return out;
+    if (batchErr.isAuthError) {
+      out.unsentItems = items.slice();
+      return out;
+    }
     out.failed = items.length;
+    if (isBackpressureHttpError_(code, errBody)) {
+      out.deferredItems = items.slice();
+    } else {
+      out.hardFailed = items.length;
+    }
   } catch (err) {
+    out.transportError = true;
     out.failed = items.length - out.started;
+    out.hardFailed = items.length - out.started;
+    out.unsentItems = items.slice(out.started);
     out.lastError = formatTransportError_(err);
   }
   return out;
+}
+
+function toBgQueueEntry_(it, action, lang, uiLang, trashShortcut) {
+  var itemAction = (it && it.action) || action || 'replace';
+  var entry = {
+    fileId: (it && (it.fileId || it.id)) || '',
+    title: String((it && it.title) || '').slice(0, MAX_TITLE_LEN),
+    action: itemAction,
+    lang: (it && it.lang) || lang || getUserLang_()
+  };
+  if (itemAction === 'flatten') {
+    entry.uiLang = (it && it.uiLang) || uiLang || getUiLang_();
+  }
+  if (itemAction !== 'revert') {
+    var scId = (it && it.shortcutId) || (trashShortcut && it && it._shortcutId) || '';
+    if (scId) entry.shortcutId = scId;
+  }
+  return entry;
+}
+
+function reconcileBgStateFromJobs_(jobs, remoteStatuses) {
+  var state = loadBgState_();
+  if (!state || !state.activeJobIds) return state;
+  var activeKeys = Object.keys(state.activeJobIds);
+  if (!activeKeys.length) return state;
+  var now = Date.now();
+  var dirty = false;
+  var byJobId = {};
+  (jobs || []).forEach(function (j) {
+    if (j && j.jobId) byJobId[j.jobId] = j;
+  });
+  activeKeys.forEach(function (jid) {
+    var meta = state.activeJobIds[jid];
+    var status = null;
+    if (remoteStatuses && remoteStatuses[jid] && remoteStatuses[jid].status) {
+      status = remoteStatuses[jid].status;
+    } else if (byJobId[jid] && byJobId[jid].status) {
+      status = byJobId[jid].status;
+    } else if (meta && meta.startedAt && (now - meta.startedAt > JOB_TTL_MS)) {
+      status = 'expired';
+    }
+    if (status === 'done') {
+      state.done++;
+      delete state.activeJobIds[jid];
+      dirty = true;
+    } else if (status === 'error' || status === 'expired') {
+      state.failed++;
+      delete state.activeJobIds[jid];
+      dirty = true;
+    }
+  });
+  if (dirty) saveBgState_(state);
+  return state;
+}
+
+function syncBgStateActiveJobs_(token) {
+  var state = loadBgState_();
+  if (!state || !state.activeJobIds) return state;
+  var activeIds = Object.keys(state.activeJobIds);
+  if (!activeIds.length) return state;
+  var authToken = token || ScriptApp.getOAuthToken();
+  var remoteAll = {};
+  var jobs = loadJobs_();
+  var jobsById = {};
+  jobs.forEach(function (j) { if (j && j.jobId) jobsById[j.jobId] = j; });
+  var jobsDirty = false;
+  for (var start = 0; start < activeIds.length; start += MAX_JOBS) {
+    var slice = activeIds.slice(start, start + MAX_JOBS);
+    var batchRes = executeRequestBatch_([{
+      key: 'status',
+      host: 'ocr',
+      request: buildJobsStatusReq_(slice, authToken)
+    }]);
+    var statusResult = batchRes.status;
+    if (!statusResult || statusResult.error || !statusResult.response) break;
+    var code = statusResult.response.getResponseCode();
+    if (code !== 200) break;
+    var remoteJobs = (parseJsonSafe_(statusResult.response.getContentText()).jobs) || {};
+    Object.keys(remoteJobs).forEach(function (jid) {
+      var st = remoteJobs[jid];
+      remoteAll[jid] = st;
+      var localJob = jobsById[jid];
+      if (localJob && !isTerminalStatus_(localJob.status) && st) {
+        if (st.status === 'done' || st.status === 'error') {
+          cacheTerminalJob_(localJob, st);
+          jobsDirty = true;
+        } else if (st.status === 'expired') {
+          localJob.status = 'expired';
+          localJob.finishedAt = Date.now();
+          jobsDirty = true;
+        }
+      }
+    });
+  }
+  if (jobsDirty) saveJobs_(jobs);
+  return reconcileBgStateFromJobs_(jobs, remoteAll);
+}
+
+/**
+ * Enqueues eligible items into the persistent chunked background queue, immediately submits the first batch
+ * respecting server capacity, preserves any 503/429 backpressured items for the next trigger tick, and ensures
+ * a single 1-minute time-driven trigger is registered whenever items remain queued.
+ */
+function enqueueAndFeedBgQueue_(eligibleItems, action, lang) {
+  var emptyOut = {
+    newJobs: [],
+    started: 0,
+    bgQueued: 0,
+    totalBgQueued: 0,
+    failed: 0,
+    lastError: '',
+    authFailed: false,
+    staleLanguage: false,
+    rateLimited: false,
+    queueFull: false,
+    triggerActive: false
+  };
+  if (!eligibleItems || !eligibleItems.length) return emptyOut;
+
+  var lockRes = withUserLock_(BG_LOCK_TIMEOUT_MS, function () {
+    var activeLang = lang || getUserLang_();
+    var uiLang = action === 'flatten' ? getUiLang_() : null;
+    var trashShortcut = action !== 'revert' && getTrashShortcut_();
+    var existingQueue = loadBgQueue_();
+    var existingState = loadBgState_();
+
+    var existingKeys = {};
+    existingQueue.forEach(function (q) {
+      existingKeys[q.fileId + '|' + q.action] = true;
+    });
+    var newEntries = [];
+    eligibleItems.forEach(function (it) {
+      var entry = toBgQueueEntry_(it, action, activeLang, uiLang, trashShortcut);
+      if (!entry.fileId) return;
+      var key = entry.fileId + '|' + entry.action;
+      if (existingKeys[key]) return;
+      existingKeys[key] = true;
+      newEntries.push(entry);
+    });
+    if (!newEntries.length) {
+      return {
+        newJobs: [],
+        started: 0,
+        bgQueued: 0,
+        totalBgQueued: existingQueue.length,
+        failed: 0,
+        lastError: '',
+        authFailed: false,
+        staleLanguage: false,
+        rateLimited: false,
+        queueFull: false,
+        triggerActive: !!(existingState && existingState.triggerActive)
+      };
+    }
+
+    var combinedQueue = existingQueue.concat(newEntries);
+    var batchEntries = combinedQueue.slice(0, BG_FEED_BATCH_SIZE);
+    var tailQueue = combinedQueue.slice(BG_FEED_BATCH_SIZE);
+    var batch = startJobsBatch_(batchEntries, action, activeLang);
+    appendJobs_(batch.newJobs);
+
+    if (batch.authFailed) {
+      return {
+        newJobs: batch.newJobs || [],
+        started: batch.started,
+        bgQueued: 0,
+        totalBgQueued: existingQueue.length,
+        failed: batch.hardFailed,
+        lastError: batch.lastError,
+        authFailed: true,
+        staleLanguage: batch.staleLanguage,
+        rateLimited: batch.rateLimited,
+        queueFull: batch.queueFull,
+        triggerActive: !!(existingState && existingState.triggerActive)
+      };
+    }
+
+    var remainingQueue = (batch.deferredItems || []).concat(tailQueue);
+    var useBgTracking = remainingQueue.length > 0 || existingQueue.length > 0 || !!existingState;
+    var triggerActive = false;
+
+    if (remainingQueue.length > 0) {
+      saveBgQueue_(remainingQueue);
+      triggerActive = ensureBgTrigger_();
+    } else if (existingQueue.length > 0) {
+      clearBgQueue_();
+      deleteBgTriggers_();
+    }
+
+    if (useBgTracking) {
+      var prevActiveCount = existingState && existingState.activeJobIds
+        ? Object.keys(existingState.activeJobIds).length
+        : 0;
+      var state = (existingState && (existingQueue.length > 0 || prevActiveCount > 0))
+        ? cloneBgState_(existingState)
+        : {
+          total: 0,
+          submitted: 0,
+          done: 0,
+          failed: 0,
+          activeJobIds: {},
+          triggerActive: false,
+          authFailed: false,
+          lastError: ''
+        };
+      state.total += newEntries.length;
+      state.submitted += batch.started;
+      state.failed += batch.hardFailed;
+      (batch.newJobs || []).forEach(function (job) {
+        if (job && job.jobId) {
+          state.activeJobIds[job.jobId] = {
+            fileId: job.fileId,
+            action: job.action,
+            startedAt: job.startedAt
+          };
+        }
+      });
+      state.triggerActive = triggerActive;
+      state.authFailed = false;
+      if (batch.hardFailed > 0 && batch.lastError) state.lastError = batch.lastError;
+      saveBgState_(state);
+    }
+
+    var newlyBgQueued = Math.max(0, remainingQueue.length - Math.max(0, existingQueue.length - batchEntries.length));
+    return {
+      newJobs: batch.newJobs || [],
+      started: batch.started,
+      bgQueued: remainingQueue.length > 0 ? Math.max(newlyBgQueued, (batch.deferredItems || []).length) : 0,
+      totalBgQueued: remainingQueue.length,
+      failed: batch.hardFailed,
+      lastError: batch.hardFailed > 0 ? batch.lastError : '',
+      authFailed: false,
+      staleLanguage: batch.staleLanguage,
+      rateLimited: batch.rateLimited,
+      queueFull: batch.queueFull,
+      triggerActive: triggerActive
+    };
+  });
+
+  return lockRes.locked ? lockRes.value : emptyOut;
+}
+
+/**
+ * 1-minute time-driven trigger entry point. Acquires a fresh OAuth token, reconciles active job counts,
+ * feeds the next batch from the persistent background queue, preserves unsent items on 503/429 backpressure,
+ * and deletes the trigger automatically once the queue is empty.
+ */
+function onBackgroundQueueTick() {
+  var lockRes = withUserLock_(BG_LOCK_TIMEOUT_MS, function () {
+    var queue = loadBgQueue_();
+    var state = loadBgState_();
+    if (!queue.length) {
+      deleteBgTriggers_();
+      if (state && state.triggerActive) {
+        state.triggerActive = false;
+        saveBgState_(state);
+      }
+      return { skipped: false, started: 0, deferred: 0, failed: 0, remaining: 0, triggerDeleted: true };
+    }
+
+    var token = ScriptApp.getOAuthToken();
+    state = syncBgStateActiveJobs_(token) || state || {
+      total: queue.length,
+      submitted: 0,
+      done: 0,
+      failed: 0,
+      activeJobIds: {},
+      triggerActive: true,
+      authFailed: false,
+      lastError: ''
+    };
+
+    var batchEntries = queue.slice(0, BG_FEED_BATCH_SIZE);
+    var tailQueue = queue.slice(BG_FEED_BATCH_SIZE);
+    var batch = startJobsBatch_(batchEntries, batchEntries[0].action, batchEntries[0].lang, token);
+    appendJobs_(batch.newJobs);
+
+    (batch.newJobs || []).forEach(function (job) {
+      if (job && job.jobId) {
+        state.activeJobIds[job.jobId] = {
+          fileId: job.fileId,
+          action: job.action,
+          startedAt: job.startedAt
+        };
+      }
+    });
+    state.submitted += batch.started;
+
+    if (batch.authFailed) {
+      var authRemaining = (batch.unsentItems || []).concat(tailQueue);
+      saveBgQueue_(authRemaining);
+      deleteBgTriggers_();
+      state.triggerActive = false;
+      state.authFailed = true;
+      state.lastError = t_('err_auth');
+      saveBgState_(state);
+      return {
+        skipped: false,
+        started: batch.started,
+        deferred: authRemaining.length,
+        failed: 0,
+        remaining: authRemaining.length,
+        authFailed: true,
+        triggerDeleted: true
+      };
+    }
+
+    if (batch.transportError) {
+      var transportRemaining = (batch.unsentItems || []).concat(tailQueue);
+      saveBgQueue_(transportRemaining);
+      state.triggerActive = ensureBgTrigger_();
+      state.lastError = batch.lastError || t_('banner_server_unreachable');
+      saveBgState_(state);
+      return {
+        skipped: false,
+        started: batch.started,
+        deferred: transportRemaining.length,
+        failed: 0,
+        remaining: transportRemaining.length,
+        transportError: true,
+        triggerDeleted: false
+      };
+    }
+
+    state.failed += batch.hardFailed;
+    state.authFailed = false;
+    if (batch.hardFailed > 0 && batch.lastError) {
+      state.lastError = batch.lastError;
+    }
+
+    var remaining = (batch.deferredItems || []).concat(tailQueue);
+    var triggerDeleted = false;
+    if (remaining.length > 0) {
+      saveBgQueue_(remaining);
+      state.triggerActive = ensureBgTrigger_();
+    } else {
+      clearBgQueue_();
+      deleteBgTriggers_();
+      state.triggerActive = false;
+      triggerDeleted = true;
+    }
+    saveBgState_(state);
+    return {
+      skipped: false,
+      started: batch.started,
+      deferred: (batch.deferredItems || []).length,
+      failed: batch.hardFailed,
+      remaining: remaining.length,
+      triggerDeleted: triggerDeleted
+    };
+  });
+
+  if (!lockRes.locked) {
+    return { skipped: true, reason: 'locked' };
+  }
+  return lockRes.value;
 }
 
 function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, pendingAction, prefetchedOurResults, errorBanner, resolvedSelection, prefetchedSync) {
@@ -2711,8 +3583,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
   pendingAction = pendingAction || 'replace';
 
-  var truncated = allItems.length > MAX_SELECTION;
-  var input = allItems.slice(0, MAX_SELECTION);
+  var input = allItems.slice();
   var hasResolvedSelection = !!(resolvedSelection && typeof resolvedSelection === 'object');
   var resolved = hasResolvedSelection ? resolvedSelection : null;
   if (resolved && resolved.authFailed) {
@@ -2840,6 +3711,11 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var items = resolved.items;
   var queuedSet = {};
   remainingQueue.forEach(function (id) { queuedSet[id] = true; });
+  var bgQueue = loadBgQueue_();
+  var bgQueuedSet = {};
+  bgQueue.forEach(function (entry) {
+    if (entry && entry.fileId) bgQueuedSet[entry.fileId] = true;
+  });
   var activeFiles = activeFileActions_(jobs);
   var latestJobs = latestJobByFile_(jobs);
   var activeJobCount = countActiveJobs_(jobs);
@@ -2851,7 +3727,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     token: token
   });
 
-  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, lookupErrorCount = 0;
+  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, bgQueuedCount = 0, skippedCount = 0, lookupErrorCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
   var runnableStart = 0, runnableFlatten = 0;
   var rows = items.map(function (it) {
@@ -2872,6 +3748,9 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
       } else if (state === 'active') {
         note = blockingAction === 'revert' ? t_('row_revert_in_progress') : t_('row_ocr_in_progress');
         startedCount++;
+      } else if (bgQueuedSet[it.id]) {
+        note = t_('row_bg_queued');
+        bgQueuedCount++;
       } else {
         var latestJob = latestJobs[it.id];
         var isFlattenRecoverable = state === 'ready'
@@ -2956,12 +3835,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   // Section 1: Selection Summary
   var summarySection = CardService.newCardSection()
     .setHeader(t_('section_selected_files', { count: items.length }));
-  if (truncated) {
-    summarySection.addWidget(CardService.newTextParagraph().setText(
-      '<b>' + t_('selection_truncated', { max: MAX_SELECTION, total: allItems.length }) + '</b>'
-    ));
-  }
-  startedMessages.forEach(function (m) {
+  startedMessages.slice(0, MAX_VISIBLE_SELECTION_ROWS).forEach(function (m) {
     summarySection.addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(m) + '</b>'));
   });
   var summaryParts = [];
@@ -2970,17 +3844,24 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   if (needAccessCount) summaryParts.push(plural_(needAccessCount, 'summary_need_access_one', 'summary_need_access_other'));
   if (revertibleCount) summaryParts.push(plural_(revertibleCount, 'summary_revertible_one', 'summary_revertible_other'));
   if (startedCount) summaryParts.push(plural_(startedCount, 'summary_started_one', 'summary_started_other'));
+  if (bgQueuedCount) summaryParts.push(plural_(bgQueuedCount, 'summary_bg_queued_one', 'summary_bg_queued_other'));
   if (skippedCount) summaryParts.push(plural_(skippedCount, 'summary_skipped_one', 'summary_skipped_other'));
   if (lookupErrorCount) summaryParts.push(plural_(lookupErrorCount, 'summary_lookup_error_one', 'summary_lookup_error_other'));
   summarySection.addWidget(CardService.newTextParagraph().setText(
     summaryParts.length ? summaryParts.join(', ') + '.' : t_('summary_none')
   ));
-  rows.forEach(function (row) {
+  var visibleRows = rows.slice(0, MAX_VISIBLE_SELECTION_ROWS);
+  visibleRows.forEach(function (row) {
     summarySection.addWidget(CardService.newDecoratedText()
       .setText(escapeHtml_(row.title))
       .setBottomLabel(row.note)
       .setWrapText(true));
   });
+  if (rows.length > MAX_VISIBLE_SELECTION_ROWS) {
+    summarySection.addWidget(CardService.newTextParagraph().setText(
+      t_('selection_rows_capped', { shown: MAX_VISIBLE_SELECTION_ROWS, total: items.length })
+    ));
+  }
   card.addSection(summarySection);
 
   var promoteFlatten = needsFlattenCount > 0 && toFlatten > 0;
@@ -3120,13 +4001,14 @@ function notify_(text) {
 }
 
 /**
- * Runs `action` on up to MAX_SELECTION selected PDFs the add-on can already touch. All selected PDFs without access
- * are stored in a bounded pending queue and requested one per click (Google Drive allows only one requestFileScope
- * dialog per user click); each granted PDF auto-starts in onDriveItemsSelected.
+ * Runs `action` on all selected PDFs the add-on can already touch (submitting the first batch immediately and
+ * queuing any remaining or backpressured items into the persistent background queue). Selected PDFs without access
+ * are stored in a chunked pending permission queue and requested one per click (Google Drive allows only one
+ * requestFileScope dialog per user click); each granted PDF auto-starts or enqueues in onDriveItemsSelected.
  */
 function runAction_(e, action) {
   var allItems = (e && e.drive && e.drive.selectedItems) || [];
-  var input = allItems.slice(0, MAX_SELECTION);
+  var input = allItems.slice();
   var shortcutIndexes = collectShortcutIndexes_(input);
   var formLangs = extractLangSelection_(e);
   var lang = (formLangs && formLangs.length) ? formLangs.join('+') : getUserLang_();
@@ -3216,7 +4098,7 @@ function runAction_(e, action) {
     activeFiles = activeFileActions_(jobs);
   }
 
-  var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false };
+  var counts = { started: 0, bgQueued: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false };
   var needAccessEntries = [];
   var wave1OurResults = {};
   for (var po = 0; po < permittedIds.length; po++) {
@@ -3232,29 +4114,29 @@ function runAction_(e, action) {
   items.forEach(function (it) {
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), action, it ? activeFiles[it.id] : null);
     if (decision === 'need_access') {
-      needAccessEntries.push({
+      var pendingEntry = {
         id: it.id,
         title: String(it.title || '').slice(0, MAX_TITLE_LEN),
         source: it._pendingSource || 'selection'
-      });
+      };
+      if (it && it._shortcutId) pendingEntry.shortcutId = it._shortcutId;
+      needAccessEntries.push(pendingEntry);
       return;
     }
     if (decision !== 'run') { counts.skipped++; return; }
     eligible.push(it);
   });
   var authFailed = false;
-  var capacityLimited = false;
   var createdJobs = [];
   if (eligible.length) {
-    var batch = startJobsBatch_(eligible, action, lang);
+    var batch = enqueueAndFeedBgQueue_(eligible, action, lang);
     counts.started += batch.started;
+    counts.bgQueued += batch.bgQueued || 0;
     counts.failed += batch.failed;
     if (batch.lastError) counts.lastError = batch.lastError;
     if (batch.staleLanguage) counts.staleLanguage = true;
     authFailed = batch.authFailed;
-    capacityLimited = !!(batch.rateLimited || batch.queueFull);
     createdJobs = batch.newJobs || [];
-    appendJobs_(createdJobs);
   }
   if (authFailed) {
     return CardService.newActionResponseBuilder()
@@ -3263,11 +4145,12 @@ function runAction_(e, action) {
   }
   var currentJobs = createdJobs.length ? loadJobs_() : jobs;
   var mergedSync = initialSync ? mergeSyncSnapshotWithNewJobs_(initialSync, createdJobs, currentJobs) : null;
-  if (needAccessEntries.length && !capacityLimited) {
+  if (needAccessEntries.length) {
     counts.queued = needAccessEntries.length;
-    var batchNotice = (counts.started > 0 || counts.failed > 0)
+    var batchNotice = (counts.started > 0 || counts.bgQueued > 0 || counts.failed > 0)
       ? formatBatchSummary_(action, {
         started: counts.started,
+        bgQueued: counts.bgQueued,
         failed: counts.failed,
         skipped: counts.skipped,
         lastError: counts.lastError
@@ -3277,7 +4160,7 @@ function runAction_(e, action) {
     return CardService.newDriveItemsSelectedActionResponseBuilder().requestFileScope(needAccessEntries[0].id).build();
   }
   var summary = formatBatchSummary_(action, counts);
-  if (counts.started > 0) {
+  if (counts.started > 0 || counts.bgQueued > 0) {
     var statusNotice = counts.failed > 0 ? formatBatchFailureNotice_(counts) : null;
     var freshOpts = mergedSync || buildFreshStatusOpts_(createdJobs);
     return CardService.newActionResponseBuilder()
@@ -3530,7 +4413,45 @@ function buildStatusCard_(notice, opts) {
     card.addSection(bannerSection);
   }
 
-  if (!jobs.length) {
+  var bgQueue = loadBgQueue_();
+  var bgState = loadBgState_();
+  var hasBgSummary = bgQueue.length > 0 || !!(bgState && (bgState.total > 0 || bgState.triggerActive || bgState.authFailed));
+
+  if (hasBgSummary) {
+    var queuedCount = bgQueue.length;
+    var stateActiveCount = (bgState && bgState.activeJobIds) ? Object.keys(bgState.activeJobIds).length : 0;
+    var runningCount = Math.max(activeJobs.length, stateActiveCount);
+    var doneCount = bgState ? (bgState.done || 0) : 0;
+    var failedCount = bgState ? (bgState.failed || 0) : 0;
+    var bgStatusLine;
+    if (bgState && bgState.authFailed) {
+      bgStatusLine = t_('bg_status_paused_auth');
+    } else if (queuedCount > 0 && (bgState ? bgState.triggerActive : true)) {
+      bgStatusLine = t_('bg_status_active');
+    } else if (queuedCount === 0 && runningCount === 0 && (doneCount > 0 || failedCount > 0)) {
+      bgStatusLine = t_('bg_status_complete');
+    } else {
+      bgStatusLine = t_('bg_status_idle');
+    }
+    var bgSection = CardService.newCardSection()
+      .setHeader(t_('section_bg_queue'))
+      .addWidget(CardService.newTextParagraph().setText('<b>' + escapeHtml_(bgStatusLine) + '</b>'))
+      .addWidget(CardService.newTextParagraph().setText(t_('bg_counts_summary', {
+        queued: formatNumber_(queuedCount),
+        running: formatNumber_(runningCount),
+        done: formatNumber_(doneCount),
+        failed: formatNumber_(failedCount)
+      })));
+    if (queuedCount > 0) {
+      bgSection.addWidget(CardService.newTextButton()
+        .setText(t_('btn_cancel_bg_queue'))
+        .setTextButtonStyle(CardService.TextButtonStyle.TEXT)
+        .setOnClickAction(CardService.newAction().setFunctionName('onOcrCancelBgQueue')));
+    }
+    card.addSection(bgSection);
+  }
+
+  if (!jobs.length && !hasBgSummary) {
     card.addSection(CardService.newCardSection()
       .addWidget(CardService.newTextParagraph().setText(
         '<b>' + t_('status_empty_title') + '</b><br>' +
@@ -3538,7 +4459,7 @@ function buildStatusCard_(notice, opts) {
         t_('status_empty_step2') + '<br>' +
         t_('status_empty_step3')
       )));
-  } else {
+  } else if (jobs.length) {
     if (activeJobs.length) {
       var activeSection = CardService.newCardSection().setHeader(t_('section_active_jobs'));
       activeJobs.forEach(function (j) {
@@ -3581,11 +4502,11 @@ function buildStatusCard_(notice, opts) {
     }
   }
 
-  if (jobs.length) {
+  if (jobs.length || hasBgSummary) {
     var footer = CardService.newFixedFooter()
       .setPrimaryButton(CardService.newTextButton().setText(t_('btn_refresh'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrStatusRefresh')));
-    if (recentJobs.length) {
+    if (recentJobs.length || (hasBgSummary && bgQueue.length === 0 && activeJobs.length === 0)) {
       footer.setSecondaryButton(CardService.newTextButton().setText(t_('btn_clear_finished'))
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrClearFinished')));
     }
@@ -3668,8 +4589,33 @@ function onOcrStatusRefresh() {
 function onOcrClearFinished() {
   var remaining = loadJobs_().filter(function (j) { return !isTerminalStatus_(j.status); });
   saveJobs_(remaining);
+  var bgQueue = loadBgQueue_();
+  if (!bgQueue.length && !remaining.length) {
+    clearBgState_();
+  }
   return CardService.newActionResponseBuilder()
     .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_())).build();
+}
+
+function onOcrCancelBgQueue() {
+  withUserLock_(BG_LOCK_TIMEOUT_MS, function () {
+    clearBgQueue_();
+    deleteBgTriggers_();
+    var state = loadBgState_();
+    if (state) {
+      state.triggerActive = false;
+      var hasActive = state.activeJobIds && Object.keys(state.activeJobIds).length > 0;
+      if (!hasActive && !state.done && !state.failed) {
+        clearBgState_();
+      } else {
+        saveBgState_(state);
+      }
+    }
+  });
+  return CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText(t_('notice_bg_queue_cleared')))
+    .setNavigation(CardService.newNavigation().updateCard(buildStatusCard_()))
+    .build();
 }
 
 /**

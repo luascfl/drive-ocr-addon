@@ -26,11 +26,27 @@ function createHarness(options) {
     propGetKeys: [],
     propSets: 0,
     propSetKeys: [],
+    propDeletes: 0,
+    propDeleteKeys: [],
     cacheGets: 0,
     cacheGetKeys: [],
+    triggersCreated: 0,
+    triggersDeleted: 0,
+    lockAcquireCalls: 0,
+    lockReleaseCalls: 0,
   };
   let nowMs = opts.nowMs || 1700000000000;
   let jobCounter = 0;
+  let triggerCounter = 0;
+  const triggers = (opts.initialTriggers || []).map((t) => {
+    const handler = typeof t === 'string' ? t : t.handlerFunction;
+    const id = 'tr-' + (++triggerCounter);
+    return {
+      getHandlerFunction() { return handler; },
+      getUniqueId() { return id; },
+      everyMinutes: (t && t.everyMinutes) || 1,
+    };
+  });
 
   function makeResponse(code, body) {
     return {
@@ -220,7 +236,11 @@ function createHarness(options) {
           stats.propSetKeys.push(k);
           propsStore[k] = String(v);
         },
-        deleteProperty(k) { delete propsStore[k]; },
+        deleteProperty(k) {
+          stats.propDeletes++;
+          stats.propDeleteKeys.push(k);
+          delete propsStore[k];
+        },
       };
     },
   };
@@ -378,7 +398,56 @@ function createHarness(options) {
   const ScriptApp = {
     getOAuthToken() {
       stats.tokenCalls++;
+      if (typeof opts.onGetOAuthToken === 'function') return opts.onGetOAuthToken(stats.tokenCalls);
       return opts.oauthToken || 'fake-token';
+    },
+    getProjectTriggers() {
+      return triggers.slice();
+    },
+    newTrigger(handlerFunction) {
+      if (opts.newTriggerThrows) throw new Error('Triggers not authorized');
+      return {
+        timeBased() {
+          return {
+            everyMinutes(mins) {
+              return {
+                create() {
+                  stats.triggersCreated++;
+                  const id = 'tr-' + (++triggerCounter);
+                  const tr = {
+                    getHandlerFunction() { return handlerFunction; },
+                    getUniqueId() { return id; },
+                    everyMinutes: mins,
+                  };
+                  triggers.push(tr);
+                  return tr;
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+    deleteTrigger(tr) {
+      const idx = triggers.indexOf(tr);
+      if (idx !== -1) {
+        triggers.splice(idx, 1);
+        stats.triggersDeleted++;
+      }
+    },
+  };
+  const LockService = {
+    getUserLock() {
+      return {
+        tryLock(timeoutMs) {
+          stats.lockAcquireCalls++;
+          if (typeof opts.onTryLock === 'function') return !!opts.onTryLock(timeoutMs);
+          return !opts.lockBusy;
+        },
+        releaseLock() {
+          stats.lockReleaseCalls++;
+        },
+      };
     },
   };
   const Logger = { log() {} };
@@ -397,6 +466,7 @@ function createHarness(options) {
     Drive,
     UrlFetchApp,
     ScriptApp,
+    LockService,
     Logger,
     Date: opts.Date || DateProxy,
     JSON,
@@ -418,6 +488,7 @@ function createHarness(options) {
     fetchCalls,
     recordedParagraphs,
     recordedNotifications,
+    triggers,
     advanceTime(ms) { nowMs += ms; },
   };
 }
@@ -537,23 +608,26 @@ test('Mixed selection shows exact counts and secondary Revert OCR button only fo
   assert.equal(revertBtn.style, 'TEXT');
 });
 
-test('Selection > 10 items shows truncation banner and runAction_ processes at most 10 items', () => {
+test('Selection > 10 items shows full count, caps visible rows at 10, and queues overflow in background', () => {
   const h = createHarness();
   const twelve = [];
   for (let i = 1; i <= 12; i++) twelve.push(pdfItem('f' + i, 'File_' + i + '.pdf', true));
 
   const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: twelve } });
   const summary = card.sections[0];
-  assert.equal(summary.header, 'Selected files (10)');
-  assert.match(summary.widgets[0].text, /Only the first 10 of 12 selected files are shown and processed\./);
+  assert.equal(summary.header, 'Selected files (12)');
   const rows = summary.widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows.length, 10);
+  const cappedNotice = summary.widgets.find((w) => w.type === 'TextParagraph' && w.text.includes('Showing first 10 of 12 selected files'));
+  assert.ok(cappedNotice, 'expected visible row cap notice for >10 files');
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: twelve } });
   const batchCalls = h.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch'));
   assert.equal(batchCalls.length, 1);
   assert.equal(JSON.parse(batchCalls[0].params.payload).items.length, 10);
-  assert.equal(res.notification.text, 'Started OCR for 10 PDFs.');
+  assert.equal(res.notification.text, 'Started OCR for 10 PDFs. 2 queued for background processing.');
+  assert.equal(h.ctx.loadBgQueue_().length, 2);
+  assert.equal(h.triggers.length, 1);
 });
 
 test('3 ungranted PDFs step through permission queue one by one until all 3 start', () => {
@@ -1087,7 +1161,7 @@ test('Revert OCR (1) on 1 revertible PDF and 2 ungranted PDFs sends 1 revert req
   assert.equal(res.notification.text, 'Started revert for 1 PDF. 2 skipped.');
 });
 
-test('Batch with 2 started and 2 failed (HTTP 503 queue_full) pushes OCR status with top failure notice', () => {
+test('Batch with 2 started and 2 backpressured (HTTP 503 queue_full) queues deferred items in background and pushes OCR status', () => {
   const h = createHarness({
     onFetch(url, params) {
       if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
@@ -1130,16 +1204,15 @@ test('Batch with 2 started and 2 failed (HTTP 503 queue_full) pushes OCR status 
   assert.equal(res.navigation.op, 'pushCard');
   const statusCard = res.navigation.card;
   assert.equal(statusCard.header.title, 'OCR status');
-  const topNotice = statusCard.sections[0].widgets[0].text;
-  assert.doesNotMatch(topNotice, /<font/i);
-  assert.match(topNotice, /2 PDFs could not be started/);
-  assert.match(topNotice, /The server queue is full\. Try again in a minute\./);
-  assert.ok(!topNotice.includes('queue_full'), 'must not expose internal error code');
-  assert.match(res.notification.text, /Started OCR for 2 PDFs\./);
-  assert.match(res.notification.text, /2 failed \(The server queue is full\. Try again in a minute\)/);
+  assert.equal(h.ctx.loadBgQueue_().length, 2);
+  assert.equal(h.triggers.length, 1);
+  assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 2 queued for background processing.');
+  const bgSection = statusCard.sections.find((s) => s.header === 'Background queue');
+  assert.ok(bgSection, 'expected Background queue section on status card');
+  assert.ok(bgSection.widgets.some((w) => w.type === 'TextParagraph' && w.text.includes('Queued: 2')));
 });
 
-test('Batch with 0 started and 3 failed (queue_full) updates Drive card with persistent notice and clean toast', () => {
+test('Batch with 0 started and 3 backpressured (queue_full) queues all 3 in background and pushes OCR status', () => {
   const h = createHarness({
     onFetch(url, params) {
       if (params && params.method === 'post' && url.endsWith('/jobs/batch')) {
@@ -1165,17 +1238,15 @@ test('Batch with 0 started and 3 failed (queue_full) updates Drive card with per
   ];
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: sel } });
-  assert.equal(res.navigation.op, 'updateCard');
-  const driveCard = res.navigation.card;
-  assert.equal(driveCard.header.title, 'OCR for Drive');
-  const topNotice = driveCard.sections[0].widgets[0].text;
-  assert.match(topNotice, /3 PDFs could not be started/);
-  assert.match(topNotice, /The server queue is full\. Try again in a minute\./);
-  assert.doesNotMatch(topNotice, /<font/i);
-  assert.match(res.notification.text, /3 failed/);
-  assert.match(res.notification.text, /The server queue is full\. Try again in a minute/);
-  assert.ok(!res.notification.text.includes('.).'), 'toast must not contain double punctuation .).');
-  assert.ok(!res.notification.text.includes('queue_full'), 'must not expose internal error code');
+  assert.equal(res.navigation.op, 'pushCard');
+  const statusCard = res.navigation.card;
+  assert.equal(statusCard.header.title, 'OCR status');
+  assert.equal(h.ctx.loadBgQueue_().length, 3);
+  assert.equal(h.triggers.length, 1);
+  assert.equal(res.notification.text, '3 queued for background processing.');
+  const bgSection = statusCard.sections.find((s) => s.header === 'Background queue');
+  assert.ok(bgSection, 'expected Background queue section');
+  assert.ok(bgSection.widgets.some((w) => w.type === 'TextParagraph' && w.text.includes('Queued: 3')));
 });
 
 test('onDriveItemsSelected and onOcrContinue enforce the same eligibility rules for replace and revert', () => {
@@ -2557,7 +2628,7 @@ test('UrlFetchApp connectivity and placeholder OCR_URL errors never expose raw e
   assert.equal(recRes.navigation.card.sections[0].widgets[0].text, 'Could not reach the OCR server. Check your connection and try again.');
 });
 
-test('Total failure on rate_limited errors updates Drive card with persistent banner and clean toast', () => {
+test('Backpressure on rate_limited errors queues item in background instead of failing', () => {
   const h = createHarness({
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) {
@@ -2581,17 +2652,12 @@ test('Total failure on rate_limited errors updates Drive card with persistent ba
   });
 
   const res = h.ctx.onOcrStart({ drive: { selectedItems: [pdfItem('f1', 'Scan.pdf', true)] } });
-  assert.equal(res.navigation.op, 'updateCard');
-  assert.equal(res.navigation.card.header.title, 'OCR for Drive');
-  assert.match(
-    res.navigation.card.sections[0].widgets[0].text,
-    /1 PDF could not be started: Too many requests\. Try again shortly\./
-  );
-  assert.equal(
-    res.notification.text,
-    '1 failed (Too many requests. Try again shortly).'
-  );
-  assert.ok(!res.notification.text.includes('.).'));
+  assert.equal(res.navigation.op, 'pushCard');
+  assert.equal(res.navigation.card.header.title, 'OCR status');
+  assert.equal(res.notification.text, '1 queued for background processing.');
+  assert.equal(h.ctx.loadBgQueue_().length, 1);
+  assert.equal(h.ctx.loadBgQueue_()[0].fileId, 'f1');
+  assert.equal(h.triggers.length, 1);
 });
 
 test('formatBatchSummary_ normalizes trailing punctuation and never emits .).', () => {
@@ -2926,8 +2992,8 @@ test('onOcrDriveRefresh and empty onOcrLangChange preserve active queue buttons 
   assert.ok(langCancel, 'expected Cancel button after empty onOcrLangChange reset');
 });
 
-test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch summary when eligible starts cleanly', () => {
-  // 1. Mixed batch hitting HTTP 429 skips requestFileScope and returns failure summary immediately
+test('Mixed batch queues backpressured items on HTTP 429 or 503 and still prompts requestFileScope for ungranted files', () => {
+  // 1. Mixed batch hitting HTTP 429 queues deferred item in background and prompts requestFileScope for ungranted file
   const h429 = createHarness({
     onFetch(url, params) {
       if (url.endsWith('/jobs/batch')) {
@@ -2945,12 +3011,6 @@ test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch 
           },
         };
       }
-      if (url.endsWith('/jobs/status')) {
-        return {
-          getResponseCode() { return 200; },
-          getContentText() { return JSON.stringify({ jobs: { 'job-1': { status: 'queued' } } }); },
-        };
-      }
       throw new Error('Unexpected URL: ' + url);
     },
   });
@@ -2963,13 +3023,14 @@ test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch 
       ],
     },
   });
-  assert.equal(res429.type, 'ActionResponse');
-  assert.equal(h429.propsStore.OCR_PENDING, undefined, 'must not queue ungranted files after 429');
-  assert.equal(res429.navigation.op, 'pushCard');
-  assert.match(res429.notification.text, /Started OCR for 1 PDF\./);
-  assert.match(res429.notification.text, /1 failed \(Too many requests\. Try again shortly\)/);
+  assert.equal(res429.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(res429.requestedFileScopes, ['f3']);
+  assert.equal(h429.ctx.loadBgQueue_().length, 1);
+  assert.equal(h429.ctx.loadBgQueue_()[0].fileId, 'f2');
+  assert.equal(h429.triggers.length, 1);
+  assert.equal(JSON.parse(h429.propsStore.OCR_PENDING).batchNotice, 'Started OCR for 1 PDF. 1 queued for background processing.');
 
-  // 2. Mixed batch hitting HTTP 503 skips requestFileScope and reports queue full
+  // 2. Mixed batch hitting HTTP 503 queues eligible items in background and prompts requestFileScope for ungranted file
   const h503 = createHarness({
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) {
@@ -2989,9 +3050,11 @@ test('Mixed batch skips requestFileScope on HTTP 429 or 503 and preserves batch 
       ],
     },
   });
-  assert.equal(res503.type, 'ActionResponse');
-  assert.equal(h503.propsStore.OCR_PENDING, undefined, 'must not queue ungranted files after 503');
-  assert.match(res503.notification.text, /1 failed \(The server queue is full\. Try again in a minute\)/);
+  assert.equal(res503.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(res503.requestedFileScopes, ['f2']);
+  assert.equal(h503.ctx.loadBgQueue_().length, 1);
+  assert.equal(h503.ctx.loadBgQueue_()[0].fileId, 'f1');
+  assert.equal(h503.triggers.length, 1);
 
   // 3. Mixed batch where eligible succeeds saves batchNotice and displays it in onDriveItemsSelected after Allow
   const hMixed = createHarness();
@@ -3247,8 +3310,8 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
   const card = ctx.onDriveItemsSelected({ drive: { selectedItems: makeItems(12) } });
   assert.equal(stats.driveGetCalls, 0);
   assert.equal(stats.fetchAllCalls, 1);
-  // 10 Drive v3 metadata GETs + 1 cold GET /health batched in the same wave
-  assert.deepEqual(stats.fetchAllBatchSizes, [11]);
+  // 12 Drive v3 metadata GETs + 1 cold GET /health batched in the same wave
+  assert.deepEqual(stats.fetchAllBatchSizes, [13]);
   assert.equal(stats.tokenCalls, 1);
 
   const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
@@ -3261,13 +3324,13 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
   assert.equal(rows[4].bottomLabel, 'OCR done, can be reverted');
 
   const actionButtons = card.sections[2].widgets.filter((w) => w.type === 'TextButton').map((w) => w.text);
-  assert.deepEqual(actionButtons, ['Start OCR (8)', 'Revert OCR (2)']);
+  assert.deepEqual(actionButtons, ['Start OCR (10)', 'Revert OCR (2)']);
   assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
 });
 
-test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writes PROP_JOBS once', () => {
+test('runAction_ submits first 10 of 15 items, queues remaining + 429 deferred items in background, and writes PROP_JOBS once', () => {
   let receivedPayload = null;
-  const { ctx, stats, propsStore } = createHarness({
+  const { ctx, stats, propsStore, triggers } = createHarness({
     forbidSerialDriveGet: true,
     ocrUrl: 'https://ocr.example.test',
     onDriveFetch() {
@@ -3292,7 +3355,6 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
 
   const resp = ctx.onOcrStart({ drive: { selectedItems: makeItems(15) } });
   assert.equal(receivedPayload.items.length, 10);
-  // 1 POST /jobs/batch + 1 POST /jobs/status when pushing status card
   assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(stats.fetchCalls.filter((c) => c.url.endsWith('/jobs')).length, 0);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
@@ -3301,7 +3363,9 @@ test('runAction_ slices >10 selections to 10, sends 1 POST /jobs/batch, and writ
   assert.equal(savedJobs.length, 2);
   assert.equal(savedJobs[0].jobId, 'job_1');
   assert.equal(savedJobs[1].jobId, 'job_2');
-  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 8 failed (Too many requests. Try again shortly).');
+  assert.equal(ctx.loadBgQueue_().length, 13);
+  assert.equal(triggers.length, 1);
+  assert.equal(resp.notification.text, 'Started OCR for 2 PDFs. 13 queued for background processing.');
 });
 
 test('runAction_ revert uses 1 parallel fetchAll wave + 1 batch submit and skips ungranted PDFs', () => {
@@ -3368,9 +3432,10 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   assert.equal(submitCalls.length, 4);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
   assert.equal(JSON.parse(propsStore.OCR_JOBS).length, 2);
+  assert.equal(ctx.loadBgQueue_().length, 8);
   assert.equal(
     resp.notification.text,
-    'Started OCR for 2 PDFs. 8 failed (Too many requests. Try again shortly).'
+    'Started OCR for 2 PDFs. 8 queued for background processing.'
   );
 });
 
@@ -3575,11 +3640,11 @@ test('onDriveItemsSelected reuses prefetched metadata in buildDriveCard_ on 429/
   assert.equal(JSON.parse(propsStore.OCR_JOBS).length, 2);
 
   const paragraphs = allParagraphTexts(card);
-  assert.ok(paragraphs.some((p) => p.includes('7 PDFs could not be started: The server queue is full. Try again in a minute.')));
+  assert.ok(paragraphs.some((p) => p.includes('7 queued for background processing.')));
   const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
   assert.equal(rows[0].bottomLabel, 'OCR done, can be reverted');
   assert.equal(rows[1].bottomLabel, 'OCR started');
-  assert.equal(rows[3].bottomLabel, 'Ready');
+  assert.equal(rows[3].bottomLabel, 'Queued in background');
 });
 
 test('onOcrContinue batches OCR_PENDING for K=10 PDFs into 1 fetchAll, 1 POST /jobs/batch, and 1 OCR_JOBS write', () => {
@@ -3696,9 +3761,10 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
   assert.equal(h429.stats.fetchAllCalls, 1);
   assert.equal(h429.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(h429.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
+  assert.equal(h429.ctx.loadBgQueue_().length, 2);
   assert.equal(
     resp429.notification.text,
-    'Started OCR for 2 PDFs. 2 failed (Too many requests. Try again shortly).'
+    'Started OCR for 2 PDFs. 2 queued for background processing.'
   );
 
   const h503 = createHarness({
@@ -3720,7 +3786,8 @@ test('onOcrContinue handles HTTP 429 and HTTP 503 batch responses cleanly', () =
   assert.equal(h503.stats.fetchAllCalls, 1);
   assert.equal(h503.stats.fetchCalls.filter((c) => c.url.endsWith('/jobs/batch')).length, 1);
   assert.equal(h503.stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 0);
-  assert.equal(resp503.notification.text, '4 failed (The server queue is full. Try again in a minute).');
+  assert.equal(h503.ctx.loadBgQueue_().length, 4);
+  assert.equal(resp503.notification.text, '4 queued for background processing.');
 });
 
 test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes OCR_JOBS once', () => {
@@ -3752,15 +3819,16 @@ test('pending handlers 404 batch fallback stops early on HTTP 429/503 and writes
     });
 
     const res = ctx[handlerName]({ drive: { selectedItems: items } });
-    // 1 batch attempt (404) + 2 accepted + 1 early-stop failure = 4 total submit calls (not 11)
+    // 1 batch attempt (404) + 2 accepted + 1 early-stop backpressure = 4 total submit calls (not 11)
     assert.equal(stats.fetchCalls.length, 4);
     assert.equal(stats.fetchAllCalls, 1);
     assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
     assert.equal(JSON.parse(propsStore.OCR_JOBS).length, 2);
+    assert.equal(ctx.loadBgQueue_().length, 8);
     if (handlerName === 'onDriveItemsSelected') {
-      assert.ok(allParagraphTexts(res).some((p) => p.includes('8 PDFs could not be started:')));
+      assert.ok(allParagraphTexts(res).some((p) => p.includes('8 queued for background processing.')));
     } else {
-      assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 8 failed (The server queue is full. Try again in a minute).');
+      assert.equal(res.notification.text, 'Started OCR for 2 PDFs. 8 queued for background processing.');
     }
   }
 });
@@ -3915,8 +3983,8 @@ test('onOcrDriveRefresh and onOcrLangChange preserve active queues, and onOcrCon
   );
 });
 
-test('runAction_ stops before requestFileScope on 429/503 and preserves batchNotice across permission dialog when eligible succeeds', () => {
-  // 404 fallback hitting 503 skips requestFileScope
+test('runAction_ queues on 404-fallback 503 while still prompting requestFileScope and preserves batchNotice across permission dialog', () => {
+  // 404 fallback hitting 503 queues eligible item in background and prompts requestFileScope for ungranted file
   const h503 = createHarness({
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) return { getResponseCode: () => 404, getContentText: () => JSON.stringify({ error: 'not found' }) };
@@ -3929,9 +3997,9 @@ test('runAction_ stops before requestFileScope on 429/503 and preserves batchNot
     { id: 'LOCKED_1', title: 'Locked.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: false },
   ];
   const resp503 = h503.ctx.onOcrStart({ drive: { selectedItems: mixed503 } });
-  assert.equal(resp503.requestedFileScopes, undefined);
-  assert.equal(h503.propsStore.OCR_PENDING, undefined);
-  assert.match(resp503.notification.text, /server queue is full/i);
+  assert.deepEqual(resp503.requestedFileScopes, ['LOCKED_1']);
+  assert.equal(h503.ctx.loadBgQueue_().length, 1);
+  assert.equal(JSON.parse(h503.propsStore.OCR_PENDING).batchNotice, '1 queued for background processing.');
 
   // Clean eligible batch saves batchNotice and displays it in onDriveItemsSelected
   const hOk = createHarness({
@@ -4127,7 +4195,7 @@ test('onOcrRecover skips POST /jobs/status when no prior active jobs exist and p
   assert.deepEqual(refreshPolls, [['old_job_99', 'rec_job_2']]);
 });
 
-test('onOcrStart on 10 permitted PDFs with HTTP 503 sends 1 fetchAll wave (10 Drive GETs) and flatten failure safely fetches metadata', () => {
+test('onOcrStart on 10 permitted PDFs with HTTP 500 sends 1 fetchAll wave (10 Drive GETs) and flatten failure safely fetches metadata', () => {
   const items = makeItems(10, { addonHasFileScopePermission: true });
   const hStart = createHarness({
     forbidSerialDriveGet: true,
@@ -4137,7 +4205,7 @@ test('onOcrStart on 10 permitted PDFs with HTTP 503 sends 1 fetchAll wave (10 Dr
     },
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) {
-        return [503, { error: 'queue_full' }];
+        return [500, { error: 'internal' }];
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -4161,7 +4229,7 @@ test('onOcrStart on 10 permitted PDFs with HTTP 503 sends 1 fetchAll wave (10 Dr
     },
     onFetch(url) {
       if (url.endsWith('/jobs/batch')) {
-        return [503, { error: 'queue_full' }];
+        return [500, { error: 'internal' }];
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -6470,7 +6538,7 @@ test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelectio
   const h3 = createHarness({
     driveFiles: f3.driveFiles,
     onFetch(url) {
-      if (url.endsWith('/jobs/batch')) return [503, { error: 'queue_full' }];
+      if (url.endsWith('/jobs/batch')) return [500, { error: 'internal' }];
       if (url.endsWith('/health')) return [200, { languages: ['por', 'eng'], max_active_jobs: 2 }];
       throw new Error('Unexpected URL: ' + url);
     },
@@ -6479,7 +6547,7 @@ test('onDriveItemsSelected, onOcrContinue, and runAction_ reuse resolvedSelectio
   assert.equal(failRes.navigation.op, 'updateCard');
   assert.equal(h3.stats.fetchAllCalls, 2, 'runAction_ batch failure must issue exactly 2 fetchAll waves');
   assert.deepEqual(h3.stats.fetchAllBatchSizes, [10, 10], 'runAction_ batch failure must issue 20 Drive v3 GETs');
-  assert.match(failRes.navigation.card.sections[0].widgets[0].text, /queue is full/i);
+  assert.match(failRes.navigation.card.sections[0].widgets[0].text, /could not process this request/i);
 });
 
 test('buildDriveCard_ and renderCurrentCard_ fall back to resolveSelectedItems_ when resolvedSelection is omitted or null, and preserve 401 reauth', () => {
@@ -6722,7 +6790,7 @@ test('runAction_ batches metadata with POST /jobs/status and issues 0 duplicate 
         return [200, { jobs: { job_finishing_2: { status: 'error', action: 'replace', error: 'ocr_timeout' } } }];
       }
       if (url.endsWith('/jobs/batch')) {
-        return [503, { error: 'queue_full' }];
+        return [500, { error: 'internal' }];
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -6883,13 +6951,14 @@ test('mixed-host transport failure isolates unreachable OCR server so Drive v3 m
   assert.equal(rows[1].bottomLabel, 'Ready');
 });
 
-test('appsscript.json defines universalActions for Language and settings, Help, and Privacy without adding OAuth scopes', () => {
+test('appsscript.json defines universalActions for Language and settings, Help, and Privacy with required OAuth scopes', () => {
   const manifestPath = path.join(__dirname, 'appsscript.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.deepEqual(manifest.oauthScopes, [
     'https://www.googleapis.com/auth/drive.addons.metadata.readonly',
     'https://www.googleapis.com/auth/drive.file',
     'https://www.googleapis.com/auth/script.external_request',
+    'https://www.googleapis.com/auth/script.scriptapp',
   ]);
   assert.deepEqual(manifest.addOns.common.universalActions, [
     { label: 'Language and settings', runFunction: 'onOpenSettings' },
@@ -7547,6 +7616,409 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal(fallback.sent.length, 2);
   assert.equal(fallback.sent[0].body.shortcutId, 'SHORTCUT_ID_0001');
   assert.equal('shortcutId' in fallback.sent[1].body, false);
+});
+
+test('Large selection (120 PDFs) renders full counts, caps visible rows at 10 in EN/pt-BR, and chunks fetchAll', () => {
+  const items = [];
+  for (let i = 1; i <= 120; i++) {
+    items.push(pdfItem('large_' + String(i).padStart(3, '0'), 'Document_' + i + '.pdf', true));
+  }
+
+  for (const [uiLang, expectedHeader, expectedCapped, expectedBtn] of [
+    ['en', 'Selected files (120)', 'Showing first 10 of 120 selected files. All 120 will be processed.', 'Start OCR (120)'],
+    ['pt-BR', 'Arquivos selecionados (120)', 'Mostrando os primeiros 10 de 120 arquivos selecionados. Todos os 120 ser\u00e3o processados.', 'Iniciar OCR (120)'],
+  ]) {
+    const h = createHarness({
+      initialProps: { OCR_UI_LANG: uiLang },
+      onDriveFetch() {
+        return [200, { md5Checksum: 'm0', appProperties: {} }];
+      },
+    });
+    const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: items } });
+    const summary = card.sections[0];
+    assert.equal(summary.header, expectedHeader);
+    const rows = summary.widgets.filter((w) => w.type === 'DecoratedText');
+    assert.equal(rows.length, 10, 'must cap DecoratedText rows at 10 to stay within CardService limits');
+    assert.ok(
+      summary.widgets.some((w) => w.type === 'TextParagraph' && w.text.includes(expectedCapped)),
+      `expected capped rows notice in ${uiLang}`
+    );
+    const startBtn = card.sections[2].widgets.find((w) => w.type === 'TextButton');
+    assert.equal(startBtn.text, expectedBtn);
+    // 120 Drive GETs + 1 cold /health = 121 -> chunked into [50, 50, 21]
+    assert.deepEqual(h.stats.fetchAllBatchSizes, [50, 50, 21]);
+  }
+});
+
+test('Chunked UserProperties storage for OCR_BG_QUEUE and OCR_PENDING stays under 9 KB per key and cleans up stale chunks', () => {
+  const h = createHarness();
+  const longItems = [];
+  for (let i = 1; i <= 150; i++) {
+    longItems.push({
+      fileId: 'bg_file_id_' + String(i).padStart(4, '0'),
+      title: 'Relat\u00f3rio_Digitalizado_' + 'A'.repeat(80) + '_' + i + '.pdf',
+      action: i % 3 === 0 ? 'flatten' : 'replace',
+      lang: 'por+eng',
+      uiLang: i % 3 === 0 ? 'pt-BR' : undefined,
+      shortcutId: i % 5 === 0 ? 'sc_' + i : undefined,
+    });
+  }
+
+  h.ctx.saveBgQueue_(longItems);
+  const meta = JSON.parse(h.propsStore.OCR_BG_QUEUE_META);
+  assert.equal(meta.count, 150);
+  assert.ok(meta.chunks >= 3, 'expected 150 long items to span multiple chunks');
+  for (const [k, v] of Object.entries(h.propsStore)) {
+    assert.ok(Buffer.byteLength(v, 'utf8') <= 7000, `property ${k} exceeded 7000 UTF-8 bytes (${Buffer.byteLength(v, 'utf8')})`);
+  }
+
+  // Reload from cold storage cache and verify full round-trip fidelity
+  h.ctx.resetStorageCaches_();
+  const loaded = h.ctx.loadBgQueue_();
+  assert.equal(loaded.length, 150);
+  assert.equal(loaded[0].fileId, 'bg_file_id_0001');
+  assert.equal(loaded[2].action, 'flatten');
+  assert.equal(loaded[2].uiLang, 'pt-BR');
+  assert.equal(loaded[4].shortcutId, 'sc_5');
+  assert.equal(loaded[149].fileId, 'bg_file_id_0150');
+
+  // Shrinking queue deletes stale trailing chunks
+  h.ctx.saveBgQueue_(loaded.slice(0, 5));
+  const shrunkMeta = JSON.parse(h.propsStore.OCR_BG_QUEUE_META);
+  assert.equal(shrunkMeta.chunks, 1);
+  assert.equal(h.propsStore.OCR_BG_QUEUE_1, undefined, 'stale chunk 1 must be deleted');
+  assert.equal(h.propsStore.OCR_BG_QUEUE_2, undefined, 'stale chunk 2 must be deleted');
+
+  // Clearing queue deletes meta and all chunks
+  h.ctx.clearBgQueue_();
+  assert.equal(h.propsStore.OCR_BG_QUEUE_META, undefined);
+  assert.equal(h.propsStore.OCR_BG_QUEUE_0, undefined);
+
+  // Chunked OCR_PENDING for 120 ungranted items
+  const pendingEntries = [];
+  for (let i = 1; i <= 120; i++) {
+    pendingEntries.push({
+      id: 'pend_' + String(i).padStart(4, '0'),
+      title: 'Ungranted_Document_' + 'B'.repeat(60) + '_' + i + '.pdf',
+      source: 'selection',
+      shortcutId: i === 1 ? 'sc_pend_1' : undefined,
+    });
+  }
+  h.ctx.savePending_(pendingEntries, 'replace', 'por+eng', 'Started OCR for 5 PDFs.');
+  const pendMeta = JSON.parse(h.propsStore.OCR_PENDING);
+  assert.equal(pendMeta.chunked, true);
+  assert.ok(pendMeta.chunks >= 2, 'expected 120 pending entries to be chunked');
+  for (const [k, v] of Object.entries(h.propsStore)) {
+    if (k.startsWith('OCR_PENDING')) {
+      assert.ok(Buffer.byteLength(v, 'utf8') <= 7000, `pending property ${k} exceeded 7000 bytes`);
+    }
+  }
+  h.ctx.resetStorageCaches_();
+  const loadedPending = h.ctx.loadPending_();
+  assert.equal(loadedPending.entries.length, 120);
+  assert.equal(loadedPending.entries[0].shortcutId, 'sc_pend_1');
+  assert.equal(loadedPending.batchNotice, 'Started OCR for 5 PDFs.');
+
+  h.ctx.clearPending_();
+  assert.equal(h.propsStore.OCR_PENDING, undefined);
+  assert.equal(h.propsStore.OCR_PENDING_0, undefined);
+  assert.equal(h.propsStore.OCR_PENDING_1, undefined);
+});
+
+test('Background queue preserves shortcutId metadata across trigger ticks when OCR_TRASH_SHORTCUT is enabled and omits it when disabled or on revert', () => {
+  const sentBatches = [];
+  let acceptFirst = true;
+  const h = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'true' },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        sentBatches.push(body.items);
+        if (acceptFirst) {
+          acceptFirst = false;
+          // Accept item 0, return 503 backpressure on item 1 so it stays in background queue
+          return [200, {
+            results: [
+              { fileId: body.items[0].fileId, http: 202, jobId: 'job_1' },
+              { fileId: body.items[1].fileId, http: 503, error_code: 'queue_full' },
+            ],
+          }];
+        }
+        return [200, {
+          results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'job_tick_' + idx })),
+        }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { job_1: { status: 'done', pages: 2, run_s: 3 } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  const sc1 = { id: 'tgt_1', title: 'T1.pdf', _shortcutId: 'SC_001' };
+  const sc2 = { id: 'tgt_2', title: 'T2.pdf', _shortcutId: 'SC_002' };
+  const enq = h.ctx.enqueueAndFeedBgQueue_([sc1, sc2], 'replace', 'por+eng');
+  assert.equal(enq.started, 1);
+  assert.equal(enq.bgQueued, 1);
+  assert.equal(sentBatches[0][0].shortcutId, 'SC_001');
+  assert.equal(h.ctx.loadBgQueue_()[0].shortcutId, 'SC_002');
+
+  // Trigger tick submits deferred shortcut item with preserved shortcutId
+  h.ctx.resetStorageCaches_();
+  const tick = h.ctx.onBackgroundQueueTick();
+  assert.equal(tick.started, 1);
+  assert.equal(tick.remaining, 0);
+  assert.equal(tick.triggerDeleted, true);
+  assert.equal(sentBatches[1][0].fileId, 'tgt_2');
+  assert.equal(sentBatches[1][0].shortcutId, 'SC_002');
+
+  // Disabled setting or revert action must NOT store or send shortcutId
+  const sentDisabled = [];
+  const hOff = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'false' },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        sentDisabled.push(JSON.parse(params.payload).items);
+        return [503, { error_code: 'queue_full' }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  hOff.ctx.enqueueAndFeedBgQueue_([sc1], 'replace', 'por+eng');
+  assert.equal(hOff.ctx.loadBgQueue_()[0].shortcutId, undefined);
+  assert.equal('shortcutId' in sentDisabled[0][0], false);
+});
+
+test('Mixed large selection keeps drive.file permission gating before ungranted items enter background queue', () => {
+  const mixed = [];
+  for (let i = 1; i <= 15; i++) mixed.push(pdfItem('ok_' + i, 'Permitted_' + i + '.pdf', true));
+  for (let i = 1; i <= 25; i++) mixed.push(pdfItem('lock_' + i, 'Locked_' + i + '.pdf', false));
+
+  const h = createHarness({
+    onDriveFetch() { return [200, { md5Checksum: 'm0', appProperties: {} }]; },
+  });
+
+  const resp = h.ctx.onOcrStart({ drive: { selectedItems: mixed } });
+  // First 10 permitted submitted immediately, 5 permitted queued in background, 25 ungranted in OCR_PENDING
+  assert.equal(resp.type, 'DriveItemsSelectedActionResponse');
+  assert.deepEqual(resp.requestedFileScopes, ['lock_1']);
+  assert.equal(h.ctx.loadBgQueue_().length, 5);
+  assert.equal(h.triggers.length, 1);
+  assert.equal(h.ctx.loadPending_().entries.length, 25);
+
+  // Granting access to lock_1 feeds it into the queue flow when user returns to Drive
+  mixed[15].addonHasFileScopePermission = true;
+  const card = h.ctx.onDriveItemsSelected({ drive: { selectedItems: mixed } });
+  assert.equal(h.ctx.loadPending_().entries.length, 24);
+  assert.ok(card.sections.some((s) => s.widgets.some((w) => w.type === 'TextButton' && w.text === 'Grant access to next PDF (24 left)')));
+});
+
+test('Trigger creation deduplicates across repeated enqueues, cleans duplicates, auto-deletes on drain, and supports cancellation', () => {
+  let rejectAll = true;
+  const h = createHarness({
+    initialTriggers: ['onBackgroundQueueTick', 'onBackgroundQueueTick'],
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const items = JSON.parse(params.payload).items;
+        if (rejectAll) return [503, { error_code: 'queue_full' }];
+        return [200, { results: items.map((it, i) => ({ fileId: it.fileId, http: 202, jobId: 'j_' + i })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Pre-existing duplicate triggers are deduplicated down to 1 without creating another
+  h.ctx.enqueueAndFeedBgQueue_([pdfItem('f1', 'One.pdf', true)], 'replace', 'por+eng');
+  assert.equal(h.triggers.length, 1);
+  assert.equal(h.stats.triggersCreated, 0);
+  assert.equal(h.stats.triggersDeleted, 1);
+
+  // Second enqueue keeps exactly 1 trigger
+  h.ctx.enqueueAndFeedBgQueue_([pdfItem('f2', 'Two.pdf', true)], 'replace', 'por+eng');
+  assert.equal(h.triggers.length, 1);
+  assert.equal(h.ctx.loadBgQueue_().length, 2);
+
+  // Cancel background queue clears queue + deletes trigger
+  const cancelRes = h.ctx.onOcrCancelBgQueue();
+  assert.equal(cancelRes.notification.text, 'Background queue cancelled.');
+  assert.equal(h.ctx.loadBgQueue_().length, 0);
+  assert.equal(h.triggers.length, 0);
+
+  // Enqueue again creates 1 fresh trigger, then draining on tick auto-deletes it
+  h.ctx.enqueueAndFeedBgQueue_([pdfItem('f3', 'Three.pdf', true)], 'replace', 'por+eng');
+  assert.equal(h.triggers.length, 1);
+  assert.equal(h.stats.triggersCreated, 1);
+
+  rejectAll = false;
+  const tick = h.ctx.onBackgroundQueueTick();
+  assert.equal(tick.started, 1);
+  assert.equal(tick.remaining, 0);
+  assert.equal(tick.triggerDeleted, true);
+  assert.equal(h.triggers.length, 0);
+});
+
+test('onBackgroundQueueTick skips cleanly when LockService user lock is busy', () => {
+  const h = createHarness({
+    lockBusy: true,
+    onFetch() {
+      throw new Error('Must not call server when user lock is busy');
+    },
+  });
+  h.ctx.saveBgQueue_([{ fileId: 'f1', title: 'Locked.pdf', action: 'replace', lang: 'por+eng' }]);
+
+  const res = h.ctx.onBackgroundQueueTick();
+  assert.equal(res.skipped, true);
+  assert.equal(res.reason, 'locked');
+  assert.equal(h.stats.lockAcquireCalls, 1);
+  assert.equal(h.stats.lockReleaseCalls, 0);
+  assert.equal(h.ctx.loadBgQueue_().length, 1, 'queue must remain intact when lock is busy');
+});
+
+test('End-to-end 105-PDF background queue drain with OCR_QUEUE_MAX=5 backpressure, fresh OAuth tokens per tick, and EN/pt-BR aggregated status UI', () => {
+  const totalFiles = 105;
+  const items = [];
+  for (let i = 1; i <= totalFiles; i++) {
+    items.push(pdfItem('bulk_' + String(i).padStart(3, '0'), 'Bulk_' + i + '.pdf', true));
+  }
+
+  let serverActiveJobs = {};
+  let serverJobSeq = 0;
+  let tokenSeq = 0;
+  const observedTokens = [];
+  let failOnceWith429 = true;
+  const SERVER_QUEUE_MAX = 5;
+
+  const h = createHarness({
+    onGetOAuthToken() {
+      tokenSeq++;
+      return 'ya29.fresh-token-' + tokenSeq;
+    },
+    onDriveFetch() {
+      return [200, { md5Checksum: 'm0', appProperties: {} }];
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        observedTokens.push(params.headers.Authorization);
+        const body = JSON.parse(params.payload);
+        if (failOnceWith429 && observedTokens.length === 2) {
+          failOnceWith429 = false;
+          return [429, { error_code: 'rate_limited' }];
+        }
+        const results = body.items.map((it) => {
+          const activeCount = Object.values(serverActiveJobs).filter((j) => j.status !== 'done' && j.status !== 'error').length;
+          if (activeCount >= SERVER_QUEUE_MAX) {
+            return { fileId: it.fileId, http: 503, status: 'error', error_code: 'queue_full' };
+          }
+          serverJobSeq++;
+          const jid = 'bulk_job_' + serverJobSeq;
+          serverActiveJobs[jid] = { status: 'queued', action: it.action, fileId: it.fileId };
+          return { fileId: it.fileId, http: 202, status: 'queued', jobId: jid };
+        });
+        return [200, { results, queued: Object.keys(serverActiveJobs).length }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        const body = JSON.parse(params.payload);
+        const out = {};
+        for (const jid of body.jobIds) {
+          out[jid] = serverActiveJobs[jid] || { status: 'expired' };
+        }
+        return [200, { jobs: out }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Initial click submits batch of 10 -> server accepts 5 (202) and backpressures 5 (503) -> 100 remain queued
+  const startResp = h.ctx.onOcrStart({ drive: { selectedItems: items } });
+  assert.equal(startResp.navigation.op, 'pushCard');
+  assert.equal(startResp.notification.text, 'Started OCR for 5 PDFs. 100 queued for background processing.');
+  assert.equal(h.ctx.loadBgQueue_().length, 100);
+  assert.equal(h.triggers.length, 1);
+
+  // Verify aggregated Status UI in EN stays bounded well below CardService widget limits
+  const statusCardEn = startResp.navigation.card;
+  const totalWidgetsEn = statusCardEn.sections.reduce((acc, s) => acc + s.widgets.length, 0);
+  assert.ok(totalWidgetsEn < 40, `expected bounded widget count (<40), got ${totalWidgetsEn}`);
+  const bgSectionEn = statusCardEn.sections.find((s) => s.header === 'Background queue');
+  assert.ok(bgSectionEn);
+  assert.ok(bgSectionEn.widgets.some((w) => w.text && w.text.includes('Background processing active')));
+  assert.ok(bgSectionEn.widgets.some((w) => w.text && w.text.includes('Queued: 100 \u00b7 Running: 5 \u00b7 Done: 0 \u00b7 Failed: 0')));
+
+  // Verify Homepage includes background queued count
+  const homeCard = h.ctx.buildHomepageCard_();
+  assert.ok(allParagraphTexts(homeCard).some((t) => t.includes('100 PDFs queued in background')));
+
+  // Simulate background ticks until queue drains completely
+  let ticks = 0;
+  while (h.ctx.loadBgQueue_().length > 0 && ticks < 40) {
+    ticks++;
+    // Simulate server completing all active jobs before next tick (except job #10 fails with invalid_pdf)
+    for (const [jid, job] of Object.entries(serverActiveJobs)) {
+      if (job.status === 'queued') {
+        if (jid === 'bulk_job_10') {
+          job.status = 'error';
+          job.error = 'invalid_pdf';
+        } else {
+          job.status = 'done';
+          job.pages = 2;
+          job.run_s = 5;
+        }
+      }
+    }
+    h.ctx.resetStorageCaches_();
+    h.ctx.onBackgroundQueueTick();
+  }
+
+  assert.equal(h.ctx.loadBgQueue_().length, 0, 'all 105 items must drain from background queue');
+  assert.equal(h.triggers.length, 0, 'trigger must be auto-deleted once queue is empty');
+  assert.equal(serverJobSeq, 105, 'every single one of the 105 items must be submitted without loss or duplication');
+  // Fresh OAuth token acquired on each tick (distinct Bearer values across calls)
+  assert.ok(new Set(observedTokens).size > 5, 'expected fresh OAuth tokens across trigger ticks');
+
+  // Complete final 5 jobs and verify aggregated Status UI in pt-BR
+  for (const job of Object.values(serverActiveJobs)) {
+    if (job.status === 'queued') {
+      job.status = 'done';
+      job.pages = 2;
+      job.run_s = 4;
+    }
+  }
+  h.ctx.setUiLang_('pt-BR');
+  h.ctx.resetStorageCaches_();
+  const finalStatusPt = h.ctx.buildStatusCard_();
+  const bgSectionPt = finalStatusPt.sections.find((s) => s.header === 'Fila em segundo plano');
+  assert.ok(bgSectionPt, 'expected pt-BR Background queue section');
+  assert.ok(bgSectionPt.widgets.some((w) => w.text && w.text.includes('Lote em segundo plano conclu\u00eddo.')));
+  assert.ok(bgSectionPt.widgets.some((w) => w.text && w.text.includes('Na fila: 0 \u00b7 Em andamento: 0 \u00b7 Conclu\u00eddos: 104 \u00b7 Com falha: 1')));
+
+  // Clear finished cleans up OCR_BG_STATE once queue and active jobs are empty
+  h.ctx.onOcrClearFinished();
+  assert.equal(h.propsStore.OCR_BG_STATE, undefined);
+});
+
+test('onBackgroundQueueTick pauses trigger and preserves queue items on HTTP 401 auth failure', () => {
+  const h = createHarness({
+    onFetch(url) {
+      if (url.endsWith('/jobs/batch')) return [401, { error_code: 'unauthorized' }];
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  h.ctx.saveBgQueue_([
+    { fileId: 'a1', title: 'Auth1.pdf', action: 'replace', lang: 'por+eng' },
+    { fileId: 'a2', title: 'Auth2.pdf', action: 'replace', lang: 'por+eng' },
+  ]);
+  h.ctx.ensureBgTrigger_();
+  assert.equal(h.triggers.length, 1);
+
+  const tick = h.ctx.onBackgroundQueueTick();
+  assert.equal(tick.authFailed, true);
+  assert.equal(tick.triggerDeleted, true);
+  assert.equal(h.triggers.length, 0);
+  assert.equal(h.ctx.loadBgQueue_().length, 2, 'unsent items must be preserved on 401');
+
+  const statusCard = h.ctx.buildStatusCard_();
+  const bgSection = statusCard.sections.find((s) => s.header === 'Background queue');
+  assert.ok(bgSection.widgets.some((w) => w.text && w.text.includes('Background queue paused: authorization expired')));
 });
 
 let passed = 0;
