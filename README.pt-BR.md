@@ -5,7 +5,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/luascfl/drive-ocr-addon/ci.yml?branch=main&label=CI)](https://github.com/luascfl/drive-ocr-addon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Um complemento para o Google Drive que torna PDFs digitalizados pesquisáveis. Selecione um PDF no Drive e clique em **Start OCR**: o complemento endireita páginas deitadas, executa OCR em cada folha dupla intacta, divide digitalizações de página dupla ao meio e **substitui o arquivo** pela versão pesquisável. O resultado preserva as imagens originais e adiciona uma camada invisível de texto, ficando cerca de 1% maior que o original em vez de recodificar todas as páginas. Depois disso, o botão **Revert OCR** aparece no lugar de Start OCR e restaura o arquivo original byte por byte. **Flatten and re-OCR** gera um arquivo separado `<nome> (flatten).pdf` para permitir comparar um OCR já existente com o nosso.
+Um complemento para o Google Drive que torna PDFs digitalizados pesquisáveis. Selecione um PDF no Drive e clique em **Iniciar OCR**: o complemento endireita páginas deitadas, executa OCR em cada folha dupla intacta, divide digitalizações de página dupla ao meio e **substitui o arquivo** pela versão pesquisável. O resultado preserva as imagens originais e adiciona uma camada invisível de texto, ficando cerca de 1% maior que o original em vez de recodificar todas as páginas. Depois disso, o botão **Reverter OCR** aparece no lugar de Iniciar OCR e restaura o arquivo original byte por byte. **Criar cópia pesquisável** gera um arquivo separado `<nome> (flatten).pdf` para permitir comparar um OCR já existente com o nosso.
 
 **Status: fase de testes.** O complemento ainda não passou pela verificação OAuth do Google, portanto o Google exibe a tela de "aplicativo não verificado". Ele funciona na conta do próprio desenvolvedor e não está publicado no Marketplace.
 
@@ -13,24 +13,24 @@ Um complemento para o Google Drive que torna PDFs digitalizados pesquisáveis. S
 
 ```
 Cartão do Drive (Apps Script)   Servidor OCR (VM Oracle Always Free)
-  "Start OCR"  ── id do arquivo + ação + token OAuth ──►  POST /jobs   (202, retorna na hora)
+  "Iniciar OCR"  ── id do arquivo + ação + token OAuth ──►  POST /jobs   (202, retorna na hora)
                                                       │ valida token (aud + drive.file), identifica usuário
                                                       │ baixa o PDF do Drive usando o token do usuário
                                                       │ endireita páginas deitadas
                                                       │ por folha: pdftoppm → tesseract (apenas camada de texto)
                                                       │ qpdf --overlay e divisão conjunta da imagem e camada de texto
                                                       └ fixa a revisão original e substitui o arquivo
-  "Revert OCR" ── ação revert ────────────────────►  restaura a revisão fixada (somente se o arquivo ainda for o nosso resultado)
-  "View OCR status" ──────────────────────────────►  GET /jobs/<id>   (somente o dono vê o job)
+  "Reverter OCR" ── ação revert ─────────────────────────►  restaura a revisão fixada (somente se o arquivo ainda for o nosso resultado)
+  "Ver status do OCR" ───────────────────────────────────►  GET /jobs/<id>   (somente o dono vê o job)
 ```
 
 - O callback do cartão nunca transporta o PDF: callbacks do Apps Script têm limite de 30 s, então o complemento envia apenas o ID do arquivo e retorna em cerca de um segundo.
-- Um único botão faz tudo. Se o complemento ainda não tiver acesso ao arquivo, **Start OCR** abre a janela de permissão do Drive e o OCR começa automaticamente assim que você autorizar.
+- Um único botão faz tudo. Se o complemento ainda não tiver acesso ao arquivo, **Iniciar OCR** abre a janela de permissão do Drive e o OCR começa automaticamente assim que você autorizar.
 - Ordem das etapas, escolhida para executar as verificações mais baratas primeiro: (1) recusar um PDF que já possui texto em todas as páginas; (2) endireitar páginas deitadas (detecção de orientação do Tesseract em até 5 páginas amostradas, por voto majoritário); (3) encontrar divisões de página dupla (uma sombra escura de lombada ou uma faixa de baixa tinta com pelo menos 3% da largura, relativa à densidade de texto da página, localizada em renderização a 60 DPI); (4) executar OCR em cada folha dupla intacta; (5) sobrepor a camada de texto com `qpdf` (sem recodificar); (6) dividir a imagem e a camada de texto juntas; (7) substituir o arquivo.
 - A detecção de divisão tolera granulação e sombras de dobra. Quando pelo menos três e pelo menos metade das páginas em paisagem têm uma divisão detectada, cortes ausentes ou discrepantes usam a mediana; as demais mantêm sua posição detectada. Isso assume uma digitalização uniforme de livro: documentos com layout misto podem ser divididos incorretamente. Caso contrário, apenas páginas com divisão detectada são divididas.
-- **A substituição é reversível.** Antes de substituir, o servidor fixa a revisão original (`keepForever`) e grava o ID dela, o MD5 do resultado e a data em `appProperties` do arquivo. **Revert OCR** restaura essa revisão, mas apenas enquanto o arquivo continuar exatamente igual ao nosso resultado: nenhuma edição feita após o OCR é descartada. Se não for possível fixar o original, nada é substituído.
-- Travas de segurança: o arquivo mudou durante o processamento (`file_changed`), falta permissão de edição (`drive_forbidden`) ou o PDF não permite sobrepor a camada de texto sem recodificar as páginas (CropBox diferente da MediaBox) fica intacto (`overlay_unavailable`); use **Flatten and re-OCR** nesses casos.
-- **Flatten and re-OCR** ignora qualquer texto já presente no PDF, rasteriza todas as páginas, executa o OCR novamente e grava um novo arquivo ao lado do original, somente quando o Drive confirma a pasta do original (`no_parents` caso contrário).
+- **A substituição é reversível.** Antes de substituir, o servidor fixa a revisão original (`keepForever`) e grava o ID dela, o MD5 do resultado e a data em `appProperties` do arquivo. **Reverter OCR** restaura essa revisão, mas apenas enquanto o arquivo continuar exatamente igual ao nosso resultado: nenhuma edição feita após o OCR é descartada. Se não for possível fixar o original, nada é substituído.
+- Travas de segurança: o arquivo mudou durante o processamento (`file_changed`), falta permissão de edição (`drive_forbidden`) ou o PDF não permite sobrepor a camada de texto sem recodificar as páginas (CropBox diferente da MediaBox) fica intacto (`overlay_unavailable`); use **Criar cópia pesquisável** nesses casos.
+- **Criar cópia pesquisável** ignora qualquer texto já presente no PDF, rasteriza todas as páginas, executa o OCR novamente e grava um novo arquivo ao lado do original, somente quando o Drive confirma a pasta do original (`no_parents` caso contrário).
 
 ## Privacidade
 
@@ -52,6 +52,22 @@ Cada instância auto-hospedada é projetada para um único usuário, portanto n�
 | `samples/` | PDFs sintéticos de amostra |
 | `docs/` | Guia de instalação self-hosted ([`docs/SETUP.md`](docs/SETUP.md)), referência de configuração do servidor ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)), guia de desenvolvimento e testes ([`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)) e páginas HTML públicas ([`docs/index.html`](docs/index.html), [`docs/privacy.html`](docs/privacy.html)) |
 | `LICENSE` | Licença MIT |
+
+## Contexto do Stitch Loop
+
+Requer Node.js 20+ e `@google/stitch` (`npm install -g @google/stitch`). Ative o Loop com `stitch enable loop`; configure o workspace do projeto com `stitch config set workspace <workspace-id>`. O vínculo local `.stitch.json` é ignorado pelo Git.
+
+O utilitário de envio aceita um payload JSON na entrada padrão, valida-o primeiro com o modo dry-run do Stitch e não envia nada a menos que `--send` seja especificado.
+
+```bash
+cat <<'JSON' | scripts/stitch-context.sh create
+{"dataSource":"drive-ocr-addon","description":"Descrição factual dos registros selecionados","data":{"records":[]}}
+JSON
+```
+
+Para enviar após revisar a prévia, adicione `--send` depois de `create`. Para atualizar um contexto existente, use `scripts/stitch-context.sh edit <context-id> [--send]`. Para arquivos locais, valide com `stitch upload file <path> --dry-run` antes de enviar. Não envie conteúdo de documentos OCR, credenciais, tokens de acesso ou dados pessoalmente identificáveis sem seleção explícita e revisão de privacidade.
+
+Para métricas do Drive OCR, `scripts/stitch-ocr-metrics.sh` lê apenas o journal do servidor via SSH somente leitura e envia agregados diários, nunca eventos brutos. Configure `OCR_SSH_KEY`, `OCR_SSH_HOST` e, opcionalmente, `OCR_SSH_JUMP` no `.env` ignorado pelo Git. Pré-visualize com `scripts/stitch-ocr-metrics.sh`; após revisar o payload, use `scripts/stitch-ocr-metrics.sh --send` para criar ou atualizar um contexto contínuo de 30 dias. O servidor retém até 14 dias de dados do journal, portanto o primeiro contexto começa com essa janela disponível e cresce até 30 dias por meio de atualizações diárias. Após a primeira criação bem-sucedida do contexto, instale o timer local diário das 03:30 com `scripts/install-stitch-ocr-metrics-timer.sh --install`. O estado local contém apenas agregados diários e o ID do contexto do Stitch.
 
 ## Testes e desenvolvimento
 
@@ -132,7 +148,7 @@ Veja [`docs/SETUP.md`](docs/SETUP.md) para o passo a passo detalhado. Em resumo:
 2. Crie um projeto no Apps Script, configure o **Script ID** copiando `.clasp.json.example` para `.clasp.json` (ou definindo `CLASP_SCRIPT_ID` em `.env` / ambiente), defina `OCR_HOST` em `.env` / ambiente e vincule ao **Número do projeto** do Google Cloud nas Configurações do Projeto.
 3. Envie `addon/Code.gs` e `addon/appsscript.json` usando `./deploy/push-addon.sh` (que prepara `addon/Code.gs` substituindo `__OCR_URL__` por `https://$OCR_HOST` sem alterar sua árvore de trabalho; requer `npm install -g @google/clasp && clasp login`), ou cole manualmente no editor substituindo `__OCR_URL__` por `https://<seu-host>`.
 4. Execute `authorize()` uma vez no editor do Apps Script para conceder todos os escopos, depois implante como complemento de teste (**Implantar -> Implantações de teste -> Instalar**) e abra o Drive.
-5. Se `OCR_ALLOWED_AUD` ainda não estiver definido, acione **Start OCR** uma vez, extraia o `aud` dos logs `auth_rejected` do servidor com `./deploy/init-self-host.sh --extract-aud -` e execute novamente `./deploy/init-self-host.sh` (ou `sudo OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh`).
+5. Se `OCR_ALLOWED_AUD` ainda não estiver definido, acione **Iniciar OCR** uma vez, extraia o `aud` dos logs `auth_rejected` do servidor com `./deploy/init-self-host.sh --extract-aud -` e execute novamente `./deploy/init-self-host.sh` (ou `sudo OCR_ALLOWED_AUD=<aud> ./deploy/setup.sh`).
 
 A versão instalada do complemento aparece abaixo do título nos cartões inicial, de arquivo selecionado e de status do job. Reabra o painel ou atualize o Drive após atualizar o script se um cartão antigo ainda estiver visível. Esse rótulo identifica o código do complemento instalado; o servidor informa sua própria versão em `/health`. Ao preparar uma release, mantenha alinhados `OCR_VERSION` em `addon/Code.gs`, `VERSION` e o `VERSION` do servidor.
 
