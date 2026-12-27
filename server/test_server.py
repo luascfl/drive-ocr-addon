@@ -14,6 +14,7 @@ import os
 import posixpath
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -6501,6 +6502,488 @@ class ShortcutTrashTests(_ServerHarnessTestCase):
         logs_json = json.dumps(self.logs)
         for sid in ("SHORTCUT_403_001", "SHORTCUT_404_001", "SHORTCUT_NET_001"):
             self.assertNotIn(sid, logs_json)
+
+
+class _CountingTLSHTTPServer(ThreadingHTTPServer):
+    """Local HTTP/1.1 server with optional TLS that counts accepted connections/handshakes."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, server_address, RequestHandlerClass, ssl_context=None):
+        super().__init__(server_address, RequestHandlerClass)
+        self._ssl_context = ssl_context
+        self._count_lock = threading.Lock()
+        self.handshakes = 0
+        self.active_sockets = []
+
+    def handle_error(self, request, client_address):
+        pass
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        if self._ssl_context is not None:
+            conn = self._ssl_context.wrap_socket(conn, server_side=True)
+        with self._count_lock:
+            self.handshakes += 1
+            self.active_sockets.append(conn)
+        return conn, addr
+
+    def close_active_sockets(self):
+        with self._count_lock:
+            socks = list(self.active_sockets)
+            self.active_sockets.clear()
+        for sock in socks:
+            try:
+                sock.shutdown(2)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _generate_self_signed_cert(tmp_dir):
+    cert_path = os.path.join(tmp_dir, "cert.pem")
+    key_path = os.path.join(tmp_dir, "key.pem")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            key_path,
+            "-out",
+            cert_path,
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert_path, key_path
+
+
+class HTTPConnectionPoolTests(unittest.TestCase):
+    """Tests for bounded stdlib HTTPConnectionPool, TLS reuse, stale-socket retry, and leak prevention."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.cert_path, cls.key_path = _generate_self_signed_cert(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self._servers = []
+        self._pools = []
+        self._saved = {
+            "HTTP_POOL": S.HTTP_POOL,
+            "DRIVE_API": S.DRIVE_API,
+            "DRIVE_UPLOAD": S.DRIVE_UPLOAD,
+            "TOKENINFO": S.TOKENINFO,
+            "ALLOWED_AUD": S.ALLOWED_AUD,
+            "MAX_BYTES": S.MAX_BYTES,
+        }
+        S.ALLOWED_AUD = {AUD}
+        with S.JOBS_LOCK:
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+
+    def tearDown(self):
+        for pool in self._pools:
+            pool.close_all()
+        for srv in self._servers:
+            srv.close_active_sockets()
+            srv.shutdown()
+            srv.server_close()
+        for k, v in self._saved.items():
+            setattr(S, k, v)
+        with S.JOBS_LOCK:
+            S.IDENT_CACHE.clear()
+            S.IDENT_NEG_CACHE.clear()
+
+    def _make_ssl_contexts(self):
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=self.cert_path, keyfile=self.key_path)
+        client_ctx = ssl.create_default_context(cafile=self.cert_path)
+        return server_ctx, client_ctx
+
+    def _start_server(self, handler_cls, *, use_tls=False):
+        server_ctx = None
+        client_ctx = None
+        if use_tls:
+            server_ctx, client_ctx = self._make_ssl_contexts()
+        srv = _CountingTLSHTTPServer(("127.0.0.1", 0), handler_cls, ssl_context=server_ctx)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self._servers.append(srv)
+        return srv, client_ctx
+
+    def _install_pool(self, *, max_idle=8, idle_ttl=45.0, ssl_context=None):
+        pool = S.HTTPConnectionPool(max_idle_per_origin=max_idle, idle_ttl=idle_ttl, ssl_context=ssl_context)
+        self._pools.append(pool)
+        S.HTTP_POOL = pool
+        return pool
+
+    def test_tls_keepalive_reuses_single_connection_across_drive_and_identify(self):
+        pdf_bytes = b"%PDF-1.4\n%keepalive\n"
+
+        class KeepAliveGoogle(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+            request_count = 0
+
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code, body, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                type(self).request_count += 1
+                u = urlparse(self.path)
+                if u.path == "/drive/v3/about":
+                    return self._reply(200, json.dumps({"user": {"permissionId": "perm_tls"}}).encode())
+                if "alt=media" in u.query:
+                    return self._reply(200, pdf_bytes, "application/pdf")
+                return self._reply(
+                    200,
+                    json.dumps(
+                        {
+                            "id": "FILE_TLS_0001",
+                            "name": "doc.pdf",
+                            "mimeType": "application/pdf",
+                            "size": str(len(pdf_bytes)),
+                            "headRevisionId": "rev1",
+                            "md5Checksum": hashlib.md5(pdf_bytes).hexdigest(),
+                        }
+                    ).encode(),
+                )
+
+            def do_PATCH(self):
+                type(self).request_count += 1
+                rem = int(self.headers.get("Content-Length", "0"))
+                if rem:
+                    self.rfile.read(rem)
+                u = urlparse(self.path)
+                if "/revisions/" in u.path:
+                    return self._reply(200, json.dumps({"id": "rev1", "keepForever": True}).encode())
+                return self._reply(
+                    200,
+                    json.dumps({"id": "FILE_TLS_0001", "headRevisionId": "rev2", "md5Checksum": "abc"}).encode(),
+                )
+
+            def do_POST(self):
+                type(self).request_count += 1
+                rem = int(self.headers.get("Content-Length", "0"))
+                if rem:
+                    self.rfile.read(rem)
+                u = urlparse(self.path)
+                if u.path == "/tokeninfo":
+                    return self._reply(
+                        200,
+                        json.dumps({"aud": AUD, "scope": DRIVE_FILE, "expires_in": "3600"}).encode(),
+                    )
+                return self._reply(200, json.dumps({"id": "CREATED_001", "parents": ["P1"]}).encode())
+
+        srv, client_ctx = self._start_server(KeepAliveGoogle, use_tls=True)
+        pool = self._install_pool(max_idle=4, idle_ttl=45.0, ssl_context=client_ctx)
+        base = f"https://127.0.0.1:{srv.server_port}"
+        S.TOKENINFO = f"{base}/tokeninfo"
+        S.DRIVE_API = f"{base}/drive/v3"
+        S.DRIVE_UPLOAD = f"{base}/upload/drive/v3"
+
+        t = tok("tlsuser")
+        h = hashlib.sha256(t.encode()).hexdigest()
+
+        # Cold auth (2 HTTPS calls: tokeninfo + Drive about) + 20 simulated 7-call replace jobs = 142 HTTPS requests
+        user_key = S._identify_upstream(t, h)
+        self.assertEqual(len(user_key), 16)
+
+        src_pdf = os.path.join(self.tmp, "upload_tls.pdf")
+        with open(src_pdf, "wb") as f:
+            f.write(pdf_bytes)
+        dst_pdf = os.path.join(self.tmp, "download_tls.pdf")
+
+        for _ in range(20):
+            S.drive_meta("FILE_TLS_0001", t)
+            S.drive_download("FILE_TLS_0001", t, dst_pdf)
+            S.drive_meta("FILE_TLS_0001", t)
+            S.drive_revision_pin("FILE_TLS_0001", "rev1", t, True)
+            S.drive_replace("FILE_TLS_0001", src_pdf, t, {"ocrMd5": "abc"})
+            S.drive_revision_pin("FILE_TLS_0001", "rev1", t, False)
+            S.drive_meta("FILE_TLS_0001", t)
+
+        self.assertEqual(KeepAliveGoogle.request_count, 142)
+        self.assertEqual(srv.handshakes, 1, f"expected 1 TLS handshake, got {srv.handshakes}")
+        self.assertEqual(pool.idle_count(), 1)
+
+    def test_cross_thread_reuse_and_bounded_idle_limit(self):
+        barrier = threading.Barrier(6, timeout=10)
+
+        class BarrierHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            use_barrier = False
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if type(self).use_barrier:
+                    barrier.wait()
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, client_ctx = self._start_server(BarrierHandler, use_tls=True)
+        pool = self._install_pool(max_idle=2, idle_ttl=45.0, ssl_context=client_ctx)
+        url = f"https://127.0.0.1:{srv.server_port}/drive/v3/files/FILE_0001"
+        t = tok("threaduser")
+
+        # Warm on thread A, reuse on thread B
+        def _call_once():
+            with S._drive(url, t) as r:
+                self.assertEqual(json.loads(r.read()), {"ok": True})
+
+        t1 = threading.Thread(target=_call_once, name="http-1")
+        t1.start()
+        t1.join(10)
+        self.assertEqual(srv.handshakes, 1)
+        self.assertEqual(pool.idle_count(), 1)
+
+        t2 = threading.Thread(target=_call_once, name="ocr-worker-1")
+        t2.start()
+        t2.join(10)
+        self.assertEqual(srv.handshakes, 1, "worker thread should reuse connection warmed by http thread")
+        self.assertEqual(pool.idle_count(), 1)
+
+        # 6 concurrent requests with max_idle=2 must cap idle sockets at 2
+        BarrierHandler.use_barrier = True
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(_call_once) for _ in range(6)]
+            for fut in futs:
+                fut.result(timeout=10)
+
+        self.assertEqual(srv.handshakes, 6)
+        self.assertLessEqual(pool.idle_count(), 2)
+        self.assertEqual(pool.idle_count(), 2)
+
+    def test_idle_ttl_eviction_prune_jobs_and_close_all(self):
+        class SimpleKeepAlive(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, _ = self._start_server(SimpleKeepAlive, use_tls=False)
+        pool = self._install_pool(max_idle=4, idle_ttl=0.08)
+        url = f"http://127.0.0.1:{srv.server_port}/drive/v3/files/FILE_TTL"
+        t = tok("ttluser")
+
+        with S._drive(url, t) as r:
+            r.read()
+        self.assertEqual(pool.idle_count(), 1)
+        self.assertEqual(srv.handshakes, 1)
+
+        # Wait past TTL and verify prune_jobs evicts expired idle sockets
+        time.sleep(0.12)
+        S.prune_jobs()
+        self.assertEqual(pool.idle_count(), 0)
+
+        # Next request opens a fresh connection; close_all empties it
+        with S._drive(url, t) as r:
+            r.read()
+        self.assertEqual(srv.handshakes, 2)
+        self.assertEqual(pool.idle_count(), 1)
+
+        pool.close_all()
+        self.assertEqual(pool.idle_count(), 0)
+
+    def test_stale_pooled_socket_retries_once_cleanly_for_replayable_requests(self):
+        class StaleKeepAlive(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code, body):
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                if u.path == "/drive/v3/about":
+                    return self._reply(200, json.dumps({"user": {"permissionId": "perm_stale"}}).encode())
+                return self._reply(200, json.dumps({"id": "FILE_STALE"}).encode())
+
+            def do_POST(self):
+                rem = int(self.headers.get("Content-Length", "0"))
+                if rem:
+                    self.rfile.read(rem)
+                return self._reply(
+                    200,
+                    json.dumps({"aud": AUD, "scope": DRIVE_FILE, "expires_in": "3600"}).encode(),
+                )
+
+        srv, _ = self._start_server(StaleKeepAlive, use_tls=False)
+        pool = self._install_pool(max_idle=4, idle_ttl=45.0)
+        base = f"http://127.0.0.1:{srv.server_port}"
+        S.TOKENINFO = f"{base}/tokeninfo"
+        S.DRIVE_API = f"{base}/drive/v3"
+        t = tok("staleuser")
+
+        # 1. Warm an idle connection via _drive
+        with S._drive(f"{S.DRIVE_API}/files/FILE_STALE", t) as r:
+            self.assertEqual(json.loads(r.read())["id"], "FILE_STALE")
+        self.assertEqual(srv.handshakes, 1)
+        self.assertEqual(pool.idle_count(), 1)
+
+        # Force-close the server-side socket while idle in the pool
+        srv.close_active_sockets()
+        time.sleep(0.05)
+
+        # Replayable GET should detect stale socket, retry once on fresh socket, and succeed
+        with S._drive(f"{S.DRIVE_API}/files/FILE_STALE", t) as r:
+            self.assertEqual(json.loads(r.read())["id"], "FILE_STALE")
+        self.assertEqual(srv.handshakes, 2)
+        self.assertEqual(pool.idle_count(), 1)
+
+        # 2. Close server-side socket again, then call _identify_upstream (POST tokeninfo + GET about)
+        srv.close_active_sockets()
+        time.sleep(0.05)
+
+        h = hashlib.sha256(t.encode()).hexdigest()
+        key = S._identify_upstream(t, h)
+        self.assertEqual(len(key), 16)
+        self.assertEqual(srv.handshakes, 3)
+
+    def test_early_abort_download_and_multipart_timeout_discard_connections_without_fd_leak(self):
+        state = {"stall_upload": False}
+
+        class AbortAndTimeoutServer(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                if "alt=media" in u.query:
+                    payload = b"X" * (256 * 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/pdf")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                if state["stall_upload"]:
+                    time.sleep(0.5)
+                    return
+                rem = int(self.headers.get("Content-Length", "0"))
+                if rem:
+                    self.rfile.read(rem)
+                body = b'{"id":"UP_1","parents":["P1"]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, _ = self._start_server(AbortAndTimeoutServer, use_tls=False)
+        pool = self._install_pool(max_idle=4, idle_ttl=45.0)
+        base = f"http://127.0.0.1:{srv.server_port}"
+        S.DRIVE_API = f"{base}/drive/v3"
+        S.DRIVE_UPLOAD = f"{base}/upload/drive/v3"
+        S.MAX_BYTES = 100 * 1024  # smaller than 256 KiB payload
+        t = tok("abortuser")
+
+        # 1. Early-abort download raises too_large and must NOT return connection to pool
+        dst = os.path.join(self.tmp, "aborted.pdf")
+        with self.assertRaises(S.JobError) as ctx:
+            S.drive_download("BIG_FILE_0001", t, dst)
+        self.assertEqual(ctx.exception.code, "too_large")
+        self.assertEqual(pool.idle_count(), 0, "aborted download socket must not be returned to pool")
+
+        # Subsequent request opens a fresh connection cleanly
+        with S._drive(f"{S.DRIVE_API}/files/SMALL_FILE_0001", t) as r:
+            self.assertEqual(json.loads(r.read()), {"ok": True})
+        self.assertEqual(srv.handshakes, 2)
+        self.assertEqual(pool.idle_count(), 1)
+
+        # 2. Multipart upload timeout must discard connection and close local PDF handle
+        pdf_path = os.path.join(self.tmp, "timeout_upload.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(b"%PDF-1.4\n" + b"T" * 150_000)
+
+        opened_handles = []
+        real_open = open
+
+        def tracked_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if os.path.abspath(str(file)) == os.path.abspath(pdf_path):
+                opened_handles.append(fh)
+            return fh
+
+        state["stall_upload"] = True
+        orig_open = getattr(S, "open", None)
+        orig_drive = S._drive
+        S.open = tracked_open
+        S._drive = lambda url, token, *, method="GET", data=None, headers=None, timeout=120: orig_drive(
+            url, token, method=method, data=data, headers=headers, timeout=0.15
+        )
+        try:
+            with self.assertRaises(S.JobError) as ctx:
+                S.drive_upload("timeout.pdf", ["P1"], pdf_path, t)
+            self.assertEqual(ctx.exception.code, "drive_unreachable")
+            self.assertTrue(opened_handles and all(h.closed for h in opened_handles), "leaked PDF handle on timeout")
+            self.assertEqual(pool.idle_count(), 0, "timed-out upload socket must not be returned to pool")
+        finally:
+            S._drive = orig_drive
+            if orig_open is None:
+                delattr(S, "open")
+            else:
+                S.open = orig_open
 
 
 if __name__ == "__main__":
