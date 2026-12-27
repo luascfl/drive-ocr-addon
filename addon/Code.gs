@@ -43,7 +43,7 @@ var LANG_CACHE_TTL_S = 6 * 60 * 60;
 var MAX_JOBS = 10;
 var MAX_SELECTION = 10;
 var PENDING_TTL_MS = 5 * 60 * 1000;
-var JOB_TTL_MS = 60 * 60 * 1000;
+var OFFLINE_JOB_TTL_MS = 24 * 60 * 60 * 1000;
 var MAX_TITLE_LEN = 120;
 var MAX_BUTTON_TITLE_LEN = 32;
 var PDF = 'application/pdf';
@@ -730,10 +730,8 @@ function saveJobs_(jobs) {
 
 function activeFileActions_(jobs) {
   var active = {};
-  var now = Date.now();
   (jobs || []).forEach(function (j) {
     if (!j || !j.fileId || isTerminalStatus_(j.status)) return;
-    if (j.startedAt && now - j.startedAt >= JOB_TTL_MS) return;
     var action = j.action || 'replace';
     if (!active[j.fileId]) {
       active[j.fileId] = { replace: false, revert: false, flatten: false };
@@ -943,10 +941,9 @@ function executeRequestBatch_(entries, opts) {
 }
 
 function hasAnyPendingJob_(jobs) {
-  var now = Date.now();
   for (var i = 0; i < (jobs || []).length; i++) {
     var j = jobs[i];
-    if (j && j.jobId && !isTerminalStatus_(j.status) && (!j.startedAt || now - j.startedAt <= JOB_TTL_MS)) {
+    if (j && j.jobId && !isTerminalStatus_(j.status)) {
       return true;
     }
   }
@@ -989,7 +986,6 @@ function mergeSyncSnapshotWithNewJobs_(syncSnapshot, newJobs, currentJobs) {
 
 function prepareSyncActiveJobs_(jobs, opts) {
   jobs = jobs || loadJobs_();
-  var now = Date.now();
   var skipSet = {};
   var initialStates = (opts && opts.initialStates && typeof opts.initialStates === 'object') ? opts.initialStates : null;
   if (opts && Array.isArray(opts.skipJobIds)) {
@@ -1012,12 +1008,6 @@ function prepareSyncActiveJobs_(jobs, opts) {
   var liveStates = {};
   jobs.forEach(function (j) {
     if (!j || isTerminalStatus_(j.status)) return;
-    if (j.startedAt && (now - j.startedAt > JOB_TTL_MS)) {
-      j.status = 'expired';
-      j.finishedAt = now;
-      dirty = true;
-      return;
-    }
     if (j.jobId && skipSet[j.jobId]) {
       if (!liveStates[j.jobId]) {
         liveStates[j.jobId] = (initialStates && initialStates[j.jobId]) || { status: 'queued', action: j.action };
@@ -1144,6 +1134,18 @@ function applySyncActiveJobsResponse_(prep, statusResult, token) {
         unreachable = true;
       }
     }
+
+    var activeIdSet = {};
+    activeIds.forEach(function (id) { activeIdSet[id] = true; });
+    var now = Date.now();
+    jobs.forEach(function (j) {
+      if (!j || isTerminalStatus_(j.status) || !activeIdSet[j.jobId] || liveStates[j.jobId]) return;
+      if (j.startedAt && (now - j.startedAt > OFFLINE_JOB_TTL_MS)) {
+        j.status = 'expired';
+        j.finishedAt = now;
+        dirty = true;
+      }
+    });
   }
 
   if (dirty) saveJobs_(jobs);
@@ -1175,9 +1177,8 @@ function syncActiveJobs_(jobs, opts) {
 
 function countActiveJobs_(jobs) {
   var count = 0;
-  var now = Date.now();
   (jobs || []).forEach(function (j) {
-    if (!isTerminalStatus_(j.status) && (!j.startedAt || now - j.startedAt < JOB_TTL_MS)) {
+    if (j && !isTerminalStatus_(j.status)) {
       count++;
     }
   });
@@ -1474,12 +1475,11 @@ function buildHomepageCard_(notices, remainingQueue) {
   notices = notices || [];
   remainingQueue = remainingQueue || [];
   var jobs = loadJobs_();
-  var now = Date.now();
   var activeCount = 0;
   var recentCount = 0;
   jobs.forEach(function (j) {
     if (!j) return;
-    if (!isTerminalStatus_(j.status) && (!j.startedAt || now - j.startedAt < JOB_TTL_MS)) {
+    if (!isTerminalStatus_(j.status)) {
       activeCount++;
     } else {
       recentCount++;

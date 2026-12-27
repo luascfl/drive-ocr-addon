@@ -3676,12 +3676,25 @@ class BatchStatusAndProgressTests(_ServerHarnessTestCase):
         self.assertEqual(res["jobs"][bia_jid], {"status": "expired"})
         self.assertEqual(res["jobs"]["missing_job_1"], {"status": "expired"})
 
-        # Simulate TTL expiration of ana's job
+        # Job created 90m ago but finished 10m ago stays readable past 60m creation time
+        now = time.time()
         with S.JOBS_LOCK:
-            S.JOBS[ana_jid]["created"] -= S.JOB_TTL + 10
+            S.JOBS[ana_jid]["created"] = now - S.JOB_TTL - 1800
+            S.JOBS[ana_jid]["finished"] = now - 600
+        code_keep, res_keep = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid]}, token=ana)
+        self.assertEqual(code_keep, 200)
+        self.assertEqual(res_keep["jobs"][ana_jid]["status"], "done")
+        code_get_keep, res_get_keep = call(self.base, "GET", f"/jobs/{ana_jid}", token=ana)
+        self.assertEqual(code_get_keep, 200)
+        self.assertEqual(res_get_keep["status"], "done")
+
+        # Simulate TTL expiration based on finish time (> 60m after completion)
+        with S.JOBS_LOCK:
+            S.JOBS[ana_jid]["finished"] = now - S.JOB_TTL - 60
         code2, res2 = call(self.base, "POST", "/jobs/status", {"jobIds": [ana_jid]}, token=ana)
         self.assertEqual(code2, 200)
         self.assertEqual(res2["jobs"][ana_jid], {"status": "expired"})
+        self.assertEqual(call(self.base, "GET", f"/jobs/{ana_jid}", token=ana)[0], 404)
 
     def test_batch_status_validation_and_auth_errors(self):
         t = tok("ana")
@@ -4365,8 +4378,15 @@ class BatchJobApiTests(_ServerHarnessTestCase):
             S.JOBS["job_d_005"] = {"id": "job_d_005", "status": "done", "created": now - 12, "action": "revert", "result_id": "FILE_RES_0005", "_user": ana_key}
             S.JOBS["job_d_006"] = {"id": "job_d_006", "status": "done", "created": now - 14, "action": "flatten", "result_id": "FILE_RES_0006", "_user": ana_key}
             S.JOBS["job_d_007"] = {"id": "job_d_007", "status": "done", "created": now - 16, "action": "replace", "result_id": "FILE_RES_0007", "_user": ana_key}
-            # Pruned job (older than JOB_TTL and finished)
-            S.JOBS["job_old_08"] = {"id": "job_old_08", "status": "done", "created": now - S.JOB_TTL - 60, "action": "replace", "_user": ana_key}
+            # Pruned job (finished more than JOB_TTL ago)
+            S.JOBS["job_old_08"] = {
+                "id": "job_old_08",
+                "status": "done",
+                "created": now - S.JOB_TTL - 120,
+                "finished": now - S.JOB_TTL - 60,
+                "action": "replace",
+                "_user": ana_key,
+            }
             # Another user's job
             S.JOBS["job_bia_09"] = {"id": "job_bia_09", "status": "done", "created": now - 5, "action": "replace", "result_id": "SECRET_FILE_9", "_user": bia_key}
             S.IDENT_CACHE.clear()
@@ -4396,6 +4416,121 @@ class BatchJobApiTests(_ServerHarnessTestCase):
         # Backward compatibility: GET /jobs/<id> still works
         self.assertEqual(call(self.base, "GET", "/jobs/job_d_003", token=ana)[0], 200)
         self.assertEqual(call(self.base, "GET", "/jobs/job_bia_09", token=ana)[0], 404)
+
+    def test_prune_jobs_uses_finish_time_preserves_active_and_falls_back_to_created(self):
+        ana = tok("ana")
+        ana_key = S.identify(ana)
+        now = time.time()
+        with S.JOBS_LOCK:
+            # Created 90m ago, finished 10m ago -> must NOT be pruned
+            S.JOBS["job_done_90m"] = {
+                "id": "job_done_90m",
+                "status": "done",
+                "created": now - 5400,
+                "started": now - 1200,
+                "finished": now - 600,
+                "action": "replace",
+                "pages": 42,
+                "result_id": "RES_90M_DONE",
+                "_user": ana_key,
+            }
+            S.JOBS["job_err_90m"] = {
+                "id": "job_err_90m",
+                "status": "error",
+                "error": "auth_expired",
+                "created": now - 5400,
+                "started": now - 1200,
+                "finished": now - 600,
+                "action": "replace",
+                "_user": ana_key,
+            }
+            # Finished 61m ago -> MUST be pruned
+            S.JOBS["job_done_exp"] = {
+                "id": "job_done_exp",
+                "status": "done",
+                "created": now - 7200,
+                "finished": now - 3660,
+                "action": "replace",
+                "result_id": "RES_EXPIRED",
+                "_user": ana_key,
+            }
+            S.JOBS["job_err_exp"] = {
+                "id": "job_err_exp",
+                "status": "error",
+                "error": "internal",
+                "created": now - 7200,
+                "finished": now - 3660,
+                "action": "replace",
+                "_user": ana_key,
+            }
+            # Active queued and running jobs created 90m ago -> MUST NOT be pruned
+            S.JOBS["job_q_90m"] = {
+                "id": "job_q_90m",
+                "status": "queued",
+                "created": now - 5400,
+                "action": "replace",
+                "_user": ana_key,
+            }
+            S.JOBS["job_r_90m"] = {
+                "id": "job_r_90m",
+                "status": "running",
+                "created": now - 5400,
+                "started": now - 3000,
+                "action": "replace",
+                "_user": ana_key,
+            }
+            # Missing 'finished' field -> safely falls back to 'created' without KeyError
+            S.JOBS["job_nofin_exp"] = {
+                "id": "job_nofin_exp",
+                "status": "done",
+                "created": now - 3660,
+                "action": "replace",
+                "_user": ana_key,
+            }
+            S.JOBS["job_nofin_ok"] = {
+                "id": "job_nofin_ok",
+                "status": "done",
+                "created": now - 600,
+                "action": "replace",
+                "result_id": "RES_NOFIN_OK",
+                "_user": ana_key,
+            }
+
+        ids = [
+            "job_done_90m",
+            "job_err_90m",
+            "job_done_exp",
+            "job_err_exp",
+            "job_q_90m",
+            "job_r_90m",
+            "job_nofin_exp",
+            "job_nofin_ok",
+        ]
+        code, body = call(self.base, "POST", "/jobs/status", {"jobIds": ids}, token=ana)
+        self.assertEqual(code, 200)
+        jobs = body["jobs"]
+        self.assertEqual(jobs["job_done_90m"]["status"], "done")
+        self.assertEqual(jobs["job_done_90m"]["pages"], 42)
+        self.assertEqual(jobs["job_done_90m"]["result_id"], "RES_90M_DONE")
+        self.assertEqual(jobs["job_err_90m"]["status"], "error")
+        self.assertEqual(jobs["job_err_90m"]["error"], "auth_expired")
+        self.assertEqual(jobs["job_done_exp"], {"status": "expired"})
+        self.assertEqual(jobs["job_err_exp"], {"status": "expired"})
+        self.assertEqual(jobs["job_q_90m"]["status"], "queued")
+        self.assertEqual(jobs["job_r_90m"]["status"], "running")
+        self.assertEqual(jobs["job_nofin_exp"], {"status": "expired"})
+        self.assertEqual(jobs["job_nofin_ok"]["status"], "done")
+
+        # GET /jobs/<id> matches POST /jobs/status for kept and pruned jobs
+        c1, b1 = call(self.base, "GET", "/jobs/job_done_90m", token=ana)
+        self.assertEqual(c1, 200)
+        self.assertEqual(b1["result_id"], "RES_90M_DONE")
+        c2, b2 = call(self.base, "GET", "/jobs/job_err_90m", token=ana)
+        self.assertEqual(c2, 200)
+        self.assertEqual(b2["error"], "auth_expired")
+        self.assertEqual(call(self.base, "GET", "/jobs/job_done_exp", token=ana)[0], 404)
+        self.assertEqual(call(self.base, "GET", "/jobs/job_err_exp", token=ana)[0], 404)
+        self.assertEqual(call(self.base, "GET", "/jobs/job_nofin_exp", token=ana)[0], 404)
 
     def test_batch_status_validation_and_auth(self):
         ana = tok("ana")
