@@ -1416,42 +1416,62 @@ function extractUiLangSelection_(e) {
   return null;
 }
 
-function buildLangInput_(availableLangs) {
+function extractSourceCard_(e) {
+  if (!e) return null;
+  var common = e.commonEventObject && e.commonEventObject.parameters;
+  if (common && typeof common.sourceCard === 'string' && common.sourceCard) {
+    return common.sourceCard;
+  }
+  if (e.parameters && typeof e.parameters.sourceCard === 'string' && e.parameters.sourceCard) {
+    return e.parameters.sourceCard;
+  }
+  return null;
+}
+
+function buildLangInput_(availableLangs, sourceCard) {
   var available = (Array.isArray(availableLangs) && availableLangs.length) ? availableLangs : getAvailableLangs_();
   var selected = getSelectedLangs_(available);
+  var action = CardService.newAction().setFunctionName('onOcrLangChange');
+  if (sourceCard) {
+    action.setParameters({ sourceCard: String(sourceCard) });
+  }
   var input = CardService.newSelectionInput()
     .setType(CardService.SelectionInputType.CHECK_BOX)
     .setTitle(t_('ocr_lang_title'))
     .setFieldName('ocr_lang')
-    .setOnChangeAction(CardService.newAction().setFunctionName('onOcrLangChange'));
+    .setOnChangeAction(action);
   available.forEach(function (code) {
     input.addItem(getLangName_(code), code, selected.indexOf(code) !== -1);
   });
   return input;
 }
 
-function buildLangSection_(availableLangs) {
+function buildLangSection_(availableLangs, sourceCard) {
   return CardService.newCardSection()
-    .addWidget(buildLangInput_(availableLangs))
+    .addWidget(buildLangInput_(availableLangs, sourceCard))
     .addWidget(CardService.newTextParagraph().setText(t_('ocr_lang_helper')));
 }
 
-function buildUiLangInput_() {
+function buildUiLangInput_(sourceCard) {
   var current = getUiLang_();
+  var action = CardService.newAction().setFunctionName('onUiLangChange');
+  if (sourceCard) {
+    action.setParameters({ sourceCard: String(sourceCard) });
+  }
   var input = CardService.newSelectionInput()
     .setType(CardService.SelectionInputType.DROPDOWN)
     .setTitle(t_('ui_lang_title'))
     .setFieldName('ui_lang')
-    .setOnChangeAction(CardService.newAction().setFunctionName('onUiLangChange'));
+    .setOnChangeAction(action);
   SUPPORTED_UI_LANGS.forEach(function (code) {
     input.addItem(UI_LANG_LABELS[code] || code, code, current === code);
   });
   return input;
 }
 
-function buildUiLangSection_() {
+function buildUiLangSection_(sourceCard) {
   return CardService.newCardSection()
-    .addWidget(buildUiLangInput_())
+    .addWidget(buildUiLangInput_(sourceCard))
     .addWidget(CardService.newTextParagraph().setText(t_('ui_lang_helper')));
 }
 
@@ -1559,8 +1579,8 @@ function buildSettingsCard_() {
     .setHeader(CardService.newCardHeader()
       .setTitle(t_('settings_title'))
       .setSubtitle(t_('card_subtitle', { version: OCR_VERSION })))
-    .addSection(buildUiLangSection_())
-    .addSection(buildLangSection_())
+    .addSection(buildUiLangSection_('settings'))
+    .addSection(buildLangSection_(null, 'settings'))
     .addSection(buildTrashShortcutSection_())
     .addSection(CardService.newCardSection()
       .setHeader(t_('section_help_privacy'))
@@ -1597,12 +1617,17 @@ function onUiLangChange(e) {
   var selected = extractUiLangSelection_(e);
   var lang = setUiLang_(selected);
   var items = e && e.drive && e.drive.selectedItems;
-  var card = renderCurrentCard_(items);
+  var nav = CardService.newNavigation()
+    .popToRoot()
+    .updateCard(renderCurrentCard_(items));
+  if (extractSourceCard_(e) === 'settings') {
+    nav.pushCard(buildSettingsCard_());
+  }
   return CardService.newActionResponseBuilder()
     .setNotification(CardService.newNotification().setText(
       t_('ui_lang_saved_notice', { name: UI_LANG_LABELS[lang] || lang }, lang)
     ))
-    .setNavigation(CardService.newNavigation().popToRoot().updateCard(card))
+    .setNavigation(nav)
     .build();
 }
 
@@ -1610,8 +1635,13 @@ function onOcrLangChange(e) {
   var selected = extractLangSelection_(e) || [];
   if (!selected.length) {
     setUserLang_(DEFAULT_LANG);
-    var items = e && e.drive && e.drive.selectedItems;
-    var card = renderCurrentCard_(items);
+    var card;
+    if (extractSourceCard_(e) === 'settings') {
+      card = buildSettingsCard_();
+    } else {
+      var items = e && e.drive && e.drive.selectedItems;
+      card = renderCurrentCard_(items);
+    }
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(t_('ocr_lang_reset_notice')))
       .setNavigation(CardService.newNavigation().updateCard(card))
