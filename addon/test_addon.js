@@ -2159,7 +2159,8 @@ test('buildHomepageCard_ displays local job summary without network calls and pi
         { jobId: 'j1', fileId: 'f1', title: 'Running.pdf', action: 'replace', startedAt: now - 1000 },
         { jobId: 'j2', fileId: 'f2', title: 'Done.pdf', action: 'replace', status: 'done', startedAt: now - 5000 },
         { jobId: 'j3', fileId: 'f3', title: 'Failed.pdf', action: 'replace', status: 'error', error: 'invalid_pdf', startedAt: now - 10000 },
-        { jobId: 'j4', fileId: 'f4', title: 'Stale.pdf', action: 'replace', startedAt: now - 2 * 60 * 60 * 1000 },
+        { jobId: 'j4', fileId: 'f4', title: 'LongRunning.pdf', action: 'replace', startedAt: now - 2 * 60 * 60 * 1000 },
+        { jobId: 'j5', fileId: 'f5', title: 'Expired.pdf', action: 'replace', status: 'expired', startedAt: now - 3 * 60 * 60 * 1000 },
       ]),
     },
   });
@@ -2167,7 +2168,7 @@ test('buildHomepageCard_ displays local job summary without network calls and pi
   assert.equal(hJobs.fetchCalls.length, 0, 'homepage must stay offline-safe with no /jobs/status calls');
   const activity = card.sections.find((s) => s.header === 'Recent activity');
   assert.ok(activity, 'expected Recent activity section when local jobs exist');
-  assert.match(activity.widgets[0].text, /1 active job, 3 recent jobs\./);
+  assert.match(activity.widgets[0].text, /2 active jobs, 3 recent jobs\./);
   assert.ok(card.fixedFooter);
   assert.equal(card.fixedFooter.primaryButton.text, 'View OCR status');
   assert.equal(card.fixedFooter.primaryButton.action.functionName, 'onOcrStatus');
@@ -3374,7 +3375,7 @@ test('runAction_ 404 fallback stops early on HTTP 429 and still writes PROP_JOBS
   );
 });
 
-test('buildStatusCard_ skips cached terminal & locally expired jobs, polls active jobs in 1 call, and makes 0 calls once terminal', () => {
+test('buildStatusCard_ skips cached terminal jobs, polls active jobs past 60m in 1 call, caches server expired, and makes 0 calls once terminal', () => {
   const now = 1_700_000_000_000;
   const FakeDate = { now: () => now };
   const initialJobs = [
@@ -3382,8 +3383,8 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
     { jobId: 'job_cached_done', title: 'Cached.pdf', action: 'replace', startedAt: now - 500_000, status: 'done', pages: 4, run_s: 12.3, result_id: 'RES_1' },
     // Already cached error job
     { jobId: 'job_cached_err', title: 'Bad.pdf', action: 'replace', startedAt: now - 400_000, status: 'error', error: 'invalid_pdf' },
-    // Older than JOB_TTL (3600s) -> should expire locally with 0 network calls
-    { jobId: 'job_old_ttl', title: 'Old.pdf', action: 'replace', startedAt: now - 4_000_000 },
+    // Older than 60m -> still polled so the server authoritatively confirms status or expiry
+    { jobId: 'job_old_ttl', title: 'Old.pdf', action: 'replace', startedAt: now - 4_500_000 },
     // Active jobs that should be polled in 1 POST /jobs/status call
     { jobId: 'job_act_1', title: 'Active1.pdf', action: 'replace', startedAt: now - 30_000 },
     { jobId: 'job_act_2', title: 'Active2.pdf', action: 'flatten', startedAt: now - 20_000 },
@@ -3399,6 +3400,7 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
       polledIds = JSON.parse(params.payload).jobIds;
       return [200, {
         jobs: {
+          job_old_ttl: { status: 'expired' },
           job_act_1: { status: 'done', action: 'replace', pages: 2, rotated: 90, split: 1, run_s: 8.5, result_id: 'RES_ACT1' },
           job_act_2: { status: 'done', action: 'flatten', pages: 5, run_s: 21.0, result_id: 'RES_ACT2' },
         },
@@ -3406,9 +3408,9 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
     },
   });
 
-  // First refresh: polls only the 2 active jobs in 1 HTTP call
+  // First refresh: polls all 3 non-terminal jobs (including >60m job) in 1 HTTP call
   const card1 = ctx.buildStatusCard_();
-  assert.deepEqual(polledIds, ['job_act_1', 'job_act_2']);
+  assert.deepEqual(polledIds, ['job_old_ttl', 'job_act_1', 'job_act_2']);
   assert.equal(stats.fetchCalls.length, 1);
   assert.equal(stats.tokenCalls, 1);
   assert.equal(stats.propSetKeys.filter((k) => k === 'OCR_JOBS').length, 1);
@@ -3430,6 +3432,129 @@ test('buildStatusCard_ skips cached terminal & locally expired jobs, polls activ
 
   // Verify stored JSON stays well below Apps Script 9 KB property limit
   assert.ok(propsStore.OCR_JOBS.length < 2000);
+});
+
+test('non-terminal job started 75 minutes ago stays active, polls POST /jobs/status, and blocks duplicate Start OCR and Retry', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const started75mAgo = now - 75 * 60 * 1000;
+  const initialJobs = [
+    { jobId: 'job_prev_err', fileId: 'FILE_LONG_1', title: 'LongBatch.pdf', action: 'replace', startedAt: now - 90 * 60 * 1000, status: 'error', error: 'internal' },
+    { jobId: 'job_long_75m', fileId: 'FILE_LONG_1', title: 'LongBatch.pdf', action: 'replace', startedAt: started75mAgo },
+  ];
+
+  const polledBatches = [];
+  const { ctx } = createHarness({
+    Date: FakeDate,
+    ocrUrl: 'https://ocr.example.test',
+    initialProps: { OCR_JOBS: JSON.stringify(initialJobs) },
+    driveFiles: {
+      FILE_LONG_1: { id: 'FILE_LONG_1', name: 'LongBatch.pdf', mimeType: 'application/pdf' },
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/health')) return [200, { ok: true, languages: ['por', 'eng'] }];
+      if (url.endsWith('/jobs/status')) {
+        polledBatches.push(JSON.parse(params.payload).jobIds);
+        return [200, { jobs: { job_long_75m: { status: 'running', action: 'replace', pages: 120, done_pages: 90 } } }];
+      }
+      return [404, { error: 'unexpected' }];
+    },
+  });
+
+  const jobs = ctx.loadJobs_();
+  assert.equal(ctx.hasAnyPendingJob_(jobs), true);
+  assert.equal(ctx.countActiveJobs_(jobs), 1);
+  assert.equal(ctx.activeFileActions_(jobs).FILE_LONG_1.replace, true);
+
+  // buildHomepageCard_ counts the 75-minute-old non-terminal job as active
+  const homeCard = ctx.buildHomepageCard_();
+  const homeActivity = homeCard.sections.find((s) => s.header === 'Recent activity');
+  assert.ok(homeActivity);
+  assert.match(homeActivity.widgets[0].text, /1 active job, 1 recent job\./);
+
+  const buttonTexts = (card) => card.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'TextButton')
+    .map((b) => b.text);
+
+  // buildDriveCard_ polls POST /jobs/status and keeps Start OCR locked
+  const driveCard = ctx.buildDriveCard_([
+    { id: 'FILE_LONG_1', title: 'LongBatch.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ]);
+  assert.deepEqual(polledBatches[0], ['job_long_75m']);
+  const driveTexts = driveCard.sections
+    .flatMap((s) => s.widgets)
+    .flatMap((w) => [w.text, w.bottomLabel].filter(Boolean));
+  assert.ok(driveTexts.some((l) => l.includes('OCR in progress')));
+  const driveButtons = buttonTexts(driveCard);
+  assert.ok(!driveButtons.some((t) => t.includes('Start OCR')));
+
+  // buildStatusCard_ polls POST /jobs/status, keeps job active, and blocks Retry
+  const statusCard = ctx.buildStatusCard_();
+  assert.deepEqual(polledBatches[1], ['job_long_75m']);
+  const statusButtons = buttonTexts(statusCard);
+  assert.ok(!statusButtons.some((t) => t.includes('Retry')));
+});
+
+test('24-hour offline safety backstop expires unconfirmed jobs only when server does not confirm active', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const started25hAgo = now - 25 * 60 * 60 * 1000;
+  const started75mAgo = now - 75 * 60 * 1000;
+
+  // Case 1: Server is reachable and confirms the 25h-old job is still running -> NOT expired
+  {
+    const { ctx, propsStore } = createHarness({
+      Date: FakeDate,
+      ocrUrl: 'https://ocr.example.test',
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          { jobId: 'job_25h_live', fileId: 'FILE_LIVE_25H', title: 'Huge.pdf', action: 'replace', startedAt: started25hAgo },
+        ]),
+      },
+      onFetch(url) {
+        assert.equal(url, 'https://ocr.example.test/jobs/status');
+        return [200, { jobs: { job_25h_live: { status: 'running', action: 'replace' } } }];
+      },
+    });
+    const sync = ctx.syncActiveJobs_();
+    assert.equal(sync.liveStates.job_25h_live.status, 'running');
+    const saved = JSON.parse(propsStore.OCR_JOBS);
+    assert.equal(saved[0].status, undefined);
+  }
+
+  // Case 2: Server is unreachable -> 25h-old job expires via safety backstop, 75m-old job stays active
+  {
+    const { ctx, stats, propsStore } = createHarness({
+      Date: FakeDate,
+      ocrUrl: 'https://ocr.example.test',
+      initialProps: {
+        OCR_JOBS: JSON.stringify([
+          { jobId: 'job_25h_dead', fileId: 'FILE_DEAD_25H', title: 'Orphan.pdf', action: 'replace', startedAt: started25hAgo },
+          { jobId: 'job_75m_wait', fileId: 'FILE_WAIT_75M', title: 'Recent.pdf', action: 'replace', startedAt: started75mAgo },
+        ]),
+      },
+      onFetch() {
+        throw new Error('DNS error: server offline');
+      },
+    });
+    const sync = ctx.syncActiveJobs_();
+    assert.equal(sync.unreachable, true);
+    const saved = JSON.parse(propsStore.OCR_JOBS);
+    assert.equal(saved[0].status, 'expired');
+    assert.equal(saved[0].finishedAt, now);
+    assert.equal(saved[1].status, undefined);
+    // Expired job no longer blocks FILE_DEAD_25H, while 75m-old job still blocks FILE_WAIT_75M
+    const activeFiles = ctx.activeFileActions_(saved);
+    assert.equal(activeFiles.FILE_DEAD_25H, undefined);
+    assert.equal(activeFiles.FILE_WAIT_75M.replace, true);
+
+    // If only the expired job remains, subsequent refreshes make 0 network calls
+    ctx.saveJobs_([saved[0]]);
+    const prevCalls = stats.fetchCalls.length;
+    ctx.buildStatusCard_();
+    assert.equal(stats.fetchCalls.length, prevCalls);
+  }
 });
 
 test('buildStatusCard_ 404 fallback polls legacy GET /jobs/<id> and caches terminal states', () => {

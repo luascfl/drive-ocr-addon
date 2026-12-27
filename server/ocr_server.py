@@ -1919,7 +1919,12 @@ def start_worker():
 def prune_jobs():
     now = time.time()
     with JOBS_LOCK:
-        for jid in [j for j, v in JOBS.items() if now - v["created"] > JOB_TTL and v["status"] in ("done", "error")]:
+        for jid in [
+            j
+            for j, v in JOBS.items()
+            if v["status"] in ("done", "error")
+            and now - (v["finished"] if v.get("finished") is not None else v["created"]) > JOB_TTL
+        ]:
             del JOBS[jid]
         _ttl_cache_prune_locked(IDENT_CACHE, now)
         _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
