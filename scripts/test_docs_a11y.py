@@ -449,10 +449,10 @@ class DocsCopyRegressionTest(unittest.TestCase):
                         f"Internal server token {token!r} must not appear in {page.name}",
                     )
 
-    def test_public_html_docs_match_live_labels_and_batch_limit(self) -> None:
+    def test_public_html_docs_match_live_labels_and_background_queue(self) -> None:
         expected_labels = {
-            "en": "Create searchable copy",
-            "pt-BR": "Criar cópia pesquisável",
+            "en": ("Create searchable copy", "background"),
+            "pt-BR": ("Criar cópia pesquisável", "segundo plano"),
         }
         for page in DOCS_PAGES:
             parser = _DocsHTMLParser()
@@ -462,11 +462,12 @@ class DocsCopyRegressionTest(unittest.TestCase):
                 set(expected_labels),
                 f"{page.name} must define en and pt-BR data-lang-block sections",
             )
-            for lang, expected_label in expected_labels.items():
+            for lang, (expected_label, expected_bg_term) in expected_labels.items():
                 with self.subTest(page=page.name, lang=lang):
                     block_text = parser.lang_block_texts[lang]
                     self.assertIn(expected_label, block_text)
-                    self.assertIn("10 PDFs", block_text)
+                    self.assertIn(expected_bg_term, block_text.lower())
+                    self.assertNotIn("10 PDFs", block_text)
 
     def test_setup_doc_uses_live_searchable_copy_label(self) -> None:
         setup_text = SETUP_DOC.read_text(encoding="utf-8")

@@ -93,6 +93,7 @@ curl -fsS https://<your-host>/health
      - `https://www.googleapis.com/auth/drive.addons.metadata.readonly`
      - `https://www.googleapis.com/auth/drive.file`
      - `https://www.googleapis.com/auth/script.external_request`
+     - `https://www.googleapis.com/auth/script.scriptapp`
    - Under **Test users**, add your own Google account email address (and any other test users).
 
 > **Note:** While the app is in Testing mode (unverified), Google displays an "Unverified app" warning during authorization. Click **Advanced -> Go to OCR for Drive (unsafe)** to proceed for your own account.
@@ -145,7 +146,7 @@ If you prefer not to install `clasp`:
 ## Step 5: Authorize and Discover `OCR_ALLOWED_AUD`
 
 1. In the Apps Script editor, select the `authorize` function in the toolbar and click **Run**.
-2. Complete the OAuth consent prompt to grant all manifest scopes (`drive.addons.metadata.readonly`, `drive.file`, `script.external_request`). The execution log should print `authorized, drive.file ok: yes`.
+2. Complete the OAuth consent prompt to grant all manifest scopes (`drive.addons.metadata.readonly`, `drive.file`, `script.external_request`, `script.scriptapp`). The execution log should print `authorized, drive.file ok: yes`.
 3. Deploy the add-on for testing:
    - Click **Deploy -> Test deployments**.
    - Click **Install**, then **Done**.
