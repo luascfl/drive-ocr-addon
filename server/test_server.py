@@ -1709,6 +1709,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
             S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IDENT_INFLIGHT_WAIT, S.IP_LIMITER,
             S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+            S.PRUNE_INTERVAL, S._LAST_PRUNE,
         )
         cls.mock_google = ThreadingHTTPServer(("127.0.0.1", 0), SlowTokenInfo)
         threading.Thread(target=cls.mock_google.serve_forever, daemon=True).start()
@@ -1733,6 +1734,7 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
             S.TOKEN, S.ALLOWED_AUD, S.TOKENINFO, S.DRIVE_API, S.log,
             S.TOKENINFO_SEM, S.TOKENINFO_WAIT, S.IDENT_INFLIGHT_WAIT, S.IP_LIMITER,
             S.IDENT_CACHE_MAX, S.IDENT_NEG_CACHE_MAX, S.IDENT_NEG_TTL,
+            S.PRUNE_INTERVAL, S._LAST_PRUNE,
         ) = cls.orig_state
 
     def setUp(self):
@@ -1753,6 +1755,8 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         S.IDENT_CACHE_MAX = 1024
         S.IDENT_NEG_CACHE_MAX = 1024
         S.IDENT_NEG_TTL = 30
+        S.PRUNE_INTERVAL = 60.0
+        S._LAST_PRUNE = -S.PRUNE_INTERVAL
         S.IP_LIMITER = S.IPRateLimiter(burst=10, rate=0.5, max_entries=4096)
         self.logs.clear()
 
@@ -1885,12 +1889,157 @@ class ConcurrencyAndRateLimitTests(unittest.TestCase):
         S._neg_cache_put("neg_expired", now - 31.0)
         S._neg_cache_put("neg_live", now)
 
-        S.prune_jobs()
+        S.prune_jobs(force=True)
 
         self.assertNotIn("pos_expired", S.IDENT_CACHE)
         self.assertIn("pos_live", S.IDENT_CACHE)
         self.assertNotIn("neg_expired", S.IDENT_NEG_CACHE)
         self.assertIn("neg_live", S.IDENT_NEG_CACHE)
+
+    def test_prune_jobs_interval_gate_force_override_and_rollover(self):
+        clock = [0.25]  # low monotonic value as in a freshly booted container
+        ip_prune_calls = []
+        orig_ip_prune = S.IP_LIMITER.prune
+
+        def counted_ip_prune():
+            ip_prune_calls.append(clock[0])
+            return orig_ip_prune()
+
+        S.IP_LIMITER.prune = counted_ip_prune
+        S.PRUNE_INTERVAL = 60.0
+        S._LAST_PRUNE = -S.PRUNE_INTERVAL
+        now = time.time()
+
+        with unittest.mock.patch.object(S.time, "monotonic", side_effect=lambda: clock[0]):
+            # First call sweeps even when time.monotonic() < PRUNE_INTERVAL
+            S.JOBS["exp_first"] = {"id": "exp_first", "status": "done", "created": now - S.JOB_TTL - 10, "_user": "u1"}
+            S._ident_cache_put("tok_first", "u1", now - 1.0, now - 10.0)
+            S.prune_jobs()
+            self.assertNotIn("exp_first", S.JOBS)
+            self.assertNotIn("tok_first", S.IDENT_CACHE)
+            self.assertEqual(len(ip_prune_calls), 1)
+            self.assertEqual(S._LAST_PRUNE, 0.25)
+
+            # Subsequent call within PRUNE_INTERVAL is skipped (no dict sweep, no IP_LIMITER.prune)
+            clock[0] = 30.0
+            S.JOBS["exp_mid"] = {"id": "exp_mid", "status": "error", "created": now - S.JOB_TTL - 10, "_user": "u1"}
+            S._ident_cache_put("tok_mid", "u1", now - 1.0, now - 10.0)
+            S._neg_cache_put("neg_mid", now - 60.0)
+            S.prune_jobs()
+            self.assertIn("exp_mid", S.JOBS)
+            self.assertIn("tok_mid", S.IDENT_CACHE)
+            self.assertIn("neg_mid", S.IDENT_NEG_CACHE)
+            self.assertEqual(len(ip_prune_calls), 1)
+
+            # force=True bypasses the interval gate and updates _LAST_PRUNE
+            S.prune_jobs(force=True)
+            self.assertNotIn("exp_mid", S.JOBS)
+            self.assertNotIn("tok_mid", S.IDENT_CACHE)
+            self.assertNotIn("neg_mid", S.IDENT_NEG_CACHE)
+            self.assertEqual(len(ip_prune_calls), 2)
+            self.assertEqual(S._LAST_PRUNE, 30.0)
+
+            # Still skipped just before the next interval rollover (30.0 + 60.0 = 90.0)
+            clock[0] = 89.99
+            S.JOBS["exp_roll"] = {"id": "exp_roll", "status": "done", "created": now - S.JOB_TTL - 10, "_user": "u1"}
+            S.prune_jobs()
+            self.assertIn("exp_roll", S.JOBS)
+            self.assertEqual(len(ip_prune_calls), 2)
+
+            # Sweeps once monotonic clock reaches rollover (>= _LAST_PRUNE + PRUNE_INTERVAL)
+            clock[0] = 90.0
+            S.prune_jobs()
+            self.assertNotIn("exp_roll", S.JOBS)
+            self.assertEqual(len(ip_prune_calls), 3)
+            self.assertEqual(S._LAST_PRUNE, 90.0)
+
+    def test_prune_jobs_concurrent_threads_sweep_once_per_interval(self):
+        ip_prune_calls = 0
+        ip_prune_lock = threading.Lock()
+        orig_ip_prune = S.IP_LIMITER.prune
+
+        def counted_ip_prune():
+            nonlocal ip_prune_calls
+            with ip_prune_lock:
+                ip_prune_calls += 1
+            return orig_ip_prune()
+
+        S.IP_LIMITER.prune = counted_ip_prune
+        S.PRUNE_INTERVAL = 60.0
+        S._LAST_PRUNE = -S.PRUNE_INTERVAL
+
+        barrier = threading.Barrier(8)
+
+        def run_prune():
+            barrier.wait()
+            S.prune_jobs()
+
+        threads = [threading.Thread(target=run_prune) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        self.assertEqual(ip_prune_calls, 1)
+
+    def test_job_lookup_and_status_enforce_lazy_ttl_expiry_and_retain_active_jobs(self):
+        token = tok("lazy_ttl_user")
+        user_key = S.identify(token)
+        headers = {"Authorization": f"Bearer {token}"}
+        now = time.time()
+
+        # Keep periodic sweeps throttled for the duration of the test
+        S.PRUNE_INTERVAL = 3600.0
+        S._LAST_PRUNE = time.monotonic()
+
+        with S.JOBS_LOCK:
+            S.JOBS["done_exp_01"] = {"id": "done_exp_01", "status": "done", "created": now - S.JOB_TTL - 5, "_user": user_key}
+            S.JOBS["err_exp_002"] = {"id": "err_exp_002", "status": "error", "error": "boom", "created": now - S.JOB_TTL - 5, "_user": user_key}
+            S.JOBS["done_exp_03"] = {"id": "done_exp_03", "status": "done", "created": now - S.JOB_TTL - 5, "_user": user_key}
+            S.JOBS["err_exp_004"] = {"id": "err_exp_004", "status": "error", "error": "boom", "created": now - S.JOB_TTL - 5, "_user": user_key}
+            S.JOBS["queued_old5"] = {"id": "queued_old5", "status": "queued", "created": now - S.JOB_TTL - 120, "action": "replace", "_user": user_key}
+            S.JOBS["run_old_006"] = {"id": "run_old_006", "status": "running", "created": now - S.JOB_TTL - 120, "started": now - 10, "action": "replace", "_user": user_key}
+
+        # GET /jobs/<id> lazily expires and removes finished jobs even when prune_jobs() is throttled
+        code1, _, body1 = self._request("GET", "/jobs/done_exp_01", headers)
+        self.assertEqual(code1, 404)
+        self.assertEqual(body1["error_code"], "job_not_found")
+        self.assertNotIn("done_exp_01", S.JOBS)
+
+        code2, _, body2 = self._request("GET", "/jobs/err_exp_002", headers)
+        self.assertEqual(code2, 404)
+        self.assertEqual(body2["error_code"], "job_not_found")
+        self.assertNotIn("err_exp_002", S.JOBS)
+
+        # GET /jobs/<id> retains active jobs (queued / running) past JOB_TTL
+        code_q, _, body_q = self._request("GET", "/jobs/queued_old5", headers)
+        self.assertEqual(code_q, 200)
+        self.assertEqual(body_q["status"], "queued")
+        self.assertIn("queued_old5", S.JOBS)
+
+        code_r, _, body_r = self._request("GET", "/jobs/run_old_006", headers)
+        self.assertEqual(code_r, 200)
+        self.assertEqual(body_r["status"], "running")
+        self.assertIn("run_old_006", S.JOBS)
+
+        # POST /jobs/status lazily expires and removes finished jobs, while retaining active jobs
+        payload = json.dumps({"jobIds": ["done_exp_03", "err_exp_004", "queued_old5", "run_old_006"]}).encode()
+        post_headers = {**headers, "Content-Type": "application/json", "Content-Length": str(len(payload))}
+        code_s, _, body_s = self._request("POST", "/jobs/status", post_headers, body=payload)
+        self.assertEqual(code_s, 200)
+        self.assertEqual(body_s["jobs"]["done_exp_03"], {"status": "expired"})
+        self.assertEqual(body_s["jobs"]["err_exp_004"], {"status": "expired"})
+        self.assertEqual(body_s["jobs"]["queued_old5"]["status"], "queued")
+        self.assertEqual(body_s["jobs"]["run_old_006"]["status"], "running")
+        self.assertNotIn("done_exp_03", S.JOBS)
+        self.assertNotIn("err_exp_004", S.JOBS)
+        self.assertIn("queued_old5", S.JOBS)
+        self.assertIn("run_old_006", S.JOBS)
+
+        # Even a forced sweep retains active jobs past JOB_TTL
+        S.prune_jobs(force=True)
+        self.assertIn("queued_old5", S.JOBS)
+        self.assertIn("run_old_006", S.JOBS)
 
     def test_concurrency_cap_and_rate_limit_under_unauthenticated_burst(self):
         # Prime a valid cached user and job before the burst

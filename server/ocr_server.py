@@ -122,6 +122,8 @@ OCR_LOCK = threading.Semaphore(1)  # one OCR CPU: ocr_pdf() runs at most one at 
 ACTIVE_WORK = 0  # in-flight OCR jobs, revert jobs, and /process requests (under JOBS_LOCK)
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+PRUNE_INTERVAL = float(os.environ.get("OCR_PRUNE_INTERVAL", "60.0"))
+_LAST_PRUNE = -PRUNE_INTERVAL
 QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 REVERT_QUEUE = queue.Queue(maxsize=QUEUE_MAX)
 _WORKERS_LOCK = threading.Lock()
@@ -1916,10 +1918,21 @@ def start_worker():
         _WORKERS_STARTED = True
 
 
-def prune_jobs():
-    now = time.time()
+def _is_job_expired(job, now):
+    return job["status"] in ("done", "error") and now - job["created"] > JOB_TTL
+
+
+def prune_jobs(force=False):
+    global _LAST_PRUNE
+    if not force and time.monotonic() - _LAST_PRUNE < PRUNE_INTERVAL:
+        return
     with JOBS_LOCK:
-        for jid in [j for j, v in JOBS.items() if now - v["created"] > JOB_TTL and v["status"] in ("done", "error")]:
+        mono = time.monotonic()
+        if not force and mono - _LAST_PRUNE < PRUNE_INTERVAL:
+            return
+        _LAST_PRUNE = mono
+        now = time.time()
+        for jid in [j for j, v in JOBS.items() if _is_job_expired(v, now)]:
             del JOBS[jid]
         _ttl_cache_prune_locked(IDENT_CACHE, now)
         _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
@@ -2105,8 +2118,13 @@ class Handler(BaseHTTPRequestHandler):
             if not who:
                 return
             prune_jobs()
+            now = time.time()
             with JOBS_LOCK:
-                job = JOBS.get(m.group(1))
+                jid = m.group(1)
+                job = JOBS.get(jid)
+                if job and _is_job_expired(job, now):
+                    JOBS.pop(jid, None)
+                    job = None
                 if not job or job["_user"] != who[0]:  # another user's job is indistinguishable from a nonexistent one
                     state = None
                 else:
@@ -2245,11 +2263,15 @@ class Handler(BaseHTTPRequestHandler):
         if any(not isinstance(jid, str) or not JOB_ID_RE.match(jid) for jid in job_ids):
             return self._json(400, {"error": "invalid jobIds", "error_code": "invalid_job_ids"})
         prune_jobs()
+        now = time.time()
         out = {}
         with JOBS_LOCK:
             queued_positions = _queued_positions_locked()
             for jid in job_ids:
                 job = JOBS.get(jid)
+                if job and _is_job_expired(job, now):
+                    JOBS.pop(jid, None)
+                    job = None
                 if not job or job["_user"] != user:
                     out[jid] = {"status": "expired"}
                 else:
