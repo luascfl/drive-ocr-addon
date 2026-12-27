@@ -306,6 +306,8 @@ var I18N = {
     meta_split_other: '{n} pages split',
     meta_improved_one: '{n} page improved',
     meta_improved_other: '{n} pages improved',
+    status_shortcut_trashed: 'Shortcut moved to trash.',
+    status_shortcut_trash_failed: 'Could not move shortcut to trash. You can delete it manually in Drive.',
     status_failed_prefix: 'Failed: {title}',
     status_expired: 'Expired',
     status_expired_detail: 'Status details are no longer available. Check your file in Drive or click Retry if it was not updated.',
@@ -580,6 +582,8 @@ var I18N = {
     meta_split_other: '{n} p\u00e1ginas divididas',
     meta_improved_one: '{n} p\u00e1gina melhorada',
     meta_improved_other: '{n} p\u00e1ginas melhoradas',
+    status_shortcut_trashed: 'Atalho movido para a lixeira.',
+    status_shortcut_trash_failed: 'N\u00e3o foi poss\u00edvel mover o atalho para a lixeira. Voc\u00ea pode exclu\u00ed-lo manualmente no Drive.',
     status_failed_prefix: 'Falhou: {title}',
     status_expired: 'Expirado',
     status_expired_detail: 'Os detalhes do status n\u00e3o est\u00e3o mais dispon\u00edveis. Verifique o arquivo no Drive ou clique em Tentar novamente se ele n\u00e3o foi atualizado.',
@@ -1725,16 +1729,20 @@ function normalizePendingEntries_(rawEntries) {
     var id = '';
     var title = '';
     var source = 'selection';
+    var shortcutId = '';
     if (typeof item === 'string') {
       id = item;
     } else if (item && typeof item === 'object' && typeof item.id === 'string') {
       id = item.id;
       if (typeof item.title === 'string') title = item.title.slice(0, MAX_TITLE_LEN);
       if (item.source === 'recovery') source = 'recovery';
+      if (typeof item.shortcutId === 'string' && item.shortcutId) shortcutId = item.shortcutId;
     }
     if (!id || seen[id]) return;
     seen[id] = true;
-    entries.push({ id: id, title: title, source: source });
+    var normalized = { id: id, title: title, source: source };
+    if (shortcutId) normalized.shortcutId = shortcutId;
+    entries.push(normalized);
   });
   return entries;
 }
@@ -1747,7 +1755,9 @@ function clonePending_(p) {
   return {
     ids: (p.ids || []).slice(),
     entries: (p.entries || []).map(function (entry) {
-      return { id: entry.id, title: entry.title, source: entry.source };
+      var copy = { id: entry.id, title: entry.title, source: entry.source };
+      if (typeof entry.shortcutId === 'string' && entry.shortcutId) copy.shortcutId = entry.shortcutId;
+      return copy;
     }),
     action: p.action || 'replace',
     lang: typeof p.lang === 'string' && p.lang ? p.lang : null,
@@ -2049,14 +2059,18 @@ function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, a
           });
         } else {
           var title1 = String(f1.name || item1.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
+          var resolvedItem1 = {
+            id: item1.entry.id,
+            title: title1,
+            mimeType: f1.mimeType || '',
+            addonHasFileScopePermission: true
+          };
+          if (typeof item1.entry.shortcutId === 'string' && item1.entry.shortcutId) {
+            resolvedItem1._shortcutId = item1.entry.shortcutId;
+          }
           results[item1.idx] = {
             status: 'ok',
-            item: {
-              id: item1.entry.id,
-              title: title1,
-              mimeType: f1.mimeType || '',
-              addonHasFileScopePermission: true
-            },
+            item: resolvedItem1,
             isOurResult: isOurResultMeta_(f1)
           };
         }
@@ -2112,7 +2126,10 @@ function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, a
             id: lookup2.targetId,
             title: title2,
             mimeType: f2.mimeType || '',
-            addonHasFileScopePermission: true
+            addonHasFileScopePermission: true,
+            _shortcutId: (typeof lookup2.entry.shortcutId === 'string' && lookup2.entry.shortcutId)
+              ? lookup2.entry.shortcutId
+              : lookup2.entry.id
           },
           isOurResult: isOurResultMeta_(f2)
         };
@@ -2319,6 +2336,17 @@ function reconcilePendingQueue_(allItems, options) {
       return;
     }
 
+    if (it && !it._shortcutId && typeof entry.shortcutId === 'string' && entry.shortcutId) {
+      var itemWithShortcut = {};
+      Object.keys(it).forEach(function (k) { itemWithShortcut[k] = it[k]; });
+      itemWithShortcut._shortcutId = entry.shortcutId;
+      it = itemWithShortcut;
+    }
+
+    var shortcutId = (it && typeof it._shortcutId === 'string' && it._shortcutId)
+      ? it._shortcutId
+      : (typeof entry.shortcutId === 'string' && entry.shortcutId ? entry.shortcutId : '');
+
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), pending.action, it ? activeFiles[it.id] : null);
     if (decision === 'run') {
       var eligibleEntry = (it && it.id && it.id !== entry.id)
@@ -2328,6 +2356,7 @@ function reconcilePendingQueue_(allItems, options) {
           source: it._pendingSource || entry.source
         }
         : entry;
+      if (shortcutId && eligibleEntry !== entry) eligibleEntry.shortcutId = shortcutId;
       eligible.push(it);
       eligibleEntries.push(eligibleEntry);
     } else if (decision === 'need_access') {
@@ -2339,6 +2368,7 @@ function reconcilePendingQueue_(allItems, options) {
           source: it._pendingSource || entry.source
         }
         : entry;
+      if (replacedShortcut && shortcutId) queuedEntry.shortcutId = shortcutId;
       if (replacedShortcut) {
         result.startedMessages.push(
           t_('shortcut_target_needs_access', { title: queuedEntry.title || t_('this_pdf') })
@@ -2555,13 +2585,17 @@ function classifySubmissionHttpError_(code, body) {
 
 /** Builds a queued job record for PROP_JOBS with title truncated to MAX_TITLE_LEN. */
 function buildQueuedJobRecord_(jobId, item, action, startedAt) {
-  return {
+  var record = {
     jobId: jobId,
     fileId: item.id,
     title: String(item.title || '').slice(0, MAX_TITLE_LEN),
     action: action,
     startedAt: startedAt != null ? startedAt : Date.now()
   };
+  if (action !== 'revert' && item && typeof item._shortcutId === 'string' && item._shortcutId) {
+    record.shortcutId = item._shortcutId;
+  }
+  return record;
 }
 
 /** Sends one job to the server. Returns a short message for the user. */
@@ -3232,11 +3266,15 @@ function runAction_(e, action) {
   items.forEach(function (it) {
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), action, it ? activeFiles[it.id] : null);
     if (decision === 'need_access') {
-      needAccessEntries.push({
+      var needAccessEntry = {
         id: it.id,
         title: String(it.title || '').slice(0, MAX_TITLE_LEN),
         source: it._pendingSource || 'selection'
-      });
+      };
+      if (it && typeof it._shortcutId === 'string' && it._shortcutId) {
+        needAccessEntry.shortcutId = it._shortcutId;
+      }
+      needAccessEntries.push(needAccessEntry);
       return;
     }
     if (decision !== 'run') { counts.skipped++; return; }
@@ -3376,41 +3414,50 @@ function canRecoverRecentJob_(job, latestJobs, activeFiles, targetAction) {
   return true;
 }
 
+function buildRecoveryParams_(fileId, title, action, origAction, shortcutId) {
+  var params = { fileId: String(fileId || ''), title: title, action: action, origAction: origAction };
+  if (typeof shortcutId === 'string' && shortcutId) {
+    params.shortcutId = shortcutId;
+  }
+  return params;
+}
+
 function buildRecoveryButton_(job) {
   var code = job.error;
   var title = String(job.title || 'PDF');
   var shortTitle = formatButtonFileName_(job.title);
   var origAction = String(job.action || 'replace');
+  var shortcutId = typeof job.shortcutId === 'string' && job.shortcutId ? job.shortcutId : '';
   if (isFlattenRecoverableError_(code)) {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText(t_('btn_recover_flatten', { title: shortTitle }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-        .setParameters({ fileId: String(job.fileId), title: title, action: 'flatten', origAction: origAction }));
+        .setParameters(buildRecoveryParams_(job.fileId, title, 'flatten', origAction, shortcutId)));
   }
   if (code === 'no_parents') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText(t_('btn_recover_start', { title: shortTitle }))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-        .setParameters({ fileId: String(job.fileId), title: title, action: 'replace', origAction: origAction }));
+        .setParameters(buildRecoveryParams_(job.fileId, title, 'replace', origAction, shortcutId)));
   }
   if (code === 'drive_unreachable' || code === 'drive_error' || code === 'replace_failed' || code === 'internal' || code === 'file_changed' || code === 'ocr_timeout') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText(t_('btn_recover_retry', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-        .setParameters({ fileId: String(job.fileId), title: title, action: origAction, origAction: origAction }));
+        .setParameters(buildRecoveryParams_(job.fileId, title, origAction, origAction, shortcutId)));
   }
   if (code === 'drive_not_found') {
     if (!job.fileId) return null;
     return CardService.newTextButton().setText(t_('btn_recover_grant', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-        .setParameters({ fileId: String(job.fileId), title: title, action: 'grant', origAction: origAction }));
+        .setParameters(buildRecoveryParams_(job.fileId, title, 'grant', origAction, shortcutId)));
   }
   if (code === 'drive_auth') {
     return CardService.newTextButton().setText(t_('btn_recover_reauth', { title: shortTitle }))
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-        .setParameters({ fileId: String(job.fileId || ''), title: title, action: 'reauthorize', origAction: origAction }));
+        .setParameters(buildRecoveryParams_(job.fileId, title, 'reauthorize', origAction, shortcutId)));
   }
   return null;
 }
@@ -3426,6 +3473,7 @@ function cacheTerminalJob_(job, st) {
   if (st.upgraded) job.upgraded = st.upgraded;
   if (st.run_s !== undefined) job.run_s = st.run_s;
   if (st.result_id) job.result_id = st.result_id;
+  if (typeof st.shortcut_trashed === 'boolean') job.shortcut_trashed = st.shortcut_trashed;
   job.finishedAt = Date.now();
 }
 
@@ -3481,6 +3529,11 @@ function formatRecentJobHtml_(job) {
     }
     lines.push(escapeHtml_(doneLabel) + timeSuffix);
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
+    if (job.shortcut_trashed === true) {
+      lines.push(escapeHtml_(t_('status_shortcut_trashed')));
+    } else if (job.shortcut_trashed === false) {
+      lines.push(escapeHtml_(t_('status_shortcut_trash_failed')));
+    }
   } else if (job.status === 'error') {
     var errInfo = formatJobError_(job.error, job.error_details, !!job.result_id);
     lines.push(t_('status_failed_prefix', { title: escapeHtml_(errInfo.title) }) + timeSuffix);
@@ -3573,7 +3626,7 @@ function buildStatusCard_(notice, opts) {
           if (canRecoverRecentJob_(j, latestJobs, activeFiles, expOrigAction)) {
             recentSection.addWidget(CardService.newTextButton().setText(t_('btn_recover_retry', { title: expShortTitle }))
               .setOnClickAction(CardService.newAction().setFunctionName('onOcrRecover')
-                .setParameters({ fileId: String(j.fileId), title: expTitle, action: expOrigAction, origAction: expOrigAction })));
+                .setParameters(buildRecoveryParams_(j.fileId, expTitle, expOrigAction, expOrigAction, j.shortcutId))));
           }
         }
       });
@@ -3599,6 +3652,7 @@ function onOcrRecover(e) {
   var fileId = p.fileId || '';
   var title = p.title || 'PDF';
   var action = p.action || 'replace';
+  var shortcutId = typeof p.shortcutId === 'string' && p.shortcutId ? p.shortcutId : '';
   if (action === 'reauthorize') {
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
@@ -3609,7 +3663,9 @@ function onOcrRecover(e) {
       return notify_(t_('notice_grant_in_drive'));
     }
     var origAction = p.origAction || 'replace';
-    savePending_([{ id: fileId, title: String(title || 'PDF').slice(0, MAX_TITLE_LEN), source: 'recovery' }], origAction);
+    var grantEntry = { id: fileId, title: String(title || 'PDF').slice(0, MAX_TITLE_LEN), source: 'recovery' };
+    if (shortcutId) grantEntry.shortcutId = shortcutId;
+    savePending_([grantEntry], origAction);
     return CardService.newDriveItemsSelectedActionResponseBuilder()
       .requestFileScope(fileId)
       .build();
@@ -3635,7 +3691,9 @@ function onOcrRecover(e) {
   }
   try {
     var created = {};
-    var msg = startJob_({ id: fileId, title: title }, action, null, created);
+    var recoverItem = { id: fileId, title: title };
+    if (shortcutId) recoverItem._shortcutId = shortcutId;
+    var msg = startJob_(recoverItem, action, null, created);
     var freshOpts = created.job ? buildFreshStatusOpts_([created.job]) : null;
     return CardService.newActionResponseBuilder()
       .setNotification(CardService.newNotification().setText(msg))

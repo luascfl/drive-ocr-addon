@@ -7549,6 +7549,323 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal('shortcutId' in fallback.sent[1].body, false);
 });
 
+test('runAction_, normalizePendingEntries_, clonePending_, and reconcilePendingQueue_ preserve shortcutId through Wave 1 recovery to /jobs/batch', () => {
+  const SHORTCUT_ID = 'SHORTCUT_PERM_01';
+  const TARGET_ID = 'TARGET_PDF_PERM_01';
+  let targetPermitted = false;
+  const submitted = [];
+
+  const h = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'true' },
+    onDriveFetch(req) {
+      if (req.url.includes(`/drive/v3/files/${SHORTCUT_ID}`)) {
+        return [200, {
+          id: SHORTCUT_ID,
+          name: 'Shortcut.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: TARGET_ID, targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (req.url.includes(`/drive/v3/files/${TARGET_ID}`)) {
+        if (!targetPermitted) return [403, { error: { message: 'forbidden' } }];
+        return [200, { id: TARGET_ID, name: 'Target.pdf', mimeType: 'application/pdf', appProperties: {} }];
+      }
+      throw new Error('Unexpected Drive URL: ' + req.url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        submitted.push(body);
+        return [200, { results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + idx })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // 1. User runs OCR on a granted shortcut whose target PDF still needs permission
+  const runRes = h.ctx.onOcrStart({
+    drive: {
+      selectedItems: [{
+        id: SHORTCUT_ID,
+        title: 'Shortcut.pdf',
+        mimeType: 'application/vnd.google-apps.shortcut',
+        addonHasFileScopePermission: true,
+      }],
+    },
+  });
+  assert.deepEqual(runRes.requestedFileScopes, [TARGET_ID]);
+
+  // PROP_PENDING and loadPending_ (normalizePendingEntries_ / clonePending_) preserve shortcutId
+  const pending = h.ctx.loadPending_();
+  assert.ok(pending);
+  assert.equal(pending.entries.length, 1);
+  assert.equal(pending.entries[0].id, TARGET_ID);
+  assert.equal(pending.entries[0].source, 'recovery');
+  assert.equal(pending.entries[0].shortcutId, SHORTCUT_ID);
+
+  // Non-shortcut entries omit shortcutId to keep PROP_PENDING compact
+  const normalizedMixed = h.ctx.normalizePendingEntries_([
+    { id: TARGET_ID, title: 'Target.pdf', source: 'recovery', shortcutId: SHORTCUT_ID },
+    { id: 'PLAIN_PDF_01', title: 'Plain.pdf', source: 'selection' },
+  ]);
+  assert.equal(normalizedMixed[0].shortcutId, SHORTCUT_ID);
+  assert.equal('shortcutId' in normalizedMixed[1], false);
+
+  // 2. Target PDF permission is granted; reconcilePendingQueue_ runs Wave 1 recovery
+  targetPermitted = true;
+  const rec = h.ctx.reconcilePendingQueue_([], { recoveryOnly: true });
+  assert.equal(rec.counts.started, 1);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].items[0].fileId, TARGET_ID);
+  assert.equal(submitted[0].items[0].shortcutId, SHORTCUT_ID);
+
+  // Persisted PROP_JOBS record retains shortcutId
+  const jobs = h.ctx.loadJobs_();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].fileId, TARGET_ID);
+  assert.equal(jobs[0].shortcutId, SHORTCUT_ID);
+});
+
+test('reconcilePendingQueue_ preserves shortcutId across multi-wave shortcut->target replacement, direct target selection, and Wave 2 recovery shortcuts', () => {
+  // Case A: Unpermitted shortcut queued -> granted -> replaced by unpermitted target PDF in PROP_PENDING -> target selected directly
+  const SC_A = 'SHORTCUT_WAVE_A';
+  const PDF_A = 'TARGET_WAVE_A';
+  let targetAPermitted = false;
+  const sentA = [];
+
+  const hA = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'true' },
+    onDriveFetch(req) {
+      if (req.url.includes(`/drive/v3/files/${SC_A}`)) {
+        return [200, {
+          id: SC_A,
+          name: 'A.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: PDF_A, targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (req.url.includes(`/drive/v3/files/${PDF_A}`)) {
+        if (!targetAPermitted) return [404, { error: { message: 'not found' } }];
+        return [200, { id: PDF_A, name: 'A.pdf', mimeType: 'application/pdf', appProperties: {} }];
+      }
+      throw new Error('Unexpected Drive URL: ' + req.url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        sentA.push(body);
+        return [200, { results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'ja_' + idx })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // Queue unpermitted shortcut initially
+  hA.ctx.savePending_([{ id: SC_A, title: 'A.pdf', source: 'selection' }], 'replace');
+
+  // Wave 1: Shortcut is now permitted, but target PDF is not -> replaced in PROP_PENDING with shortcutId preserved
+  const rec1 = hA.ctx.reconcilePendingQueue_([{
+    id: SC_A,
+    title: 'A.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  }]);
+  assert.equal(rec1.counts.started, 0);
+  assert.equal(rec1.remainingEntries.length, 1);
+  assert.equal(rec1.remainingEntries[0].id, PDF_A);
+  assert.equal(rec1.remainingEntries[0].source, 'recovery');
+  assert.equal(rec1.remainingEntries[0].shortcutId, SC_A);
+
+  // Wave 2: User grants and directly selects target PDF -> entry.shortcutId is carried onto resolved item
+  targetAPermitted = true;
+  const rec2 = hA.ctx.reconcilePendingQueue_([{
+    id: PDF_A,
+    title: 'A.pdf',
+    mimeType: 'application/pdf',
+    addonHasFileScopePermission: true,
+  }]);
+  assert.equal(rec2.counts.started, 1);
+  assert.equal(sentA.length, 1);
+  assert.equal(sentA[0].items[0].fileId, PDF_A);
+  assert.equal(sentA[0].items[0].shortcutId, SC_A);
+
+  // Case B: Recovery entry points directly to a shortcut; finishRecoveryBatchFromWave1_ Wave 2 attaches _shortcutId
+  const SC_B = 'SHORTCUT_WAVE_B';
+  const PDF_B = 'TARGET_WAVE_B';
+  const sentB = [];
+
+  const hB = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'true' },
+    onDriveFetch(req) {
+      if (req.url.includes(`/drive/v3/files/${SC_B}`)) {
+        return [200, {
+          id: SC_B,
+          name: 'B.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          shortcutDetails: { targetId: PDF_B, targetMimeType: 'application/pdf' },
+        }];
+      }
+      if (req.url.includes(`/drive/v3/files/${PDF_B}`)) {
+        return [200, { id: PDF_B, name: 'B_target.pdf', mimeType: 'application/pdf', appProperties: {} }];
+      }
+      throw new Error('Unexpected Drive URL: ' + req.url);
+    },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs/batch')) {
+        const body = JSON.parse(params.payload);
+        sentB.push(body);
+        return [200, { results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'jb_' + idx })) }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  hB.ctx.savePending_([{ id: SC_B, title: 'B.pdf', source: 'recovery' }], 'flatten');
+  const recB = hB.ctx.reconcilePendingQueue_([], { recoveryOnly: true });
+  assert.equal(recB.counts.started, 1);
+  assert.equal(sentB.length, 1);
+  assert.equal(sentB[0].items[0].fileId, PDF_B);
+  assert.equal(sentB[0].items[0].action, 'flatten');
+  assert.equal(sentB[0].items[0].shortcutId, SC_B);
+});
+
+test('buildQueuedJobRecord_, buildRecoveryButton_, expired retries, and onOcrRecover preserve shortcutId across retry, flatten, and grant flows', () => {
+  const TARGET_ID = 'TARGET_REC_01';
+  const SHORTCUT_ID = 'SHORTCUT_REC_01';
+  const sent = [];
+
+  const h = createHarness({
+    initialProps: { OCR_TRASH_SHORTCUT: 'true' },
+    onFetch(url, params) {
+      if (url.endsWith('/jobs')) {
+        const body = JSON.parse(params.payload);
+        sent.push(body);
+        return [202, { jobId: 'retry_' + sent.length }];
+      }
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: {} }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+
+  // buildQueuedJobRecord_ stores shortcutId for replace/flatten, omits for revert and non-shortcut
+  const replaceRec = h.ctx.buildQueuedJobRecord_('j1', { id: TARGET_ID, title: 'Doc.pdf', _shortcutId: SHORTCUT_ID }, 'replace', 1000);
+  const flattenRec = h.ctx.buildQueuedJobRecord_('j2', { id: TARGET_ID, title: 'Doc.pdf', _shortcutId: SHORTCUT_ID }, 'flatten', 1000);
+  const revertRec = h.ctx.buildQueuedJobRecord_('j3', { id: TARGET_ID, title: 'Doc.pdf', _shortcutId: SHORTCUT_ID }, 'revert', 1000);
+  const plainRec = h.ctx.buildQueuedJobRecord_('j4', { id: TARGET_ID, title: 'Doc.pdf' }, 'replace', 1000);
+  assert.equal(replaceRec.shortcutId, SHORTCUT_ID);
+  assert.equal(flattenRec.shortcutId, SHORTCUT_ID);
+  assert.equal('shortcutId' in revertRec, false);
+  assert.equal('shortcutId' in plainRec, false);
+
+  // buildRecoveryButton_ propagates shortcutId on flatten, retry, and grant buttons (and omits when absent)
+  const btnFlatten = h.ctx.buildRecoveryButton_({ fileId: TARGET_ID, title: 'Doc.pdf', action: 'replace', error: 'already_searchable', shortcutId: SHORTCUT_ID });
+  assert.equal(btnFlatten.action.parameters.action, 'flatten');
+  assert.equal(btnFlatten.action.parameters.shortcutId, SHORTCUT_ID);
+
+  const btnRetry = h.ctx.buildRecoveryButton_({ fileId: TARGET_ID, title: 'Doc.pdf', action: 'replace', error: 'ocr_timeout', shortcutId: SHORTCUT_ID });
+  assert.equal(btnRetry.action.parameters.action, 'replace');
+  assert.equal(btnRetry.action.parameters.shortcutId, SHORTCUT_ID);
+
+  const btnGrant = h.ctx.buildRecoveryButton_({ fileId: TARGET_ID, title: 'Doc.pdf', action: 'replace', error: 'drive_not_found', shortcutId: SHORTCUT_ID });
+  assert.equal(btnGrant.action.parameters.action, 'grant');
+  assert.equal(btnGrant.action.parameters.shortcutId, SHORTCUT_ID);
+
+  const btnPlain = h.ctx.buildRecoveryButton_({ fileId: TARGET_ID, title: 'Doc.pdf', action: 'replace', error: 'ocr_timeout' });
+  assert.equal('shortcutId' in btnPlain.action.parameters, false);
+
+  // Expired job retry button in buildStatusCard_ propagates shortcutId
+  h.ctx.saveJobs_([{
+    jobId: 'exp_1',
+    fileId: TARGET_ID,
+    title: 'Doc.pdf',
+    action: 'replace',
+    shortcutId: SHORTCUT_ID,
+    status: 'expired',
+    finishedAt: Date.now() - 5000,
+  }]);
+  const statusCard = h.ctx.buildStatusCard_();
+  const statusButtons = statusCard.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrRecover');
+  assert.equal(statusButtons.length, 1);
+  assert.equal(statusButtons[0].action.parameters.shortcutId, SHORTCUT_ID);
+
+  // onOcrRecover retry & flatten send shortcutId and persist it on the new job record
+  h.ctx.onOcrRecover({ parameters: btnRetry.action.parameters });
+  assert.equal(sent[0].fileId, TARGET_ID);
+  assert.equal(sent[0].action, 'replace');
+  assert.equal(sent[0].shortcutId, SHORTCUT_ID);
+  assert.equal(h.ctx.loadJobs_().slice(-1)[0].shortcutId, SHORTCUT_ID);
+
+  h.ctx.saveJobs_([]);
+  h.ctx.onOcrRecover({ parameters: btnFlatten.action.parameters });
+  assert.equal(sent[1].fileId, TARGET_ID);
+  assert.equal(sent[1].action, 'flatten');
+  assert.equal(sent[1].shortcutId, SHORTCUT_ID);
+  assert.equal(h.ctx.loadJobs_().slice(-1)[0].shortcutId, SHORTCUT_ID);
+
+  // onOcrRecover honors OCR_TRASH_SHORTCUT at submission time (disabled -> not sent)
+  h.ctx.saveJobs_([]);
+  h.ctx.setTrashShortcut_(false);
+  h.ctx.onOcrRecover({ parameters: btnRetry.action.parameters });
+  assert.equal('shortcutId' in sent[2], false, 'disabled preference must suppress shortcutId on retry');
+
+  // onOcrRecover grant queues a recovery entry with shortcutId preserved
+  const grantRes = h.ctx.onOcrRecover({ parameters: btnGrant.action.parameters });
+  assert.deepEqual(grantRes.requestedFileScopes, [TARGET_ID]);
+  const pending = h.ctx.loadPending_();
+  assert.equal(pending.entries[0].id, TARGET_ID);
+  assert.equal(pending.entries[0].source, 'recovery');
+  assert.equal(pending.entries[0].shortcutId, SHORTCUT_ID);
+});
+
+test('cacheTerminalJob_ persists boolean shortcut_trashed and formatRecentJobHtml_ renders localized confirmation and warning in en and pt-BR', () => {
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+
+  // cacheTerminalJob_ stores true/false and leaves undefined when absent
+  const jobTrashed = { jobId: 'j1', fileId: 'f1', title: 'DoneTrashed.pdf', action: 'replace' };
+  hEn.ctx.cacheTerminalJob_(jobTrashed, { status: 'done', pages: 3, run_s: 12, shortcut_trashed: true });
+  assert.equal(jobTrashed.shortcut_trashed, true);
+
+  const jobFailedTrash = { jobId: 'j2', fileId: 'f2', title: 'DoneWarn.pdf', action: 'flatten' };
+  hEn.ctx.cacheTerminalJob_(jobFailedTrash, { status: 'done', pages: 2, run_s: 8, shortcut_trashed: false });
+  assert.equal(jobFailedTrash.shortcut_trashed, false);
+
+  const jobNoShortcut = { jobId: 'j3', fileId: 'f3', title: 'Regular.pdf', action: 'replace' };
+  hEn.ctx.cacheTerminalJob_(jobNoShortcut, { status: 'done', pages: 1, run_s: 4 });
+  assert.equal('shortcut_trashed' in jobNoShortcut, false);
+
+  // English rendering
+  const htmlEnTrashed = hEn.ctx.formatRecentJobHtml_(jobTrashed);
+  assert.ok(htmlEnTrashed.includes('Shortcut moved to trash.'), 'expected EN trashed confirmation: ' + htmlEnTrashed);
+  assert.ok(!htmlEnTrashed.includes('shortcut_trashed'), 'must not leak internal field names');
+
+  const htmlEnFailed = hEn.ctx.formatRecentJobHtml_(jobFailedTrash);
+  assert.ok(htmlEnFailed.includes('Could not move shortcut to trash. You can delete it manually in Drive.'), 'expected EN trash warning: ' + htmlEnFailed);
+
+  const htmlEnPlain = hEn.ctx.formatRecentJobHtml_(jobNoShortcut);
+  assert.ok(!htmlEnPlain.toLowerCase().includes('shortcut'), 'non-shortcut job must not render shortcut text: ' + htmlEnPlain);
+
+  // Portuguese (pt-BR) rendering
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const htmlPtTrashed = hPt.ctx.formatRecentJobHtml_(jobTrashed);
+  assert.ok(htmlPtTrashed.includes('Atalho movido para a lixeira.'), 'expected pt-BR trashed confirmation: ' + htmlPtTrashed);
+
+  const htmlPtFailed = hPt.ctx.formatRecentJobHtml_(jobFailedTrash);
+  assert.ok(htmlPtFailed.includes('Não foi possível mover o atalho para a lixeira. Você pode excluí-lo manualmente no Drive.'), 'expected pt-BR trash warning: ' + htmlPtFailed);
+
+  const htmlPtPlain = hPt.ctx.formatRecentJobHtml_(jobNoShortcut);
+  assert.ok(!htmlPtPlain.toLowerCase().includes('atalho'), 'non-shortcut job must not render shortcut text in pt-BR: ' + htmlPtPlain);
+
+  // End-to-end buildStatusCard_ renders cached shortcut_trashed states
+  hEn.ctx.saveJobs_([jobTrashed, jobFailedTrash, jobNoShortcut]);
+  const card = hEn.ctx.buildStatusCard_();
+  const paragraphs = card.sections.flatMap((s) => s.widgets).filter((w) => w.type === 'TextParagraph').map((w) => w.text);
+  assert.ok(paragraphs.some((t) => t.includes('DoneTrashed.pdf') && t.includes('Shortcut moved to trash.')));
+  assert.ok(paragraphs.some((t) => t.includes('DoneWarn.pdf') && t.includes('Could not move shortcut to trash.')));
+  assert.ok(paragraphs.some((t) => t.includes('Regular.pdf') && !t.toLowerCase().includes('shortcut')));
+});
+
 let passed = 0;
 for (const t of tests) {
   try {
