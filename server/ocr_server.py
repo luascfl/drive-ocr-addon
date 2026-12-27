@@ -970,7 +970,7 @@ def ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_i
         raise PdfRejected("ocr_timeout", "OCR processing timed out") from e
 
 
-def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, env, prefix, on_progress=None, done_offset=0, total_pages=0):
+def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, env, prefix, on_progress=None, done_offset=0, total_pages=0, emit_text=False):
     """Renders and runs Tesseract on page_nums in batches of up to OCR_BATCH_SIZE pages.
 
     When OCR_PARALLEL_BATCHES > 1 and more than one batch is scheduled, independent batches run
@@ -995,7 +995,7 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
     def _run_batch(idx, batch_pages, stop_event=None):
         if stop_event is not None and stop_event.is_set():
             return None
-        list_path = os.path.join(work, f"{prefix}{idx:04d}.txt")
+        list_path = os.path.join(work, f"{prefix}{idx:04d}.list")
         out_base = os.path.join(work, f"{prefix}{idx:04d}")
         batch_pgm_prefix = f"{prefix}p{idx:04d}_"
         pgms = {}
@@ -1018,7 +1018,8 @@ def _ocr_pages_to_text_pdfs(src, work, page_nums, langs, dpi, psm, use_overlay, 
             t1 = time.time()
             cmd = ["tesseract", list_path, out_base, "-l", langs, "--dpi", str(dpi), "--psm", psm or "3", *_thresholding_args()]
             batch_timeout = CMD_TIMEOUT * max(1.0, len(batch_pages) / 4.0)
-            r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + ["pdf"], env=env, timeout=batch_timeout)
+            out_formats = ["pdf", "txt"] if emit_text else ["pdf"]
+            r = run(cmd + (["-c", "textonly_pdf=1"] if use_overlay else []) + out_formats, env=env, timeout=batch_timeout)
             if r.returncode != 0 or not os.path.exists(out_base + ".pdf"):
                 raise RuntimeError("tesseract failed")
             batch_pdf = out_base + ".pdf"
@@ -1111,7 +1112,25 @@ def _extract_batch_page_texts(page_map):
     extracted = {}
     for pdf_path, items in by_pdf.items():
         count = max(idx for idx, _ in items)
-        batch_texts = extract_page_texts(pdf_path, count)
+        batch_texts = None
+        txt_path = os.path.splitext(pdf_path)[0] + ".txt"
+        if os.path.isfile(txt_path):
+            try:
+                with open(txt_path, encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read()
+            except OSError:
+                raw = None
+            if raw is not None:
+                if raw.endswith("\x0c"):
+                    chunks = raw[:-1].split("\x0c")
+                    if len(chunks) != count:
+                        chunks = raw.split("\x0c")
+                else:
+                    chunks = raw.split("\x0c")
+                if len(chunks) == count:
+                    batch_texts = dict(enumerate(chunks, 1))
+        if batch_texts is None:
+            batch_texts = extract_page_texts(pdf_path, count)
         for pdf_idx, page_num in items:
             extracted[page_num] = batch_texts.get(pdf_idx, "")
     return extracted
@@ -1222,6 +1241,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             _, smap, sper, ocr_done_offset = _ocr_pages_to_text_pdfs(
                 src, work, suspects, langs, dpi, psm, True, env, "u",
                 on_progress=on_progress, done_offset=0, total_pages=ocr_total_pages,
+                emit_text=True,
             )
             per_page.extend(sper)
             cand_pdfs.update(smap)
@@ -1258,6 +1278,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                 _, pmap, pper, _ = _ocr_pages_to_text_pdfs(
                     src, work, probe, langs, dpi, psm, True, env, "q",
                     on_progress=on_progress, done_offset=0, total_pages=len(probe),
+                    emit_text=True,
                 )
                 per_page.extend(pper)
                 cand_pdfs.update(pmap)
@@ -1286,6 +1307,7 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
                             on_progress=on_progress,
                             done_offset=len(probe),
                             total_pages=total_probe_and_remaining,
+                            emit_text=True,
                         )
                         per_page.extend(rper)
                         cand_pdfs.update(rmap)
