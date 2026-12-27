@@ -171,15 +171,17 @@ function createHarness(options) {
       };
     },
     newNavigation() {
-      const nav = { op: null, card: null, poppedToRoot: false, ops: [] };
+      const nav = { op: null, card: null, poppedToRoot: false, ops: [], updatedCards: [], pushedCards: [] };
       return {
         popToRoot() { nav.poppedToRoot = true; nav.ops.push('popToRoot'); return this; },
-        pushCard(c) { nav.op = 'pushCard'; nav.card = c; nav.ops.push('pushCard'); return this; },
-        updateCard(c) { nav.op = 'updateCard'; nav.card = c; nav.ops.push('updateCard'); return this; },
+        pushCard(c) { nav.op = 'pushCard'; nav.card = c; nav.ops.push('pushCard'); nav.pushedCards.push(c); return this; },
+        updateCard(c) { nav.op = 'updateCard'; nav.card = c; nav.ops.push('updateCard'); nav.updatedCards.push(c); return this; },
         get op() { return nav.op; },
         get card() { return nav.card; },
         get poppedToRoot() { return nav.poppedToRoot; },
         get ops() { return nav.ops; },
+        get updatedCards() { return nav.updatedCards; },
+        get pushedCards() { return nav.pushedCards; },
       };
     },
     newUniversalActionResponseBuilder() {
@@ -6912,6 +6914,7 @@ test('onOpenSettings returns buildSettingsCard_ with active UI language, OCR def
   assert.ok(uiInputEn, 'expected ui_lang selector on settings card');
   assert.equal(uiInputEn.inputType, 'DROPDOWN');
   assert.equal(uiInputEn.action.functionName, 'onUiLangChange');
+  assert.deepEqual(Object.assign({}, uiInputEn.action.parameters), { sourceCard: 'settings' });
   assert.deepEqual(
     uiInputEn.items.map((it) => ({ value: it.value, selected: it.selected })),
     [
@@ -6924,6 +6927,7 @@ test('onOpenSettings returns buildSettingsCard_ with active UI language, OCR def
   assert.ok(ocrInputEn, 'expected ocr_lang checkboxes on settings card');
   assert.equal(ocrInputEn.inputType, 'CHECK_BOX');
   assert.equal(ocrInputEn.action.functionName, 'onOcrLangChange');
+  assert.deepEqual(Object.assign({}, ocrInputEn.action.parameters), { sourceCard: 'settings' });
 
   const linkButtonsEn = widgetsEn.filter((w) => w.type === 'TextButton' && w.openLink);
   assert.deepEqual(
@@ -6986,6 +6990,121 @@ test('onUiLangChange pops card stack to root and re-renders active Drive selecti
   assert.deepEqual(resEn.navigation.ops, ['popToRoot', 'updateCard']);
   assert.equal(resEn.navigation.card.header.title, 'OCR for Drive');
   assert.equal(resEn.navigation.card.sections[0].header, 'Selected files (1)');
+});
+
+test('onUiLangChange from settings refreshes underlying root card and keeps localized settings card on top', () => {
+  const h = createHarness();
+  const selected = [pdfItem('pdf-sel-settings-1', 'Scan.pdf', true)];
+
+  // With Drive selection and commonEventObject.parameters.sourceCard = 'settings'
+  const resPt = h.ctx.onUiLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: {
+      parameters: { sourceCard: 'settings' },
+      formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } },
+    },
+  });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'pt-BR');
+  assert.equal(resPt.navigation.poppedToRoot, true);
+  assert.deepEqual(resPt.navigation.ops, ['popToRoot', 'updateCard', 'pushCard']);
+  assert.equal(resPt.navigation.updatedCards.length, 1);
+  assert.equal(resPt.navigation.pushedCards.length, 1);
+
+  const rootCardPt = resPt.navigation.updatedCards[0];
+  assert.equal(rootCardPt.header.title, 'OCR para Drive');
+  assert.equal(rootCardPt.sections[0].header, 'Arquivos selecionados (1)');
+  const rootOcrInputPt = rootCardPt.sections
+    .flatMap((s) => s.widgets)
+    .find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.deepEqual(Object.assign({}, rootOcrInputPt.action.parameters), {});
+
+  const settingsCardPt = resPt.navigation.pushedCards[0];
+  assert.equal(resPt.navigation.card, settingsCardPt);
+  assert.equal(settingsCardPt.header.title, 'Idioma e configurações');
+  const settingsWidgetsPt = settingsCardPt.sections.flatMap((s) => s.widgets);
+  const uiInputPt = settingsWidgetsPt.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.deepEqual(Object.assign({}, uiInputPt.action.parameters), { sourceCard: 'settings' });
+  const ocrInputPt = settingsWidgetsPt.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.deepEqual(Object.assign({}, ocrInputPt.action.parameters), { sourceCard: 'settings' });
+  const linkButtonsPt = settingsWidgetsPt.filter((w) => w.type === 'TextButton' && w.openLink);
+  assert.deepEqual(
+    linkButtonsPt.map((b) => ({ text: b.text, url: b.openLink.url })),
+    [
+      { text: 'Ajuda', url: 'https://luascfl.github.io/drive-ocr-addon/index.html?lang=pt-BR' },
+      { text: 'Política de privacidade', url: 'https://luascfl.github.io/drive-ocr-addon/privacy.html?lang=pt-BR' },
+    ],
+  );
+
+  // Without Drive selection and legacy e.parameters.sourceCard = 'settings'
+  const resEnHome = h.ctx.onUiLangChange({
+    parameters: { sourceCard: 'settings' },
+    formInputs: { ui_lang: ['en'] },
+  });
+  assert.equal(h.propsStore.OCR_UI_LANG, 'en');
+  assert.deepEqual(resEnHome.navigation.ops, ['popToRoot', 'updateCard', 'pushCard']);
+  assert.equal(resEnHome.navigation.updatedCards[0].header.title, 'OCR for Drive');
+  const homeWidgetsEn = resEnHome.navigation.updatedCards[0].sections.flatMap((s) => s.widgets);
+  const homeUiInputEn = homeWidgetsEn.find((w) => w.type === 'SelectionInput' && w.fieldName === 'ui_lang');
+  assert.deepEqual(Object.assign({}, homeUiInputEn.action.parameters), {});
+  assert.equal(resEnHome.navigation.pushedCards[0].header.title, 'Language and settings');
+
+  // Unrecognized sourceCard falls back to root card only
+  const resFallback = h.ctx.onUiLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: {
+      parameters: { sourceCard: 'other' },
+      formInputs: { ui_lang: { stringInputs: { value: ['pt-BR'] } } },
+    },
+  });
+  assert.deepEqual(resFallback.navigation.ops, ['popToRoot', 'updateCard']);
+  assert.equal(resFallback.navigation.pushedCards.length, 0);
+  assert.equal(resFallback.navigation.card.header.title, 'OCR para Drive');
+});
+
+test('onOcrLangChange clearing all checkboxes from settings re-renders settings card in place instead of root card', () => {
+  const h = createHarness({ initialProps: { OCR_LANG: 'eng', OCR_UI_LANG: 'en' } });
+  const selected = [pdfItem('pdf-sel-ocr-1', 'Scan.pdf', true)];
+
+  const resSettings = h.ctx.onOcrLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: {
+      parameters: { sourceCard: 'settings' },
+      formInputs: {},
+    },
+  });
+  assert.equal(h.propsStore.OCR_LANG, 'por+eng');
+  assert.equal(resSettings.navigation.poppedToRoot, false);
+  assert.deepEqual(resSettings.navigation.ops, ['updateCard']);
+  assert.equal(resSettings.navigation.updatedCards.length, 1);
+  assert.equal(resSettings.navigation.card.header.title, 'Language and settings');
+  const ocrInput = resSettings.navigation.card.sections
+    .flatMap((s) => s.widgets)
+    .find((w) => w.type === 'SelectionInput' && w.fieldName === 'ocr_lang');
+  assert.deepEqual(Object.assign({}, ocrInput.action.parameters), { sourceCard: 'settings' });
+  assert.equal(ocrInput.items.find((it) => it.value === 'por').selected, true);
+  assert.equal(ocrInput.items.find((it) => it.value === 'eng').selected, true);
+
+  // Legacy e.parameters.sourceCard also stays in settings
+  h.propsStore.OCR_LANG = 'eng';
+  h.ctx.resetStorageCaches_();
+  const resLegacy = h.ctx.onOcrLangChange({
+    parameters: { sourceCard: 'settings' },
+    formInputs: {},
+  });
+  assert.equal(h.propsStore.OCR_LANG, 'por+eng');
+  assert.deepEqual(resLegacy.navigation.ops, ['updateCard']);
+  assert.equal(resLegacy.navigation.card.header.title, 'Language and settings');
+
+  // Missing sourceCard preserves existing Drive card update behavior
+  h.propsStore.OCR_LANG = 'eng';
+  h.ctx.resetStorageCaches_();
+  const resRoot = h.ctx.onOcrLangChange({
+    drive: { selectedItems: selected },
+    commonEventObject: { formInputs: {} },
+  });
+  assert.equal(h.propsStore.OCR_LANG, 'por+eng');
+  assert.deepEqual(resRoot.navigation.ops, ['updateCard']);
+  assert.equal(resRoot.navigation.card.header.title, 'OCR for Drive');
 });
 
 test('onOpenHelp and onOpenPrivacy return language-aware UniversalActionResponse openLink and respect custom OCR_DOCS_URL', () => {
