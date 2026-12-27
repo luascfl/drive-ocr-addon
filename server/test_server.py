@@ -6503,5 +6503,250 @@ class ShortcutTrashTests(_ServerHarnessTestCase):
             self.assertNotIn(sid, logs_json)
 
 
+class TestEmitTextUpgradeMode(unittest.TestCase):
+    """Verifies emit_text=True writes sidecar .txt files, cleans .list files, and avoids pdftotext spawns."""
+
+    def test_emit_text_true_100_pages_zero_pdftotext_spawns_and_cleans_list(self):
+        lock = threading.Lock()
+        tesseract_cmds = []
+        pdftotext_calls = 0
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                nonlocal pdftotext_calls
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:03d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    list_path = cmd[1]
+                    out_base = cmd[2]
+                    with lock:
+                        tesseract_cmds.append(list(cmd))
+                    self.assertTrue(list_path.endswith(".list"), f"expected .list input, got {list_path}")
+                    with open(list_path) as fh:
+                        ids = [
+                            int(re.search(r"-(\d+)\.pgm$", line.strip()).group(1))
+                            for line in fh
+                            if line.strip()
+                        ]
+                    with open(out_base + ".pdf", "wb") as fh:
+                        fh.write(",".join(map(str, ids)).encode())
+                    if "txt" in cmd:
+                        with open(out_base + ".txt", "w", encoding="utf-8") as fh:
+                            fh.write("\x0c".join(f"page-{pid}\n" for pid in ids))
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "pdftotext":
+                    with lock:
+                        pdftotext_calls += 1
+                    raise AssertionError("pdftotext should not be spawned when sidecar .txt matches page count")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 8),
+            ):
+                parts, page_map, per_page, done_pages = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf",
+                    work,
+                    list(range(1, 101)),
+                    "eng",
+                    300,
+                    "3",
+                    True,
+                    {"OMP_THREAD_LIMIT": "1"},
+                    "u",
+                    emit_text=True,
+                )
+                extracted = S._extract_batch_page_texts(page_map)
+                work_files = os.listdir(work)
+
+        self.assertEqual(len(tesseract_cmds), 13)
+        self.assertTrue(all(cmd[-2:] == ["pdf", "txt"] for cmd in tesseract_cmds))
+        self.assertEqual(pdftotext_calls, 0)
+        self.assertEqual(len(parts), 13)
+        self.assertEqual(len(per_page), 13)
+        self.assertEqual(done_pages, 100)
+        for n in range(1, 101):
+            self.assertEqual(extracted[n], f"page-{n}\n")
+        self.assertEqual([f for f in work_files if f.endswith((".pgm", ".list"))], [])
+        self.assertEqual(len([f for f in work_files if f.endswith(".txt")]), 13)
+
+    def test_emit_text_false_default_omits_txt_and_cleans_list(self):
+        tesseract_cmds = []
+
+        with tempfile.TemporaryDirectory() as work:
+            def fake_run(cmd, env=None, timeout=None):
+                if cmd[0] == "pdftoppm":
+                    start = int(cmd[cmd.index("-f") + 1])
+                    end = int(cmd[cmd.index("-l") + 1])
+                    base = cmd[-1]
+                    for n in range(start, end + 1):
+                        with open(f"{base}-{n:02d}.pgm", "wb") as fh:
+                            fh.write(b"P5\n1 1\n255\n\x00")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "tesseract":
+                    tesseract_cmds.append(list(cmd))
+                    self.assertTrue(cmd[1].endswith(".list"))
+                    with open(cmd[2] + ".pdf", "wb") as fh:
+                        fh.write(b"%PDF-1.4\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.object(S, "run", side_effect=fake_run),
+                mock.patch.object(S, "OCR_BATCH_SIZE", 8),
+            ):
+                parts, _, _, done_pages = S._ocr_pages_to_text_pdfs(
+                    "/fake/input.pdf",
+                    work,
+                    [1, 2, 3],
+                    "eng",
+                    300,
+                    "3",
+                    True,
+                    {"OMP_THREAD_LIMIT": "1"},
+                    "c",
+                )
+                work_files = os.listdir(work)
+
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(done_pages, 3)
+        self.assertEqual(len(tesseract_cmds), 1)
+        self.assertEqual(tesseract_cmds[0][-1], "pdf")
+        self.assertNotIn("txt", tesseract_cmds[0])
+        self.assertEqual([f for f in work_files if f.endswith((".pgm", ".list", ".txt"))], [])
+
+    def test_extract_batch_page_texts_sidecar_edge_cases_without_pdftotext(self):
+        cases = [
+            ("single_no_trailing_ff", b"hello single\n", {1: 1}, {1: "hello single\n"}),
+            ("single_with_trailing_ff", b"hello single\n\x0c", {1: 1}, {1: "hello single\n"}),
+            ("trailing_blank_separator_style", b"page one\n\x0c", {1: 1, 2: 2}, {1: "page one\n", 2: ""}),
+            ("trailing_blank_terminator_style", b"page one\n\x0c\x0c", {1: 1, 2: 2}, {1: "page one\n", 2: ""}),
+            ("invalid_utf8_replaced", b"caf\xff\x0cpage two", {5: 1, 9: 2}, {5: "caf\ufffd", 9: "page two"}),
+        ]
+        with tempfile.TemporaryDirectory() as work:
+            for name, raw_bytes, idx_map, expected in cases:
+                with self.subTest(case=name):
+                    pdf_path = os.path.join(work, f"{name}.pdf")
+                    txt_path = os.path.join(work, f"{name}.txt")
+                    with open(pdf_path, "wb") as fh:
+                        fh.write(b"%PDF-1.4\n")
+                    with open(txt_path, "wb") as fh:
+                        fh.write(raw_bytes)
+                    page_map = {orig_p: (pdf_path, pdf_idx) for orig_p, pdf_idx in idx_map.items()}
+                    with mock.patch.object(
+                        S,
+                        "extract_page_texts",
+                        side_effect=AssertionError("extract_page_texts should not be called"),
+                    ):
+                        got = S._extract_batch_page_texts(page_map)
+                    self.assertEqual(got, expected)
+
+    def test_extract_batch_page_texts_falls_back_on_missing_txt_or_form_feed_mismatch(self):
+        with tempfile.TemporaryDirectory() as work:
+            # 1) Missing sidecar .txt -> falls back to extract_page_texts
+            missing_pdf = os.path.join(work, "missing.pdf")
+            with open(missing_pdf, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+            with mock.patch.object(
+                S, "extract_page_texts", return_value={1: "fb-1", 2: "fb-2"}
+            ) as mock_extract:
+                got = S._extract_batch_page_texts({10: (missing_pdf, 1), 20: (missing_pdf, 2)})
+            self.assertEqual(got, {10: "fb-1", 20: "fb-2"})
+            mock_extract.assert_called_once_with(missing_pdf, 2)
+
+            # 2) Embedded form-feed in page text -> chunk count > page count -> falls back
+            mismatch_pdf = os.path.join(work, "embedded_ff.pdf")
+            mismatch_txt = os.path.join(work, "embedded_ff.txt")
+            with open(mismatch_pdf, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+            with open(mismatch_txt, "w", encoding="utf-8") as fh:
+                fh.write("part1\x0cpart2\x0cpage2\x0c")
+            with mock.patch.object(
+                S, "extract_page_texts", return_value={1: "real-1", 2: "real-2"}
+            ) as mock_extract:
+                got = S._extract_batch_page_texts({1: (mismatch_pdf, 1), 2: (mismatch_pdf, 2)})
+            self.assertEqual(got, {1: "real-1", 2: "real-2"})
+            mock_extract.assert_called_once_with(mismatch_pdf, 2)
+
+            # 3) Too few chunks in sidecar .txt -> falls back
+            short_pdf = os.path.join(work, "short.pdf")
+            short_txt = os.path.join(work, "short.txt")
+            with open(short_pdf, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+            with open(short_txt, "w", encoding="utf-8") as fh:
+                fh.write("only one page")
+            with mock.patch.object(
+                S, "extract_page_texts", return_value={1: "s-1", 2: "s-2", 3: "s-3"}
+            ) as mock_extract:
+                got = S._extract_batch_page_texts({1: (short_pdf, 1), 2: (short_pdf, 2), 3: (short_pdf, 3)})
+            self.assertEqual(got, {1: "s-1", 2: "s-2", 3: "s-3"})
+            mock_extract.assert_called_once_with(short_pdf, 3)
+
+    def test_ocr_pdf_passes_emit_text_only_at_upgrade_call_sites(self):
+        fake_info = mock.Mock(returncode=0, stdout="Pages:          5\nEncrypted:      no\n")
+        base_text = " ".join(["texto antigo razoavel com algumas palavras simples"] * 6)
+        better_text = " ".join(["primeira pagina laranja com texto muito limpo completo e legivel"] * 20)
+        garbled_text = "x1! @# $% ^& *() _+ =- [] {} ;: /? .> ,< ~` " * 8
+
+        # Case A: probe ("q") + remaining ("r") both pass emit_text=True
+        calls_probe = []
+
+        def fake_ocr_probe(_src, _work, page_list, *_args, **kwargs):
+            prefix = _args[5] if len(_args) > 5 else kwargs.get("prefix")
+            calls_probe.append((prefix, kwargs.get("emit_text", False)))
+            return [], {p: (f"/tmp/{prefix}.pdf", idx) for idx, p in enumerate(page_list, 1)}, [], len(page_list)
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * 5, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=dict.fromkeys(range(1, 6), base_text)),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ReplaceableOcrInspector") as mock_insp,
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr_probe),
+            mock.patch.object(S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, better_text)),
+            mock.patch.object(S, "strip_invisible_text_from_pages", return_value=False),
+        ):
+            mock_insp.return_value.is_replaceable.return_value = True
+            with self.assertRaises(S.PdfRejected):
+                S._ocr_pdf("/fake/in.pdf", work, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(calls_probe, [("q", True), ("r", True)])
+
+        # Case B: suspects ("u") passes emit_text=True, missing pages ("c") keeps emit_text=False
+        calls_suspect_missing = []
+
+        class _StopOnMissing(Exception):
+            pass
+
+        def fake_ocr_suspect_missing(_src, _work, page_list, *_args, **kwargs):
+            prefix = _args[5] if len(_args) > 5 else kwargs.get("prefix")
+            calls_suspect_missing.append((prefix, kwargs.get("emit_text", False)))
+            if prefix == "c":
+                raise _StopOnMissing
+            return [], {p: (f"/tmp/{prefix}.pdf", idx) for idx, p in enumerate(page_list, 1)}, [], len(page_list)
+
+        mixed_texts = {1: garbled_text, 2: base_text, 3: base_text, 4: "", 5: ""}
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(S, "run", return_value=fake_info),
+            mock.patch.object(S, "validate_page_sizes", return_value=([(612.0, 792.0)] * 5, "")),
+            mock.patch.object(S, "extract_page_texts", return_value=mixed_texts),
+            mock.patch.object(S, "overlay_safe", return_value=True),
+            mock.patch.object(S, "_ReplaceableOcrInspector") as mock_insp,
+            mock.patch.object(S, "_ocr_pages_to_text_pdfs", side_effect=fake_ocr_suspect_missing),
+            mock.patch.object(S, "_extract_batch_page_texts", side_effect=lambda m: dict.fromkeys(m, garbled_text)),
+        ):
+            mock_insp.return_value.is_replaceable.return_value = True
+            with self.assertRaises(_StopOnMissing):
+                S._ocr_pdf("/fake/in.pdf", work, "por+eng", 300, psm=3, overlay=True, action="replace")
+        self.assertEqual(calls_suspect_missing, [("u", True), ("c", False)])
+
+
 if __name__ == "__main__":
     unittest.main()
