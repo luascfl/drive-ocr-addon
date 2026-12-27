@@ -15,6 +15,23 @@ DOCS_PAGES = (
     REPO_ROOT / "docs" / "privacy.html",
 )
 SETUP_DOC = REPO_ROOT / "docs" / "SETUP.md"
+README_EN = REPO_ROOT / "README.md"
+README_PT_BR = REPO_ROOT / "README.pt-BR.md"
+PT_BR_REQUIRED_README_TOKENS = (
+    "Iniciar OCR",
+    "Reverter OCR",
+    "Criar cópia pesquisável",
+    "Ver status do OCR",
+    "scripts/stitch-context.sh",
+    "scripts/stitch-ocr-metrics.sh",
+    "scripts/install-stitch-ocr-metrics-timer.sh",
+)
+PT_BR_FORBIDDEN_README_TOKENS = (
+    "Start OCR",
+    "Revert OCR",
+    "Flatten and re-OCR",
+    "View OCR status",
+)
 GITHUB_REPO_URL = "https://github.com/luascfl/drive-ocr-addon"
 GITHUB_ISSUES_URL = f"{GITHUB_REPO_URL}/issues"
 RETIRED_LABELS = (
@@ -31,6 +48,40 @@ EXPECTED_SWITCHER_BUTTONS = {
     "en": "English",
     "pt-BR": "Português (Brasil)",
 }
+
+
+def _markdown_heading_counts(markdown: str) -> dict[int, int]:
+    """Count ## and ### Markdown headings outside fenced code blocks."""
+    counts = {2: 0, 3: 0}
+    active_fence_char: str | None = None
+    active_fence_len = 0
+
+    for line in markdown.splitlines():
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if fence_match:
+            fence = fence_match.group(1)
+            trailing = fence_match.group(2)
+            if active_fence_char is None:
+                active_fence_char = fence[0]
+                active_fence_len = len(fence)
+                continue
+            if (
+                fence[0] == active_fence_char
+                and len(fence) >= active_fence_len
+                and not trailing.strip()
+            ):
+                active_fence_char = None
+                active_fence_len = 0
+                continue
+        if active_fence_char is not None:
+            continue
+
+        heading_match = re.match(r"^(#{2,3}) \S", line)
+        if heading_match:
+            counts[len(heading_match.group(1))] += 1
+
+    return counts
 
 
 def _channel_luminance(channel_8bit: int) -> float:
@@ -490,6 +541,34 @@ class DocsCopyRegressionTest(unittest.TestCase):
                     links.count(GITHUB_ISSUES_URL),
                     2,
                     f"privacy.html ({lang}) must link GitHub issues in both contact sections",
+                )
+
+    def test_readme_pt_br_matches_english_heading_counts(self) -> None:
+        en_counts = _markdown_heading_counts(README_EN.read_text(encoding="utf-8"))
+        pt_br_counts = _markdown_heading_counts(README_PT_BR.read_text(encoding="utf-8"))
+        self.assertGreater(en_counts[2], 0)
+        self.assertGreater(en_counts[3], 0)
+        self.assertEqual(
+            pt_br_counts,
+            en_counts,
+            "README.pt-BR.md must match README.md ## and ### heading counts outside fenced code blocks",
+        )
+
+    def test_readme_pt_br_uses_localized_labels_and_stitch_scripts(self) -> None:
+        content = README_PT_BR.read_text(encoding="utf-8")
+        for token in PT_BR_REQUIRED_README_TOKENS:
+            with self.subTest(required=token):
+                self.assertIn(
+                    token,
+                    content,
+                    f"Expected localized label or Stitch script path {token!r} in README.pt-BR.md",
+                )
+        for token in PT_BR_FORBIDDEN_README_TOKENS:
+            with self.subTest(forbidden=token):
+                self.assertNotIn(
+                    token,
+                    content,
+                    f"English or legacy label {token!r} must not appear in README.pt-BR.md",
                 )
 
 
