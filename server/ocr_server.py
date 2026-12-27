@@ -31,6 +31,7 @@ import collections
 import concurrent.futures
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import math
@@ -40,13 +41,13 @@ import re
 import secrets
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
@@ -142,6 +143,8 @@ IDENT_INFLIGHT_WAIT = float(os.environ.get("OCR_IDENT_INFLIGHT_WAIT", "25"))
 TOKENINFO_SEM = threading.Semaphore(TOKENINFO_CONCURRENCY)
 MAX_WORKERS = int(os.environ.get("OCR_MAX_WORKERS", "16"))
 SOCKET_TIMEOUT = float(os.environ.get("OCR_SOCKET_TIMEOUT", "30"))
+HTTP_POOL_MAX_IDLE = max(1, int(os.environ.get("OCR_HTTP_POOL_MAX_IDLE", "8")))
+HTTP_POOL_IDLE_TTL = max(1.0, float(os.environ.get("OCR_HTTP_POOL_IDLE_TTL", "45")))
 IP_RATE_BURST = float(os.environ.get("OCR_IP_RATE_BURST", "10"))
 IP_RATE_PER_SEC = float(os.environ.get("OCR_IP_RATE_PER_SEC", "0.5"))
 IP_RATE_MAX_ENTRIES = int(os.environ.get("OCR_IP_RATE_MAX_ENTRIES", "4096"))
@@ -1363,23 +1366,266 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
     return out, pages, per_page, "overlay", skipped
 
 
+# ---- Outbound HTTP connection pool ----
+
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+)
+
+
+def _close_quietly(obj):
+    try:
+        obj.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _PooledResponse:
+    """Context-managed HTTPResponse wrapper that returns healthy keep-alive connections to HTTPConnectionPool."""
+
+    def __init__(self, pool, origin, conn, resp):
+        self._pool = pool
+        self._origin = origin
+        self._conn = conn
+        self._resp = resp
+        self._closed = False
+        self._error = False
+
+    @property
+    def status(self):
+        return self._resp.status
+
+    @property
+    def headers(self):
+        return self._resp.headers
+
+    def isclosed(self):
+        return self._resp.isclosed()
+
+    def read(self, amt=None):
+        try:
+            return self._resp.read() if amt is None else self._resp.read(amt)
+        except Exception:
+            self._error = True
+            raise
+
+    def close(self, *, reusable=True):
+        if self._closed:
+            return
+        self._closed = True
+        can_reuse = (
+            reusable
+            and not self._error
+            and not self._resp.will_close
+            and self._resp.isclosed()
+            and self._conn.sock is not None
+        )
+        if can_reuse:
+            _close_quietly(self._resp)
+            self._pool._release(self._origin, self._conn)
+        else:
+            _close_quietly(self._resp)
+            _close_quietly(self._conn)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close(reusable=(exc_type is None))
+        return False
+
+
+class _KeepAliveHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+class _KeepAliveHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+class HTTPConnectionPool:
+    """Thread-safe bounded per-origin HTTP/HTTPS connection pool using only Python stdlib."""
+
+    def __init__(self, max_idle_per_origin=HTTP_POOL_MAX_IDLE, idle_ttl=HTTP_POOL_IDLE_TTL, ssl_context=None):
+        self.max_idle_per_origin = max(1, int(max_idle_per_origin))
+        self.idle_ttl = max(0.0, float(idle_ttl))
+        self._ssl_context = ssl_context if ssl_context is not None else ssl.create_default_context()
+        self._idle = {}  # (scheme, host, port) -> collections.deque[(conn, idle_since)]
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _parse_url(url):
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("unsupported URL scheme or missing host")
+        host = parsed.hostname.lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        return (scheme, host, port), target
+
+    def _new_conn(self, origin, timeout):
+        scheme, host, port = origin
+        if scheme == "https":
+            return _KeepAliveHTTPSConnection(host, port, timeout=timeout, context=self._ssl_context)
+        return _KeepAliveHTTPConnection(host, port, timeout=timeout)
+
+    def _checkout(self, origin, timeout):
+        now = time.monotonic()
+        to_close = []
+        conn = None
+        with self._lock:
+            dq = self._idle.get(origin)
+            if dq:
+                while dq and now - dq[0][1] >= self.idle_ttl:
+                    old_conn, _ = dq.popleft()
+                    to_close.append(old_conn)
+                while dq:
+                    cand, idle_since = dq.pop()
+                    if now - idle_since >= self.idle_ttl or cand.sock is None:
+                        to_close.append(cand)
+                        continue
+                    conn = cand
+                    break
+                if not dq:
+                    self._idle.pop(origin, None)
+        for c in to_close:
+            _close_quietly(c)
+        if conn is not None:
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                return conn, True
+            except OSError:
+                _close_quietly(conn)
+        return self._new_conn(origin, timeout), False
+
+    def _release(self, origin, conn):
+        if conn.sock is None:
+            _close_quietly(conn)
+            return
+        now = time.monotonic()
+        to_close = []
+        with self._lock:
+            dq = self._idle.get(origin)
+            if dq is None:
+                dq = collections.deque()
+                self._idle[origin] = dq
+            while dq and now - dq[0][1] >= self.idle_ttl:
+                old_conn, _ = dq.popleft()
+                to_close.append(old_conn)
+            dq.append((conn, now))
+            while len(dq) > self.max_idle_per_origin:
+                old_conn, _ = dq.popleft()
+                to_close.append(old_conn)
+        for c in to_close:
+            _close_quietly(c)
+
+    def request(self, url, *, method="GET", data=None, headers=None, timeout=120):
+        origin, target = self._parse_url(url)
+        req_headers = dict(headers) if headers else {}
+        replayable = data is None or isinstance(data, (bytes, bytearray, memoryview))
+        conn, reused = self._checkout(origin, timeout)
+        for attempt in range(2):
+            try:
+                conn.request(method, target, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                return _PooledResponse(self, origin, conn, resp)
+            except _STALE_SOCKET_ERRORS:
+                _close_quietly(conn)
+                if reused and replayable and attempt == 0:
+                    conn = self._new_conn(origin, timeout)
+                    reused = False
+                    continue
+                raise
+            except Exception:
+                _close_quietly(conn)
+                raise
+        raise AssertionError("unreachable")
+
+    def prune(self):
+        now = time.monotonic()
+        to_close = []
+        with self._lock:
+            empty_origins = []
+            for origin, dq in self._idle.items():
+                while dq and now - dq[0][1] >= self.idle_ttl:
+                    old_conn, _ = dq.popleft()
+                    to_close.append(old_conn)
+                if not dq:
+                    empty_origins.append(origin)
+            for origin in empty_origins:
+                del self._idle[origin]
+        for c in to_close:
+            _close_quietly(c)
+
+    def close_all(self):
+        to_close = []
+        with self._lock:
+            for dq in self._idle.values():
+                while dq:
+                    conn, _ = dq.popleft()
+                    to_close.append(conn)
+            self._idle.clear()
+        for c in to_close:
+            _close_quietly(c)
+
+    def idle_count(self, origin=None):
+        with self._lock:
+            if origin is not None:
+                return len(self._idle.get(origin, ()))
+            return sum(len(dq) for dq in self._idle.values())
+
+
+HTTP_POOL = HTTPConnectionPool()
+
+
+def _drain_and_close(resp):
+    """Drains up to CHUNK_SIZE bytes of a small error response so keep-alive connections can be reused safely."""
+    try:
+        resp.read(CHUNK_SIZE)
+    except (http.client.HTTPException, TimeoutError, OSError):
+        resp.close(reusable=False)
+    else:
+        resp.close(reusable=resp.isclosed())
+
+
 # ---- Drive ----
 
 def _drive(url, token, *, method="GET", data=None, headers=None, timeout=120):
-    req = urllib.request.Request(url, data=data, method=method, headers={"Authorization": "Bearer " + token, **(headers or {})})
+    req_headers = {"Authorization": "Bearer " + token, **(headers or {})}
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        e.read()
-        if e.code == 401:
+        resp = HTTP_POOL.request(url, method=method, data=data, headers=req_headers, timeout=timeout)
+    except (http.client.HTTPException, TimeoutError, OSError, ValueError):
+        raise JobError("drive_unreachable")
+    if not (200 <= resp.status < 300):
+        code = resp.status
+        _drain_and_close(resp)
+        if code == 401:
             raise JobError("drive_auth")
-        if e.code == 403:
+        if code == 403:
             raise JobError("drive_forbidden")  # no permission (for example, no edit access to the file)
-        if e.code == 404:
+        if code == 404:
             raise JobError("drive_not_found")  # Drive hides files without access behind a 404
         raise JobError("drive_error")
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise JobError("drive_unreachable")
+    return resp
 
 
 def _file_md5(path):
@@ -1597,18 +1843,22 @@ def _identify_upstream(token, h):
     if not TOKENINFO_SEM.acquire(timeout=TOKENINFO_WAIT):
         raise AuthError(503, retry_after=5)
     try:
-        req = urllib.request.Request(
+        resp = HTTP_POOL.request(
             TOKENINFO,
-            data=urlencode({"access_token": token}).encode(),
             method="POST",
+            data=urlencode({"access_token": token}).encode(),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=10,
         )
-        with urllib.request.urlopen(req, timeout=10) as r:
+        if not (200 <= resp.status < 300):
+            _drain_and_close(resp)
+            _neg_cache_put(h, time.time())
+            raise AuthError(401)
+        with resp as r:
             info = json.loads(r.read())
-    except urllib.error.HTTPError:
-        _neg_cache_put(h, time.time())
-        raise AuthError(401)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except AuthError:
+        raise
+    except (http.client.HTTPException, TimeoutError, OSError, ValueError):
         raise AuthError(503)
     finally:
         TOKENINFO_SEM.release()
@@ -1924,6 +2174,7 @@ def prune_jobs():
         _ttl_cache_prune_locked(IDENT_CACHE, now)
         _ttl_cache_prune_locked(IDENT_NEG_CACHE, now)
     IP_LIMITER.prune()
+    HTTP_POOL.prune()
 
 
 def _queued_positions_locked(lane=None):
@@ -2349,6 +2600,7 @@ def main():
         pass
     finally:
         srv.server_close()
+        HTTP_POOL.close_all()
 
 
 if __name__ == "__main__":
