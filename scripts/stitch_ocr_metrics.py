@@ -7,11 +7,11 @@ import argparse
 import datetime as dt
 import json
 import os
-from collections.abc import Iterable
-from pathlib import Path
 import re
 import subprocess
 import sys
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 DATA_SOURCE = "drive-ocr-addon.service-metrics"
@@ -22,7 +22,7 @@ _MODES = {"ocr", "copy", "skip"}
 
 
 def utc_now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def _date(value: Any) -> str | None:
@@ -33,8 +33,8 @@ def _date(value: Any) -> str | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc).date().isoformat()
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC).date().isoformat()
 
 
 def _empty_bucket() -> dict[str, Any]:
@@ -127,7 +127,7 @@ def expire_context(state: Any, today: dt.date) -> dict[str, Any]:
 
 
 def build_payload(buckets: dict[str, dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
-    expiry = now.astimezone(dt.timezone.utc) + dt.timedelta(days=WINDOW_DAYS)
+    expiry = now.astimezone(dt.UTC) + dt.timedelta(days=WINDOW_DAYS)
     return {"dataSource": DATA_SOURCE,
             "description": "Daily aggregate counts and numeric totals from Drive OCR service journals. Contains no raw journal events or identifiers.",
             "data": {"aggregation": "daily", "windowDays": WINDOW_DAYS, "daily": buckets},
