@@ -2131,35 +2131,6 @@ function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, a
   return results;
 }
 
-/** Fetches Drive v3 metadata for unselected recovery entries in up to two parallel UrlFetchApp.fetchAll waves. */
-function fetchRecoveryItemsBatch_(entries, token) {
-  var list = entries || [];
-  var results = new Array(list.length);
-  if (!list.length) return results;
-
-  var wave1Items = [];
-  for (var i = 0; i < list.length; i++) {
-    var entry = list[i];
-    if (!entry || !entry.id) {
-      results[i] = { status: 'denied', code: 404 };
-    } else {
-      wave1Items.push({ idx: i, entry: entry });
-    }
-  }
-  if (!wave1Items.length) return results;
-
-  var authToken = token || ScriptApp.getOAuthToken();
-  var batchEntries = wave1Items.map(function (item, pos) {
-    return {
-      key: 'rec:' + pos,
-      host: 'drive',
-      request: buildDriveRecoveryReq_(item.entry.id, authToken)
-    };
-  });
-  var batchRes = executeRequestBatch_(batchEntries, { forceFetchAll: true });
-  var wave1ResultsByPos = wave1Items.map(function (_, pos) { return batchRes['rec:' + pos]; });
-  return finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, authToken);
-}
 /**
  * Shared coordinator for pending permission queues across onDriveItemsSelected, onOcrContinue, and onHomepage.
  * Starts any queued PDFs that now have file access (including unselected recovery entries verified via Drive v3),

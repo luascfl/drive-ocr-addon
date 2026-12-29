@@ -5646,25 +5646,35 @@ test('Batched recovery handles mixed queue, 401 short-circuit before Wave 2, 403
   assert.deepEqual(JSON.parse(hThrow.propsStore.OCR_PENDING).ids, ['err_1', 'err_2']);
   assert.ok(allParagraphTexts(errCards[0]).some((t) => t.includes('DNS timeout')));
 
-  // 4. fetchRecoveryItemsBatch_ handles null entries and preserves isOurResult checks on resolved shortcuts
-  const hWrap = createHarness({
+  // 4. reconcilePendingQueue_ preserves isOurResult on resolved recovery shortcuts across two fetchAll waves
+  const ourShortcutEntries = [
+    { id: 'our_sc', title: 'OurSc.pdf', source: 'recovery' },
+  ];
+  const hOurShortcut = createHarness({
+    initialProps: {
+      OCR_PENDING: JSON.stringify({
+        ids: ['our_sc'],
+        entries: ourShortcutEntries,
+        action: 'revert',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    },
     driveFiles: {
       our_sc: { id: 'our_sc', name: 'OurSc.pdf', mimeType: 'application/vnd.google-apps.shortcut', shortcutDetails: { targetId: 'our_tgt', targetMimeType: 'application/pdf' } },
       our_tgt: { id: 'our_tgt', name: 'OurTarget.pdf', mimeType: 'application/pdf', md5Checksum: 'abc123', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'abc123' } },
     },
   });
-  const nullLookup = hWrap.ctx.fetchRecoveryItemsBatch_([null], 'tok')[0];
-  assert.equal(nullLookup.status, 'denied');
-  assert.equal(nullLookup.code, 404);
-  assert.equal(hWrap.stats.fetchAllCalls, 0);
-
-  const scLookup = hWrap.ctx.fetchRecoveryItemsBatch_([{ id: 'our_sc', title: 'OurSc.pdf' }], 'tok')[0];
-  assert.equal(scLookup.status, 'ok');
-  assert.equal(scLookup.item.id, 'our_tgt');
-  assert.equal(scLookup.item.title, 'OurTarget.pdf');
-  assert.equal(scLookup.isOurResult, true);
-  assert.equal(hWrap.stats.fetchAllCalls, 2);
-  assert.equal(hWrap.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
+  const ourShortcutRes = hOurShortcut.ctx.reconcilePendingQueue_([], { recoveryOnly: true });
+  assert.equal(ourShortcutRes.prefetchedOurResults.our_sc, true);
+  assert.equal(ourShortcutRes.prefetchedOurResults.our_tgt, true);
+  assert.equal(ourShortcutRes.counts.started, 1);
+  assert.equal(ourShortcutRes.newJobs.length, 1);
+  assert.equal(ourShortcutRes.newJobs[0].fileId, 'our_tgt');
+  assert.equal(ourShortcutRes.newJobs[0].title, 'OurTarget.pdf');
+  assert.equal(hOurShortcut.stats.fetchAllCalls, 2);
+  assert.deepEqual(hOurShortcut.stats.fetchAllBatchSizes, [1, 1]);
+  assert.equal(hOurShortcut.stats.fetchCalls.filter((c) => c.url.includes('/drive/v3/files/')).length, 0);
 });
 
 test('Shortcut resolution HTTP 401 renders re-authorization card across selection, refresh, and language-change entry points in en and pt-BR', () => {
