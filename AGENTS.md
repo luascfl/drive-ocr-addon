@@ -8,7 +8,7 @@ Instructions and guidelines for contributors and coding agents working in `drive
 - `web/`: In-browser searchable-PDF module (`searchable-pdf.mjs`) and Bun test suite (`searchable-pdf.test.mjs`).
 - `deploy/`: Server provisioning (`setup.sh`), self-host setup wizard and helpers (`init-self-host.sh`, `dotenv-helpers.sh`), release update (`update.sh`), Apps Script push (`push-addon.sh`), and offline deploy contract tests (`test_update.sh`, `test_push_addon.sh`, `test_setup_wizard.sh`).
 - `addon/`: Google Workspace Apps Script source (`Code.gs`), manifest (`appsscript.json`), and offline Node unit test suite (`test_addon.js`).
-- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), accuracy tooling (`accuracy.py`, `test_accuracy.py`), and docs accessibility tests (`test_docs_a11y.py`).
+- `scripts/`: Local OCR pipeline, synthetic sample generators, version bumping (`bump_version.py`, `test_bump_version.py`), accuracy tooling (`accuracy.py`, `test_accuracy.py`), docs accessibility tests (`test_docs_a11y.py`), and Stitch metrics aggregation (`stitch_ocr_metrics.py`, `test_stitch_ocr_metrics.py`).
 
 ## Architecture constraints
 
@@ -136,7 +136,7 @@ node addon/test_addon.js
 
 ### 5. Python script tests (`script-tests`)
 
-Run the accuracy and docs accessibility script test suites with the same fail-on-skip guard used in CI:
+Run the accuracy, docs accessibility, and Stitch metrics script test suites with the same fail-on-skip guard used in CI:
 
 ```bash
 python3 - <<'PY'
@@ -145,7 +145,13 @@ import unittest
 
 program = unittest.main(
     module=None,
-    argv=["unittest", "scripts.test_accuracy", "scripts.test_docs_a11y", "-v"],
+    argv=[
+        "unittest",
+        "scripts.test_accuracy",
+        "scripts.test_docs_a11y",
+        "scripts.test_stitch_ocr_metrics",
+        "-v",
+    ],
     exit=False,
 )
 result = program.result
@@ -157,7 +163,7 @@ PY
 For quick local runs without the fail-on-skip wrapper:
 
 ```bash
-python3 -m unittest scripts.test_accuracy scripts.test_docs_a11y -v
+python3 -m unittest scripts.test_accuracy scripts.test_docs_a11y scripts.test_stitch_ocr_metrics -v
 ```
 
 ### 6. Version bump tests (`syntax-checks`)

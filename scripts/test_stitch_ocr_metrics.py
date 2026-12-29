@@ -1,11 +1,13 @@
+import contextlib
 import datetime as dt
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-import stitch_ocr_metrics as metrics
+from scripts import stitch_ocr_metrics as metrics
 
 
 class JournalAggregationTests(unittest.TestCase):
@@ -49,9 +51,12 @@ class JournalAggregationTests(unittest.TestCase):
     def test_preview_does_not_write_state(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "not-created" / "state.json"
-            result = metrics.main(["--state-file", str(path)])
+            stdout = io.StringIO()
+            with patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(stdout):
+                result = metrics.main(["--state-file", str(path)])
             self.assertEqual(result, 0)
             self.assertFalse(path.exists())
+            self.assertEqual(json.loads(stdout.getvalue())["dataSource"], metrics.DATA_SOURCE)
 
     def test_stitch_dry_run_precedes_live_send(self):
         runner = Mock(side_effect=[Mock(stdout="dry"), Mock(stdout='{"id":"new-context"}')])
