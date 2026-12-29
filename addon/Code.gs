@@ -4,8 +4,8 @@
  * One button does everything: "Start OCR" straightens sideways pages, splits double-page scans down the middle,
  * runs OCR and REPLACES the file with the searchable version. If the add-on has no access to the file yet, the same
  * button opens Drive's permission dialog and starts the OCR as soon as the user allows it. After an OCR, "Revert OCR"
- * takes the place of "Start OCR" and restores the original content. "Flatten and re-OCR" writes a separate
- * "<name> (flatten).pdf" so an existing OCR can be compared with ours.
+ * takes the place of "Start OCR" and restores the original content. "Create searchable copy" writes a separate
+ * "<name> (searchable).pdf" so an existing OCR can be compared with ours or a cropped PDF can be recovered.
  *
  * How it works: the card callback never carries the PDF (card callbacks stop at 30 s). It sends the file id to the OCR
  * server and returns at once. The credential is the user's own access token (scope drive.file) in the Authorization
@@ -3426,6 +3426,7 @@ function cacheTerminalJob_(job, st) {
   if (st.upgraded) job.upgraded = st.upgraded;
   if (st.run_s !== undefined) job.run_s = st.run_s;
   if (st.result_id) job.result_id = st.result_id;
+  if (st.result_name) job.result_name = st.result_name;
   job.finishedAt = Date.now();
 }
 
@@ -3474,10 +3475,12 @@ function formatRecentJobHtml_(job) {
     var meta = [];
     if (job.pages) meta.push(plural_(job.pages, 'meta_page_one', 'meta_page_other'));
     if (job.run_s !== undefined) meta.push(formatDuration_(job.run_s));
-    if (action === 'replace') {
+    if (action === 'replace' || action === 'flatten') {
       if (job.rotated) meta.push(t_('meta_rotated', { deg: job.rotated }));
       if (job.split) meta.push(plural_(job.split, 'meta_split_one', 'meta_split_other'));
-      if (job.upgraded) meta.push(plural_(job.upgraded, 'meta_improved_one', 'meta_improved_other'));
+    }
+    if (action === 'replace' && job.upgraded) {
+      meta.push(plural_(job.upgraded, 'meta_improved_one', 'meta_improved_other'));
     }
     lines.push(escapeHtml_(doneLabel) + timeSuffix);
     if (meta.length) lines.push(escapeHtml_(meta.join(', ')));
@@ -3553,7 +3556,7 @@ function buildStatusCard_(notice, opts) {
         recentSection.addWidget(CardService.newTextParagraph().setText(formatRecentJobHtml_(j)));
         if (j.status === 'error') {
           if (j.error === 'created_elsewhere' && j.result_id) {
-            recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.title) }))
+            recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.result_name || j.title) }))
               .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + encodeURIComponent(j.result_id) + '/view')));
           }
           var targetAction = recoveryActionForError_(j);
@@ -3562,7 +3565,7 @@ function buildStatusCard_(notice, opts) {
             if (recoverBtn) recentSection.addWidget(recoverBtn);
           }
         } else if (j.result_id && j.status === 'done') {
-          recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.title) }))
+          recentSection.addWidget(CardService.newTextButton().setText(t_('btn_open_file', { title: formatButtonFileName_(j.result_name || j.title) }))
             .setOpenLink(CardService.newOpenLink().setUrl('https://drive.google.com/file/d/' + j.result_id + '/view')));
         } else if (j.status === 'expired' && j.fileId) {
           var expTitle = String(j.title || 'PDF');
