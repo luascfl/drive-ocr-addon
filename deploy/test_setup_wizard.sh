@@ -710,6 +710,106 @@ HELPER_ENV="$TMP/helper_edge_cases.env"
       exit 1
     fi
   done
+
+  # trim_whitespace edge cases
+  [ "$(trim_whitespace "   ocr.example.com  ")" = "ocr.example.com" ]
+  [ "$(trim_whitespace $' \t  hello world \t\r ')" = "hello world" ]
+  [ -z "$(trim_whitespace $' \t\r ')" ]
+  [ -z "$(trim_whitespace "")" ]
+
+  # resolve_env_or_required_file edge cases
+  HELPER_HOME="$TMP/helper_home"
+  mkdir -p "$HELPER_HOME/cache"
+  printf '  203.0.113.77 \n\t' > "$HELPER_HOME/cache/ocr_micro_ip"
+  printf '  10.0.0.5 \n' > "$HELPER_HOME/cache/ocr_ssh_host"
+  printf '  bastion.internal \n' > "$HELPER_HOME/cache/ocr_ssh_jump"
+  : > "$HELPER_HOME/cache/empty_override"
+
+  HOME="$HELPER_HOME"
+  TILDE='~'
+  RES_VAL=""
+  RES_FILE="stale"
+  resolve_env_or_required_file RES_VAL "198.51.100.1" "${TILDE}/cache/ocr_micro_ip" "IP" RES_FILE
+  [ "$RES_VAL" = "198.51.100.1" ]
+  [ -z "$RES_FILE" ]
+
+  resolve_env_or_required_file RES_VAL "" "${TILDE}/cache/ocr_micro_ip" "IP" RES_FILE
+  [ "$RES_VAL" = "203.0.113.77" ]
+  [ "$RES_FILE" = "$HELPER_HOME/cache/ocr_micro_ip" ]
+
+  resolve_env_or_required_file RES_VAL "" "" "host" RES_FILE
+  [ -z "$RES_VAL" ]
+  [ -z "$RES_FILE" ]
+
+  MISSING_ERR=""
+  RC=0
+  MISSING_ERR="$(resolve_env_or_required_file RES_VAL "" "${TILDE}/cache/no_such_host" "host" 2>&1)" || RC=$?
+  [ "$RC" -eq 2 ]
+  [ "$MISSING_ERR" = "missing host file: $HELPER_HOME/cache/no_such_host" ]
+
+  # resolve_env_or_optional_file edge cases
+  OPT_VAL=""
+  resolve_env_or_optional_file OPT_VAL "env.internal" "${TILDE}/cache/ocr_ssh_host" "$HELPER_HOME/cache/ocr_ssh_jump" "fallback-ip"
+  [ "$OPT_VAL" = "env.internal" ]
+
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/ocr_ssh_host" "" "fallback-ip"
+  [ "$OPT_VAL" = "10.0.0.5" ]
+
+  resolve_env_or_optional_file OPT_VAL "" "" "$HELPER_HOME/cache/ocr_ssh_jump" ""
+  [ "$OPT_VAL" = "bastion.internal" ]
+
+  # Missing explicit file must not fall back to sibling fallback file; falls back to default
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/missing_ssh_host" "$HELPER_HOME/cache/ocr_ssh_host" "203.0.113.77"
+  [ "$OPT_VAL" = "203.0.113.77" ]
+
+  resolve_env_or_optional_file OPT_VAL "" "" "$HELPER_HOME/cache/missing_jump" ""
+  [ -z "$OPT_VAL" ]
+
+  # Existing empty file yields empty string rather than default
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/empty_override" "" "203.0.113.77"
+  [ -z "$OPT_VAL" ]
+)
+
+# 13. Direct assertions for i18n_parse_lang_opt in deploy/i18n.sh
+(
+  # shellcheck source=deploy/i18n.sh
+  . "$MINI/deploy/i18n.sh"
+  i18n_init "en"
+
+  PARSED_LANG=""
+  PARSED_SHIFT=0
+  i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --lang pt-BR --dry-run
+  [ "$PARSED_LANG" = "pt-BR" ]
+  [ "$PARSED_SHIFT" -eq 2 ]
+
+  PARSED_LANG=""
+  PARSED_SHIFT=0
+  i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --lang=en --dry-run
+  [ "$PARSED_LANG" = "en" ]
+  [ "$PARSED_SHIFT" -eq 1 ]
+
+  PARSED_SHIFT=99
+  RC=0
+  i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --dry-run || RC=$?
+  [ "$RC" -eq 1 ]
+  [ "$PARSED_SHIFT" -eq 0 ]
+
+  ERR_MSG=""
+  RC=0
+  ERR_MSG="$(i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --lang 2>&1)" || RC=$?
+  [ "$RC" -eq 2 ]
+  [ "$ERR_MSG" = "--lang requires a value (en or pt-BR)" ]
+
+  RC=0
+  ERR_MSG="$(i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --lang "" 2>&1)" || RC=$?
+  [ "$RC" -eq 2 ]
+  [ "$ERR_MSG" = "--lang requires a value (en or pt-BR)" ]
+
+  i18n_init "pt-BR"
+  RC=0
+  ERR_MSG="$(i18n_parse_lang_opt PARSED_LANG PARSED_SHIFT --lang= 2>&1)" || RC=$?
+  [ "$RC" -eq 2 ]
+  [ "$ERR_MSG" = "--lang exige um valor (en ou pt-BR)" ]
 )
 
 printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, idempotent re-run, en/pt-BR i18n, and dotenv-helpers passed\n'

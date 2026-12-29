@@ -50,17 +50,11 @@ while [ "$#" -gt 0 ]; do
     --skip-server) SKIP_SERVER=1 ;;
     --skip-addon) SKIP_ADDON=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --lang)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
-        exit 2
-      fi
-      CLI_LANG="$2"
-      shift
-      ;;
-    --lang=*)
-      CLI_LANG="${1#--lang=}"
-      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+    --lang|--lang=*)
+      LANG_SHIFT=0
+      i18n_parse_lang_opt CLI_LANG LANG_SHIFT "$@" || exit $?
+      shift "$LANG_SHIFT"
+      continue
       ;;
     --extract-aud)
       [ "$#" -ge 2 ] || { printf '%s\n' "$(i18n_msg init_err_extract_aud_missing)" >&2; exit 2; }
