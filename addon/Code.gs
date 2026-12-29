@@ -245,6 +245,7 @@ var I18N = {
     row_revert_in_progress: 'Revert in progress',
     row_ocr_in_progress: 'OCR in progress',
     row_needs_permission: 'Needs permission',
+    row_read_only: 'Read-only (copy only)',
     row_revertible: 'OCR done, can be reverted',
     row_ready: 'Ready',
     row_ocr_done: 'OCR done',
@@ -259,6 +260,8 @@ var I18N = {
     selection_truncated: 'Only the first {max} of {total} selected files are shown and processed.',
     summary_ready_one: '{n} PDF ready',
     summary_ready_other: '{n} PDFs ready',
+    summary_read_only_one: '{n} read-only',
+    summary_read_only_other: '{n} read-only',
     summary_needs_flatten_one: '{n} needs a searchable copy',
     summary_needs_flatten_other: '{n} need a searchable copy',
     summary_need_access_one: '{n} needs access',
@@ -519,6 +522,7 @@ var I18N = {
     row_revert_in_progress: 'Revers\u00e3o em andamento',
     row_ocr_in_progress: 'OCR em andamento',
     row_needs_permission: 'Precisa de permiss\u00e3o',
+    row_read_only: 'Somente leitura (apenas c\u00f3pia)',
     row_revertible: 'OCR conclu\u00eddo, pode ser revertido',
     row_ready: 'Pronto',
     row_ocr_done: 'OCR conclu\u00eddo',
@@ -533,6 +537,8 @@ var I18N = {
     selection_truncated: 'Apenas os primeiros {max} de {total} arquivos selecionados s\u00e3o exibidos e processados.',
     summary_ready_one: '{n} PDF pronto',
     summary_ready_other: '{n} PDFs prontos',
+    summary_read_only_one: '{n} somente leitura',
+    summary_read_only_other: '{n} somente leitura',
     summary_needs_flatten_one: '{n} precisa de c\u00f3pia pesquis\u00e1vel',
     summary_needs_flatten_other: '{n} precisam de c\u00f3pia pesquis\u00e1vel',
     summary_need_access_one: '{n} precisa de acesso',
@@ -804,7 +810,7 @@ function buildDriveShortcutReq_(fileId, token) {
 function buildDriveTargetReq_(targetId, token) {
   return {
     url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(targetId) +
-      '?fields=id,name,mimeType,md5Checksum,appProperties&supportsAllDrives=true',
+      '?fields=id,name,mimeType,md5Checksum,appProperties,capabilities(canEdit)&supportsAllDrives=true',
     method: 'get',
     headers: { Authorization: 'Bearer ' + token },
     muteHttpExceptions: true
@@ -814,7 +820,7 @@ function buildDriveTargetReq_(targetId, token) {
 function buildDriveOurResultReq_(fileId, token) {
   return {
     url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
-      '?fields=md5Checksum,appProperties&supportsAllDrives=true',
+      '?fields=md5Checksum,appProperties,capabilities(canEdit)&supportsAllDrives=true',
     method: 'get',
     headers: { Authorization: 'Bearer ' + token },
     muteHttpExceptions: true
@@ -824,7 +830,7 @@ function buildDriveOurResultReq_(fileId, token) {
 function buildDriveRecoveryReq_(fileId, token) {
   return {
     url: 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) +
-      '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails&supportsAllDrives=true',
+      '?fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails,capabilities(canEdit)&supportsAllDrives=true',
     method: 'get',
     headers: { Authorization: 'Bearer ' + token },
     muteHttpExceptions: true
@@ -850,13 +856,31 @@ function buildHealthReq_() {
   };
 }
 
-function parseOurResultResponse_(res) {
+function parseDriveMetaResponse_(res) {
+  var out = { isOurResult: false, canEdit: undefined };
   try {
     if (res && res.getResponseCode() === 200) {
-      return isOurResultMeta_(JSON.parse(res.getContentText()));
+      var meta = JSON.parse(res.getContentText());
+      out.isOurResult = isOurResultMeta_(meta);
+      if (meta && meta.capabilities && typeof meta.capabilities.canEdit === 'boolean') {
+        out.canEdit = meta.capabilities.canEdit;
+      }
     }
   } catch (err) { /* ignore malformed metadata */ }
-  return false;
+  return out;
+}
+
+function parseOurResultResponse_(res) {
+  return parseDriveMetaResponse_(res).isOurResult;
+}
+
+function withCanEdit_(it, canEdit) {
+  if (!it || typeof canEdit !== 'boolean') return it;
+  if (it.capabilities && typeof it.capabilities.canEdit === 'boolean') return it;
+  var copy = {};
+  Object.keys(it).forEach(function (k) { copy[k] = it[k]; });
+  copy.capabilities = { canEdit: canEdit };
+  return copy;
 }
 
 /**
@@ -1651,8 +1675,8 @@ function isOurResultMeta_(meta) {
   return !!(p.ocrPrevRev && p.ocrMd5 && p.ocrMd5 === meta.md5Checksum);
 }
 
-/** Fetches md5Checksum and appProperties for permitted PDFs in one parallel wave via Drive v3 REST API. */
-function fetchOurResults_(ids, token) {
+/** Fetches md5Checksum, appProperties, and capabilities(canEdit) for permitted PDFs in one parallel wave via Drive v3 REST API. */
+function fetchOurResults_(ids, token, canEditOut) {
   var out = {};
   if (!ids || !ids.length) return out;
   var authToken = token || ScriptApp.getOAuthToken();
@@ -1666,7 +1690,11 @@ function fetchOurResults_(ids, token) {
   var batchRes = executeRequestBatch_(entries, { forceFetchAll: true });
   for (var i = 0; i < ids.length; i++) {
     var entryRes = batchRes['our:' + i];
-    out[ids[i]] = (entryRes && !entryRes.error) ? parseOurResultResponse_(entryRes.response) : false;
+    var parsed = (entryRes && !entryRes.error) ? parseDriveMetaResponse_(entryRes.response) : { isOurResult: false, canEdit: undefined };
+    out[ids[i]] = parsed.isOurResult;
+    if (canEditOut && typeof parsed.canEdit === 'boolean') {
+      canEditOut[ids[i]] = parsed.canEdit;
+    }
   }
   return out;
 }
@@ -1709,7 +1737,7 @@ function resolveOurResults_(items, activeFiles, options) {
     }
   });
   if (missingIds.length) {
-    var fetched = fetchOurResults_(missingIds, opts.token);
+    var fetched = fetchOurResults_(missingIds, opts.token, opts.canEditById);
     Object.keys(fetched).forEach(function (id) {
       ourResults[id] = fetched[id];
     });
@@ -1839,10 +1867,11 @@ function collectShortcutIndexes_(input) {
   return shortcutIndexes;
 }
 
-function finalizeResolvedSelection_(input, resolvedByIndex, prefetchedOurResults) {
+function finalizeResolvedSelection_(input, resolvedByIndex, prefetchedOurResults, prefetchedCanEdit) {
   var out = {
     items: [],
     prefetchedOurResults: prefetchedOurResults || {},
+    prefetchedCanEdit: prefetchedCanEdit || {},
     aliasMap: {},
     authFailed: false
   };
@@ -1856,6 +1885,9 @@ function finalizeResolvedSelection_(input, resolvedByIndex, prefetchedOurResults
       var existingItem = out.items[existingIdx];
       if (candidate.addonHasFileScopePermission === true && existingItem.addonHasFileScopePermission !== true) {
         out.items[existingIdx] = candidate;
+      } else if (candidate.capabilities && typeof candidate.capabilities.canEdit === 'boolean' &&
+                 !(existingItem.capabilities && typeof existingItem.capabilities.canEdit === 'boolean')) {
+        out.items[existingIdx] = withCanEdit_(existingItem, candidate.capabilities.canEdit);
       }
       if (candidate._shortcutId) {
         out.aliasMap[candidate._shortcutId] = out.items[existingIdx];
@@ -1951,13 +1983,17 @@ function finishResolveSelectedItems_(input, shortcutIndexes, wave1ResByPos, toke
       if (code2 === 200) {
         var meta2 = parseJsonSafe_(res2.getContentText());
         if (meta2.mimeType === PDF) {
-          resolvedByIndex[lookup.idx] = {
+          var resolvedTarget = {
             id: lookup.targetId,
             title: String(meta2.name || titleFallback).slice(0, MAX_TITLE_LEN),
             mimeType: PDF,
             addonHasFileScopePermission: true,
             _shortcutId: lookup.srcItem.id
           };
+          if (meta2.capabilities && typeof meta2.capabilities.canEdit === 'boolean') {
+            resolvedTarget.capabilities = { canEdit: meta2.capabilities.canEdit };
+          }
+          resolvedByIndex[lookup.idx] = resolvedTarget;
           prefetchedOurResults[lookup.targetId] = isOurResultMeta_(meta2);
         } else {
           resolvedByIndex[lookup.idx] = {
@@ -2049,14 +2085,18 @@ function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, a
           });
         } else {
           var title1 = String(f1.name || item1.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
+          var recItem1 = {
+            id: item1.entry.id,
+            title: title1,
+            mimeType: f1.mimeType || '',
+            addonHasFileScopePermission: true
+          };
+          if (f1.capabilities && typeof f1.capabilities.canEdit === 'boolean') {
+            recItem1.capabilities = { canEdit: f1.capabilities.canEdit };
+          }
           results[item1.idx] = {
             status: 'ok',
-            item: {
-              id: item1.entry.id,
-              title: title1,
-              mimeType: f1.mimeType || '',
-              addonHasFileScopePermission: true
-            },
+            item: recItem1,
             isOurResult: isOurResultMeta_(f1)
           };
         }
@@ -2106,14 +2146,18 @@ function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, a
       if (code2 === 200) {
         var f2 = parseJsonSafe_(res2.getContentText());
         var title2 = String(f2.name || lookup2.entry.title || 'PDF').slice(0, MAX_TITLE_LEN);
+        var recItem2 = {
+          id: lookup2.targetId,
+          title: title2,
+          mimeType: f2.mimeType || '',
+          addonHasFileScopePermission: true
+        };
+        if (f2.capabilities && typeof f2.capabilities.canEdit === 'boolean') {
+          recItem2.capabilities = { canEdit: f2.capabilities.canEdit };
+        }
         results[lookup2.idx] = {
           status: 'ok',
-          item: {
-            id: lookup2.targetId,
-            title: title2,
-            mimeType: f2.mimeType || '',
-            addonHasFileScopePermission: true
-          },
+          item: recItem2,
           isOurResult: isOurResultMeta_(f2)
         };
       } else if (code2 === 401) {
@@ -2261,9 +2305,14 @@ function reconcilePendingQueue_(allItems, options) {
       });
     }
     var combinedRes = executeRequestBatch_(combinedBatch, { forceFetchAll: true });
+    resolved.prefetchedCanEdit = resolved.prefetchedCanEdit || {};
     for (var po = 0; po < permittedIds.length; po++) {
       var ourRes = combinedRes['our:' + po];
-      ourResults[permittedIds[po]] = (ourRes && !ourRes.error) ? parseOurResultResponse_(ourRes.response) : false;
+      var parsedOur = (ourRes && !ourRes.error) ? parseDriveMetaResponse_(ourRes.response) : { isOurResult: false, canEdit: undefined };
+      ourResults[permittedIds[po]] = parsedOur.isOurResult;
+      if (typeof parsedOur.canEdit === 'boolean') {
+        resolved.prefetchedCanEdit[permittedIds[po]] = parsedOur.canEdit;
+      }
     }
     if (recoveryWave1Items.length) {
       var recWave1ByPos = recoveryWave1Items.map(function (_, pos) { return combinedRes['rec:' + pos]; });
@@ -2319,7 +2368,10 @@ function reconcilePendingQueue_(allItems, options) {
       return;
     }
 
-    var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), pending.action, it ? activeFiles[it.id] : null);
+    var itemForClassify = (it && resolved.prefetchedCanEdit && Object.prototype.hasOwnProperty.call(resolved.prefetchedCanEdit, it.id))
+      ? withCanEdit_(it, resolved.prefetchedCanEdit[it.id])
+      : it;
+    var decision = actionEligibility_(classifyItem_(itemForClassify, activeFiles, null, ourResults), pending.action, itemForClassify ? activeFiles[itemForClassify.id] : null);
     if (decision === 'run') {
       var eligibleEntry = (it && it.id && it.id !== entry.id)
         ? {
@@ -2411,12 +2463,15 @@ function classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable)
   var entry = activeFiles && activeFiles[it.id];
   var blockingAction = entry ? (typeof entry === 'object' ? blockingActionFor_(entry) : 'replace') : null;
   if (blockingAction) {
-    if (syncUnreachable && blockingAction === 'replace' && it.addonHasFileScopePermission === true && (ourResults ? !!ourResults[it.id] : isOurResult_(it.id))) {
+    if (syncUnreachable && blockingAction === 'replace' && it.addonHasFileScopePermission === true &&
+        !(it.capabilities && it.capabilities.canEdit === false) &&
+        (ourResults ? !!ourResults[it.id] : isOurResult_(it.id))) {
       return 'revertible';
     }
     return 'active';
   }
   if (it.addonHasFileScopePermission !== true) return 'need_access';
+  if (it.capabilities && it.capabilities.canEdit === false) return 'read_only';
   var isRevertible = ourResults ? !!ourResults[it.id] : isOurResult_(it.id);
   if (isRevertible) return 'revertible';
   return 'ready';
@@ -2435,7 +2490,7 @@ function actionEligibility_(state, action, activeEntry) {
   }
   if (action === 'flatten') {
     if (activeEntry && activeEntry.flatten) return 'skip';
-    if (state === 'ready' || state === 'revertible') return 'run';
+    if (state === 'ready' || state === 'revertible' || state === 'read_only') return 'run';
     if (state === 'need_access') return 'need_access';
     return 'skip';
   }
@@ -2739,9 +2794,15 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var initialActiveFiles = activeFileActions_(syncPrep ? syncPrep.jobs : jobs);
 
   var ourResults = {};
+  var canEditById = {};
   if (resolved && resolved.prefetchedOurResults) {
     Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
       ourResults[id] = resolved.prefetchedOurResults[id];
+    });
+  }
+  if (resolved && resolved.prefetchedCanEdit) {
+    Object.keys(resolved.prefetchedCanEdit).forEach(function (id) {
+      canEditById[id] = resolved.prefetchedCanEdit[id];
     });
   }
   if (prefetchedOurResults) {
@@ -2822,7 +2883,11 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
 
   for (var mo = 0; mo < missingIds.length; mo++) {
     var ourEntryRes = wave1Results['our:' + mo];
-    ourResults[missingIds[mo]] = (ourEntryRes && !ourEntryRes.error) ? parseOurResultResponse_(ourEntryRes.response) : false;
+    var parsedMeta = (ourEntryRes && !ourEntryRes.error) ? parseDriveMetaResponse_(ourEntryRes.response) : { isOurResult: false, canEdit: undefined };
+    ourResults[missingIds[mo]] = parsedMeta.isOurResult;
+    if (typeof parsedMeta.canEdit === 'boolean') {
+      canEditById[missingIds[mo]] = parsedMeta.canEdit;
+    }
   }
 
   if (syncPrep) {
@@ -2848,13 +2913,17 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
     prefetched: [ourResults],
     startedIds: startedIds,
     syncUnreachable: syncUnreachable,
-    token: token
+    token: token,
+    canEditById: canEditById
   });
 
-  var readyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, lookupErrorCount = 0;
+  var readyCount = 0, readOnlyCount = 0, needsFlattenCount = 0, needAccessCount = 0, revertibleCount = 0, startedCount = 0, skippedCount = 0, lookupErrorCount = 0;
   var toStart = 0, toRevert = 0, toFlatten = 0;
   var runnableStart = 0, runnableFlatten = 0;
-  var rows = items.map(function (it) {
+  var rows = items.map(function (rawIt) {
+    var it = (rawIt && Object.prototype.hasOwnProperty.call(canEditById, rawIt.id))
+      ? withCanEdit_(rawIt, canEditById[rawIt.id])
+      : rawIt;
     var state = classifyItem_(it, activeFiles, startedIds, ourResults, syncUnreachable);
     var activeEntry = (state === 'not_pdf' || state === 'lookup_error') ? null : activeFiles[it.id];
     var note;
@@ -2883,6 +2952,9 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
         if (state === 'need_access') {
           note = t_('row_needs_permission');
           needAccessCount++;
+        } else if (state === 'read_only') {
+          note = t_('row_read_only');
+          readOnlyCount++;
         } else if (state === 'revertible') {
           note = t_('row_revertible');
           revertibleCount++;
@@ -2966,6 +3038,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   var summaryParts = [];
   if (readyCount) summaryParts.push(plural_(readyCount, 'summary_ready_one', 'summary_ready_other'));
+  if (readOnlyCount) summaryParts.push(plural_(readOnlyCount, 'summary_read_only_one', 'summary_read_only_other'));
   if (needsFlattenCount) summaryParts.push(plural_(needsFlattenCount, 'summary_needs_flatten_one', 'summary_needs_flatten_other'));
   if (needAccessCount) summaryParts.push(plural_(needAccessCount, 'summary_need_access_one', 'summary_need_access_other'));
   if (revertibleCount) summaryParts.push(plural_(revertibleCount, 'summary_revertible_one', 'summary_revertible_other'));
@@ -2983,7 +3056,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
   card.addSection(summarySection);
 
-  var promoteFlatten = needsFlattenCount > 0 && toFlatten > 0;
+  var promoteFlatten = (needsFlattenCount > 0 || readOnlyCount > 0) && toFlatten > 0;
   var freshStartCount = toStart - needsFlattenCount;
   var startInPrimary = toStart > 0 && (!promoteFlatten || freshStartCount > 0);
   var startInAdvanced = toStart > 0 && !startInPrimary;
@@ -3219,17 +3292,34 @@ function runAction_(e, action) {
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false };
   var needAccessEntries = [];
   var wave1OurResults = {};
+  var canEditById = {};
+  resolved.prefetchedCanEdit = resolved.prefetchedCanEdit || {};
+  Object.keys(resolved.prefetchedCanEdit).forEach(function (id) {
+    canEditById[id] = resolved.prefetchedCanEdit[id];
+  });
   for (var po = 0; po < permittedIds.length; po++) {
     var ourRes = wave1Results['our:' + po];
-    wave1OurResults[permittedIds[po]] = (ourRes && !ourRes.error) ? parseOurResultResponse_(ourRes.response) : false;
+    var parsedActionMeta = (ourRes && !ourRes.error) ? parseDriveMetaResponse_(ourRes.response) : { isOurResult: false, canEdit: undefined };
+    wave1OurResults[permittedIds[po]] = parsedActionMeta.isOurResult;
+    if (typeof parsedActionMeta.canEdit === 'boolean') {
+      canEditById[permittedIds[po]] = parsedActionMeta.canEdit;
+      resolved.prefetchedCanEdit[permittedIds[po]] = parsedActionMeta.canEdit;
+    }
   }
   var ourResults = resolveOurResults_(items, activeFiles, {
     prefetched: [resolved.prefetchedOurResults, wave1OurResults],
     shouldFetch: needOurResults,
-    token: token
+    token: token,
+    canEditById: canEditById
+  });
+  Object.keys(canEditById).forEach(function (id) {
+    resolved.prefetchedCanEdit[id] = canEditById[id];
   });
   var eligible = [];
-  items.forEach(function (it) {
+  items.forEach(function (rawIt) {
+    var it = (rawIt && Object.prototype.hasOwnProperty.call(canEditById, rawIt.id))
+      ? withCanEdit_(rawIt, canEditById[rawIt.id])
+      : rawIt;
     var decision = actionEligibility_(classifyItem_(it, activeFiles, null, ourResults), action, it ? activeFiles[it.id] : null);
     if (decision === 'need_access') {
       needAccessEntries.push({

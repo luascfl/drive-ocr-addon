@@ -119,8 +119,10 @@ class FakeGoogle(BaseHTTPRequestHandler):
             f = FakeGoogle.files.get(m.group(1))
             if not f or m.group(2) not in f["revisions"]:
                 return self._reply(404, b"{}")
-            if f["meta"].get("_no_revisions"):
+            if f["meta"].get("_readonly"):
                 return self._reply(403, b"{}")
+            if f["meta"].get("_no_revisions"):
+                return self._reply(404, b"{}")
             keep = bool(json.loads(body)["keepForever"])
             (f["pinned"].add if keep else f["pinned"].discard)(m.group(2))
             FakeGoogle.pins.append((m.group(2), keep))
@@ -146,6 +148,9 @@ class FakeGoogle(BaseHTTPRequestHandler):
             return self._reply(404, b"{}")
         if f["meta"].get("_readonly"):
             return self._reply(403, b"{}")
+        replace_status = f["meta"].get("_replace_status")
+        if replace_status is not None:
+            return self._reply(replace_status, b"{}")
         meta, pdf = self._parse_multipart(body)
         props = meta.get("appProperties", {})
         f["data"] = pdf
@@ -431,8 +436,18 @@ class JobFlow(_ServerHarnessTestCase):
         self.assertEqual((st["status"], st["error"]), ("error", "drive_forbidden"))
         self.assertEqual(FakeGoogle.files["ARQUIVO_0014"]["data"], self.pdf_bytes)
         self.assertEqual(FakeGoogle.uploads, [])
-        self.assertEqual(FakeGoogle.pins, [("rev1", True), ("rev1", False)])  # pinned for the attempt, released after the failure
+        self.assertEqual(FakeGoogle.pins, [])  # revision PATCH returned 403 before anything was pinned
         self.assertEqual(FakeGoogle.files["ARQUIVO_0014"]["pinned"], set())
+
+    def test_replace_releases_pin_when_upload_fails_after_pinning(self):
+        self.add("ARQUIVO_0015", _replace_status=403)
+        t = tok("ana")
+        st = self.wait(self.submit(t, "ARQUIVO_0015")[1]["jobId"], t)
+        self.assertEqual((st["status"], st["error"]), ("error", "drive_forbidden"))
+        self.assertEqual(FakeGoogle.files["ARQUIVO_0015"]["data"], self.pdf_bytes)
+        self.assertEqual(FakeGoogle.uploads, [])
+        self.assertEqual(FakeGoogle.pins, [("rev1", True), ("rev1", False)])  # pinned for the attempt, released after the failure
+        self.assertEqual(FakeGoogle.files["ARQUIVO_0015"]["pinned"], set())
 
     def test_replace_is_refused_when_the_original_cannot_be_kept_for_revert(self):
         self.add("ARQUIVO_0016", _no_revisions=True)
@@ -6501,6 +6516,132 @@ class ShortcutTrashTests(_ServerHarnessTestCase):
         logs_json = json.dumps(self.logs)
         for sid in ("SHORTCUT_403_001", "SHORTCUT_404_001", "SHORTCUT_NET_001"):
             self.assertNotIn(sid, logs_json)
+
+
+class ReadOnlyPreflightAndPinTests(_ServerHarnessTestCase):
+    """Verifies upfront capabilities(canEdit) & headRevisionId preflight and post-OCR pin error preservation."""
+
+    START_WORKER = True
+    EXTRA_SAVED_ATTRS = ("INSTALLED_LANGS",)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        S.INSTALLED_LANGS = {"por", "eng"}
+
+    def test_drive_meta_requests_capabilities_can_edit(self):
+        self.add("FILE_META_0001", capabilities={"canEdit": False})
+        meta = S.drive_meta("FILE_META_0001", tok("ana"))
+        self.assertEqual(meta["capabilities"], {"canEdit": False})
+        get_paths = [p for m, p in FakeGoogle.requests if m == "GET" and "/files/FILE_META_0001" in p]
+        self.assertTrue(get_paths)
+        self.assertIn("capabilities(canEdit)", get_paths[-1])
+
+    def test_replace_preflight_rejects_readonly_before_download_or_ocr(self):
+        self.add("FILE_RO_0001", capabilities={"canEdit": False}, _readonly=True)
+        t = tok("ana")
+        with mock.patch.object(S, "ocr_pdf", side_effect=AssertionError("ocr_pdf must not be called")):
+            code, body = self.submit(t, "FILE_RO_0001", action="replace")
+            self.assertEqual(code, 202, body)
+            st = self.wait(body["jobId"], t)
+        self.assertEqual((st["status"], st["error"]), ("error", "drive_forbidden"))
+        self.assertFalse(any("alt=media" in p for _, p in FakeGoogle.requests))
+        self.assertEqual(FakeGoogle.uploads, [])
+        self.assertEqual(FakeGoogle.pins, [])
+
+    def test_revert_preflight_rejects_readonly_before_revision_download(self):
+        md5 = hashlib.md5(self.DEFAULT_FILE_DATA).hexdigest()
+        self.add(
+            "FILE_RO_REV_1",
+            capabilities={"canEdit": False},
+            props={"ocrPrevRev": "rev1", "ocrMd5": md5, "ocrAt": "2026-01-01"},
+            _readonly=True,
+        )
+        t = tok("ana")
+        code, body = self.submit(t, "FILE_RO_REV_1", action="revert")
+        self.assertEqual(code, 202, body)
+        st = self.wait(body["jobId"], t)
+        self.assertEqual((st["status"], st["error"]), ("error", "drive_forbidden"))
+        self.assertFalse(any("alt=media" in p for _, p in FakeGoogle.requests))
+        self.assertEqual(FakeGoogle.uploads, [])
+
+    def test_flatten_allows_readonly_and_preserves_parents_guardrail(self):
+        self.add("FILE_RO_FLAT_1", capabilities={"canEdit": False}, _readonly=True)
+        self.add("FILE_RO_NOPARENT", capabilities={"canEdit": False}, parents=None, _readonly=True)
+        t = tok("ana")
+
+        def _fake_ocr(src, work, *_a, **_kw):
+            out = os.path.join(work, "out.pdf")
+            shutil.copy(src, out)
+            return out, 1, [0.1], "full", 0
+
+        with mock.patch.object(S, "ocr_pdf", side_effect=_fake_ocr):
+            c1, b1 = self.submit(t, "FILE_RO_FLAT_1", action="flatten")
+            self.assertEqual(c1, 202, b1)
+            st1 = self.wait(b1["jobId"], t)
+            self.assertEqual(st1["status"], "done", st1)
+            self.assertEqual(len(FakeGoogle.uploads), 1)
+
+            c2, b2 = self.submit(t, "FILE_RO_NOPARENT", action="flatten")
+            self.assertEqual(c2, 202, b2)
+            st2 = self.wait(b2["jobId"], t)
+            self.assertEqual((st2["status"], st2["error"]), ("error", "no_parents"))
+
+    def test_replace_preflight_rejects_missing_or_invalid_head_revision_before_download_or_ocr(self):
+        for fid, bad_head in (("FILE_NOREV_1", None), ("FILE_BADREV_1", "../bad")):
+            self.add(fid, head=bad_head, revisions={"rev1": self.DEFAULT_FILE_DATA})
+            t = tok("ana")
+            FakeGoogle.requests.clear()
+            with mock.patch.object(S, "ocr_pdf", side_effect=AssertionError("ocr_pdf must not be called")):
+                code, body = self.submit(t, fid, action="replace")
+                self.assertEqual(code, 202, body)
+                st = self.wait(body["jobId"], t)
+            self.assertEqual((st["status"], st["error"]), ("error", "revision_unavailable"), fid)
+            self.assertFalse(any("alt=media" in p for _, p in FakeGoogle.requests), fid)
+
+    def test_post_ocr_revision_pin_preserves_forbidden_auth_and_unreachable_while_mapping_not_found_and_error(self):
+        t = tok("ana")
+
+        def _fake_ocr(src, work, *_a, **_kw):
+            out = os.path.join(work, "out.pdf")
+            shutil.copy(src, out)
+            return out, 1, [0.1], "overlay", 0
+
+        cases = [
+            ("FILE_PIN_403", "drive_forbidden", "drive_forbidden"),
+            ("FILE_PIN_401", "drive_auth", "drive_auth"),
+            ("FILE_PIN_NET", "drive_unreachable", "drive_unreachable"),
+            ("FILE_PIN_404", "drive_not_found", "revision_unavailable"),
+            ("FILE_PIN_500", "drive_error", "revision_unavailable"),
+        ]
+        for fid, pin_err, expected in cases:
+            self.add(fid)
+            with (
+                mock.patch.object(S, "ocr_pdf", side_effect=_fake_ocr),
+                mock.patch.object(S, "drive_revision_pin", side_effect=S.JobError(pin_err)),
+            ):
+                code, body = self.submit(t, fid, action="replace")
+                self.assertEqual(code, 202, body)
+                st = self.wait(body["jobId"], t)
+            self.assertEqual((st["status"], st["error"]), ("error", expected), (fid, pin_err))
+
+    def test_fake_google_enforces_readonly_on_revision_patch_and_preserves_drive_forbidden(self):
+        # Missing capabilities in metadata simulates permission revoked after preflight or partial metadata
+        self.add("FILE_REVOKED_1", _readonly=True)
+        t = tok("ana")
+
+        def _fake_ocr(src, work, *_a, **_kw):
+            out = os.path.join(work, "out.pdf")
+            shutil.copy(src, out)
+            return out, 1, [0.1], "overlay", 0
+
+        with mock.patch.object(S, "ocr_pdf", side_effect=_fake_ocr):
+            code, body = self.submit(t, "FILE_REVOKED_1", action="replace")
+            self.assertEqual(code, 202, body)
+            st = self.wait(body["jobId"], t)
+        self.assertEqual((st["status"], st["error"]), ("error", "drive_forbidden"))
+        self.assertEqual(FakeGoogle.pins, [])
+        self.assertEqual(FakeGoogle.uploads, [])
 
 
 if __name__ == "__main__":

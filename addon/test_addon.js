@@ -3235,7 +3235,7 @@ test('onDriveItemsSelected uses 1 parallel fetchAll call and 1 token for 10 perm
     oauthToken: 'ya29.fake-token-for-tests',
     ocrUrl: 'https://ocr.example.test',
     onDriveFetch(req) {
-      assert.match(req.url, /fields=md5Checksum,appProperties&supportsAllDrives=true$/);
+      assert.match(req.url, /fields=md5Checksum,appProperties,capabilities\(canEdit\)&supportsAllDrives=true$/);
       assert.equal(req.headers.Authorization, 'Bearer ya29.fake-token-for-tests');
       if (req.url.includes('FILE_ID_0002') || req.url.includes('FILE_ID_0005')) {
         return [200, { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'rev1', ocrMd5: 'm1' } }];
@@ -7547,6 +7547,274 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal(fallback.sent.length, 2);
   assert.equal(fallback.sent[0].body.shortcutId, 'SHORTCUT_ID_0001');
   assert.equal('shortcutId' in fallback.sent[1].body, false);
+});
+
+test('Drive metadata request builders include capabilities(canEdit) without extra round-trips', () => {
+  const { ctx } = createHarness({ oauthToken: 'tok-cap' });
+  const targetReq = ctx.buildDriveTargetReq_('TGT_1', 'tok-cap');
+  const ourReq = ctx.buildDriveOurResultReq_('PDF_1', 'tok-cap');
+  const recReq = ctx.buildDriveRecoveryReq_('REC_1', 'tok-cap');
+  assert.match(targetReq.url, /fields=id,name,mimeType,md5Checksum,appProperties,capabilities\(canEdit\)&supportsAllDrives=true$/);
+  assert.match(ourReq.url, /fields=md5Checksum,appProperties,capabilities\(canEdit\)&supportsAllDrives=true$/);
+  assert.match(recReq.url, /fields=id,name,mimeType,md5Checksum,appProperties,shortcutDetails,capabilities\(canEdit\)&supportsAllDrives=true$/);
+});
+
+test('classifyItem_ and actionEligibility_ route read_only PDFs to flatten only and treat missing canEdit as editable', () => {
+  const { ctx } = createHarness();
+  const basePdf = { id: 'PDF_1', title: 'Shared.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true };
+  const roPdf = Object.assign({}, basePdf, { capabilities: { canEdit: false } });
+  const rwPdf = Object.assign({}, basePdf, { capabilities: { canEdit: true } });
+  const partialPdf = Object.assign({}, basePdf, { capabilities: {} });
+
+  assert.equal(ctx.classifyItem_(roPdf, {}, {}, { PDF_1: false }), 'read_only');
+  assert.equal(ctx.classifyItem_(roPdf, {}, {}, { PDF_1: true }), 'read_only', 'read_only takes precedence over revertible when edit access is revoked');
+  assert.equal(ctx.classifyItem_(rwPdf, {}, {}, { PDF_1: false }), 'ready');
+  assert.equal(ctx.classifyItem_(partialPdf, {}, {}, { PDF_1: false }), 'ready', 'missing canEdit is treated conservatively as editable');
+  assert.equal(ctx.classifyItem_(basePdf, {}, {}, { PDF_1: false }), 'ready');
+
+  assert.equal(ctx.actionEligibility_('read_only', 'replace', null), 'skip');
+  assert.equal(ctx.actionEligibility_('read_only', 'revert', null), 'skip');
+  assert.equal(ctx.actionEligibility_('read_only', 'flatten', null), 'run');
+  assert.equal(ctx.actionEligibility_('read_only', 'flatten', { flatten: true }), 'skip');
+});
+
+test('buildDriveCard_ labels read-only PDFs (direct and via shortcut) in en and pt-BR and promotes Create searchable copy', () => {
+  for (const [uiLang, expectedRow, expectedSummary, expectedBtn] of [
+    ['en', 'Read-only (copy only)', '1 read-only.', 'Create searchable copy (1)'],
+    ['pt-BR', 'Somente leitura (apenas c\u00f3pia)', '1 somente leitura.', 'Criar c\u00f3pia pesquis\u00e1vel (1)'],
+  ]) {
+    // 1. Direct read-only PDF
+    const hDirect = createHarness({
+      forbidSerialDriveGet: true,
+      initialProps: { OCR_UI_LANG: uiLang },
+      oauthToken: 'tok-ro',
+      ocrUrl: 'https://ocr.example.test',
+      onDriveFetch(req) {
+        assert.match(req.url, /capabilities\(canEdit\)/);
+        return [200, { md5Checksum: 'm0', appProperties: {}, capabilities: { canEdit: false } }];
+      },
+    });
+    const directCard = hDirect.ctx.onDriveItemsSelected({
+      drive: {
+        selectedItems: [{
+          id: 'RO_PDF_1',
+          title: 'Shared ReadOnly.pdf',
+          mimeType: 'application/pdf',
+          addonHasFileScopePermission: true,
+        }],
+      },
+    });
+    assert.equal(hDirect.stats.fetchAllCalls, 1, 'direct read-only selection must not add extra HTTP waves');
+    const directRows = directCard.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+    assert.equal(directRows.length, 1);
+    assert.equal(directRows[0].bottomLabel, expectedRow);
+    const directSummary = directCard.sections[0].widgets.find((w) => w.type === 'TextParagraph').text;
+    assert.equal(directSummary, expectedSummary);
+    const allBtns = directCard.sections.flatMap((s) => s.widgets.filter((w) => w.type === 'TextButton'));
+    assert.equal(allBtns.some((b) => b.action && b.action.functionName === 'onOcrStart'), false, 'Start OCR must be hidden for read-only PDF');
+    const primaryActionsSection = directCard.sections[2];
+    const flattenBtn = primaryActionsSection.widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrFlatten');
+    assert.ok(flattenBtn, 'Create searchable copy must be promoted to Primary Actions');
+    assert.equal(flattenBtn.text, expectedBtn);
+    assert.equal(flattenBtn.style, 'FILLED');
+
+    // 2. Shortcut pointing to a read-only PDF
+    const hShortcut = createHarness({
+      forbidSerialDriveGet: true,
+      initialProps: { OCR_UI_LANG: uiLang },
+      oauthToken: 'tok-ro-sc',
+      ocrUrl: 'https://ocr.example.test',
+      onDriveFetch(req) {
+        if (req.url.includes('SC_RO_1')) {
+          return [200, {
+            id: 'SC_RO_1',
+            name: 'Shortcut to RO.pdf',
+            mimeType: 'application/vnd.google-apps.shortcut',
+            shortcutDetails: { targetId: 'TGT_RO_1', targetMimeType: 'application/pdf' },
+          }];
+        }
+        if (req.url.includes('TGT_RO_1')) {
+          assert.match(req.url, /capabilities\(canEdit\)/);
+          return [200, {
+            id: 'TGT_RO_1',
+            name: 'Target ReadOnly.pdf',
+            mimeType: 'application/pdf',
+            md5Checksum: 'm1',
+            appProperties: {},
+            capabilities: { canEdit: false },
+          }];
+        }
+        throw new Error('Unexpected Drive URL: ' + req.url);
+      },
+    });
+    const scCard = hShortcut.ctx.onDriveItemsSelected({
+      drive: {
+        selectedItems: [{
+          id: 'SC_RO_1',
+          title: 'Shortcut to RO.pdf',
+          mimeType: 'application/vnd.google-apps.shortcut',
+          addonHasFileScopePermission: true,
+        }],
+      },
+    });
+    assert.equal(hShortcut.stats.fetchAllCalls, 2, 'shortcut read-only selection must stay within 2 waves');
+    const scRows = scCard.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+    assert.equal(scRows.length, 1);
+    assert.equal(scRows[0].text, 'Target ReadOnly.pdf');
+    assert.equal(scRows[0].bottomLabel, expectedRow);
+    const scBtns = scCard.sections.flatMap((s) => s.widgets.filter((w) => w.type === 'TextButton'));
+    assert.equal(scBtns.some((b) => b.action && b.action.functionName === 'onOcrStart'), false);
+    const scFlattenBtn = scCard.sections[2].widgets.find((w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrFlatten');
+    assert.ok(scFlattenBtn);
+    assert.equal(scFlattenBtn.style, 'FILLED');
+  }
+});
+
+test('Mixed editable and read-only selection counts only editable PDFs for Start OCR and submits replace only for editable files', () => {
+  const submitted = [];
+  const { ctx } = createHarness({
+    forbidSerialDriveGet: true,
+    oauthToken: 'tok-mix',
+    ocrUrl: 'https://ocr.example.test',
+    onDriveFetch(req) {
+      if (req.url.includes('EDIT_1')) {
+        return [200, { md5Checksum: 'm1', appProperties: {}, capabilities: { canEdit: true } }];
+      }
+      if (req.url.includes('RO_1')) {
+        return [200, { md5Checksum: 'm2', appProperties: {}, capabilities: { canEdit: false } }];
+      }
+      throw new Error('Unexpected Drive URL: ' + req.url);
+    },
+    onFetch(url, params) {
+      const body = JSON.parse(params.payload);
+      submitted.push({ url, body });
+      if (url.endsWith('/jobs/batch')) {
+        return [200, { results: body.items.map((it, i) => ({ fileId: it.fileId, http: 202, jobId: 'job_' + i })) }];
+      }
+      if (url.endsWith('/jobs')) {
+        return [202, { jobId: 'job_single' }];
+      }
+      throw new Error('Unexpected OCR URL: ' + url);
+    },
+  });
+
+  const selectedItems = [
+    { id: 'EDIT_1', title: 'Editable.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+    { id: 'RO_1', title: 'ViewOnly.pdf', mimeType: 'application/pdf', addonHasFileScopePermission: true },
+  ];
+
+  const card = ctx.onDriveItemsSelected({ drive: { selectedItems } });
+  const summary = card.sections[0].widgets.find((w) => w.type === 'TextParagraph').text;
+  assert.equal(summary, '1 PDF ready, 1 read-only.');
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+  assert.equal(rows[0].bottomLabel, 'Ready');
+  assert.equal(rows[1].bottomLabel, 'Read-only (copy only)');
+
+  const primaryActions = card.sections[2].widgets.filter((w) => w.type === 'TextButton');
+  assert.equal(primaryActions[0].text, 'Start OCR (1)');
+  assert.equal(primaryActions[0].style, 'FILLED');
+  assert.equal(primaryActions[1].text, 'Create searchable copy (2)');
+  assert.equal(primaryActions[1].style, 'TEXT');
+
+  // Clicking Start OCR must submit replace ONLY for EDIT_1, skipping RO_1
+  ctx.onOcrStart({ drive: { selectedItems }, formInputs: {} });
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].url, 'https://ocr.example.test/jobs/batch');
+  assert.equal(submitted[0].body.items.length, 1);
+  assert.equal(submitted[0].body.items[0].fileId, 'EDIT_1');
+  assert.equal(submitted[0].body.items[0].action, 'replace');
+});
+
+test('reconcilePendingQueue_ skips read-only PDF for replace and runs it for flatten after access is granted', () => {
+  const submittedReplace = [];
+  const hReplace = createHarness({
+    forbidSerialDriveGet: true,
+    oauthToken: 'tok-rec-ro',
+    ocrUrl: 'https://ocr.example.test',
+    initialProps: {
+      OCR_PENDING: JSON.stringify({
+        ids: ['RO_Q_1'],
+        entries: [{ id: 'RO_Q_1', title: 'QueuedRO.pdf', source: 'selection' }],
+        action: 'replace',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    },
+    onDriveFetch(req) {
+      assert.match(req.url, /capabilities\(canEdit\)/);
+      return [200, { md5Checksum: 'm0', appProperties: {}, capabilities: { canEdit: false } }];
+    },
+    onFetch(url, params) {
+      submittedReplace.push({ url, body: JSON.parse(params.payload) });
+      return [200, { results: [] }];
+    },
+  });
+  const card = hReplace.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [{
+        id: 'RO_Q_1',
+        title: 'QueuedRO.pdf',
+        mimeType: 'application/pdf',
+        addonHasFileScopePermission: true,
+      }],
+    },
+  });
+  assert.equal(submittedReplace.length, 0, 'reconcilePendingQueue_ must not submit replace for read-only PDF');
+  const rows = card.sections[0].widgets.filter((w) => w.type === 'DecoratedText');
+  assert.equal(rows[0].bottomLabel, 'Read-only (copy only)');
+
+  const submittedFlatten = [];
+  const hFlatten = createHarness({
+    forbidSerialDriveGet: true,
+    oauthToken: 'tok-rec-flat',
+    ocrUrl: 'https://ocr.example.test',
+    initialProps: {
+      OCR_PENDING: JSON.stringify({
+        ids: ['RO_Q_2'],
+        entries: [{ id: 'RO_Q_2', title: 'QueuedROFlatten.pdf', source: 'selection' }],
+        action: 'flatten',
+        lang: 'por+eng',
+        t: 1700000000000,
+      }),
+    },
+    onDriveFetch() {
+      return [200, { md5Checksum: 'm0', appProperties: {}, capabilities: { canEdit: false } }];
+    },
+    onFetch(url, params) {
+      const body = JSON.parse(params.payload);
+      submittedFlatten.push({ url, body });
+      if (url.endsWith('/jobs/batch')) {
+        return [200, { results: body.items.map((it, i) => ({ fileId: it.fileId, http: 202, jobId: 'job_flat_' + i })) }];
+      }
+      return [202, { jobId: 'job_flat_1' }];
+    },
+  });
+  hFlatten.ctx.onDriveItemsSelected({
+    drive: {
+      selectedItems: [{
+        id: 'RO_Q_2',
+        title: 'QueuedROFlatten.pdf',
+        mimeType: 'application/pdf',
+        addonHasFileScopePermission: true,
+      }],
+    },
+  });
+  assert.equal(submittedFlatten.length, 1);
+  assert.equal(submittedFlatten[0].body.items.length, 1);
+  assert.equal(submittedFlatten[0].body.items[0].fileId, 'RO_Q_2');
+  assert.equal(submittedFlatten[0].body.items[0].action, 'flatten');
+});
+
+test('drive_forbidden renders localized Permission denied error in en and pt-BR', () => {
+  const hEn = createHarness({ initialProps: { OCR_UI_LANG: 'en' } });
+  const errEn = hEn.ctx.formatJobError_('drive_forbidden');
+  assert.equal(errEn.title, 'Permission denied');
+  assert.match(errEn.detail, /do not have permission to edit/i);
+
+  const hPt = createHarness({ initialProps: { OCR_UI_LANG: 'pt-BR' } });
+  const errPt = hPt.ctx.formatJobError_('drive_forbidden');
+  assert.equal(errPt.title, 'Permiss\u00e3o negada');
+  assert.match(errPt.detail, /n\u00e3o tem permiss\u00e3o para editar/i);
 });
 
 let passed = 0;
