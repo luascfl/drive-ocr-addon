@@ -726,13 +726,14 @@ HELPER_ENV="$TMP/helper_edge_cases.env"
   : > "$HELPER_HOME/cache/empty_override"
 
   HOME="$HELPER_HOME"
+  TILDE='~'
   RES_VAL=""
   RES_FILE="stale"
-  resolve_env_or_required_file RES_VAL "198.51.100.1" '~/cache/ocr_micro_ip' "IP" RES_FILE
+  resolve_env_or_required_file RES_VAL "198.51.100.1" "${TILDE}/cache/ocr_micro_ip" "IP" RES_FILE
   [ "$RES_VAL" = "198.51.100.1" ]
   [ -z "$RES_FILE" ]
 
-  resolve_env_or_required_file RES_VAL "" '~/cache/ocr_micro_ip' "IP" RES_FILE
+  resolve_env_or_required_file RES_VAL "" "${TILDE}/cache/ocr_micro_ip" "IP" RES_FILE
   [ "$RES_VAL" = "203.0.113.77" ]
   [ "$RES_FILE" = "$HELPER_HOME/cache/ocr_micro_ip" ]
 
@@ -742,30 +743,30 @@ HELPER_ENV="$TMP/helper_edge_cases.env"
 
   MISSING_ERR=""
   RC=0
-  MISSING_ERR="$(resolve_env_or_required_file RES_VAL "" '~/cache/no_such_host' "host" 2>&1)" || RC=$?
+  MISSING_ERR="$(resolve_env_or_required_file RES_VAL "" "${TILDE}/cache/no_such_host" "host" 2>&1)" || RC=$?
   [ "$RC" -eq 2 ]
   [ "$MISSING_ERR" = "missing host file: $HELPER_HOME/cache/no_such_host" ]
 
   # resolve_env_or_optional_file edge cases
   OPT_VAL=""
-  resolve_env_or_optional_file OPT_VAL "env.internal" '~/cache/ocr_ssh_host' "$HELPER_HOME/cache/ocr_ssh_jump" "fallback-ip"
+  resolve_env_or_optional_file OPT_VAL "env.internal" "${TILDE}/cache/ocr_ssh_host" "$HELPER_HOME/cache/ocr_ssh_jump" "fallback-ip"
   [ "$OPT_VAL" = "env.internal" ]
 
-  resolve_env_or_optional_file OPT_VAL "" '~/cache/ocr_ssh_host' "" "fallback-ip"
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/ocr_ssh_host" "" "fallback-ip"
   [ "$OPT_VAL" = "10.0.0.5" ]
 
   resolve_env_or_optional_file OPT_VAL "" "" "$HELPER_HOME/cache/ocr_ssh_jump" ""
   [ "$OPT_VAL" = "bastion.internal" ]
 
   # Missing explicit file must not fall back to sibling fallback file; falls back to default
-  resolve_env_or_optional_file OPT_VAL "" '~/cache/missing_ssh_host' "$HELPER_HOME/cache/ocr_ssh_host" "203.0.113.77"
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/missing_ssh_host" "$HELPER_HOME/cache/ocr_ssh_host" "203.0.113.77"
   [ "$OPT_VAL" = "203.0.113.77" ]
 
   resolve_env_or_optional_file OPT_VAL "" "" "$HELPER_HOME/cache/missing_jump" ""
   [ -z "$OPT_VAL" ]
 
   # Existing empty file yields empty string rather than default
-  resolve_env_or_optional_file OPT_VAL "" '~/cache/empty_override' "" "203.0.113.77"
+  resolve_env_or_optional_file OPT_VAL "" "${TILDE}/cache/empty_override" "" "203.0.113.77"
   [ -z "$OPT_VAL" ]
 )
 

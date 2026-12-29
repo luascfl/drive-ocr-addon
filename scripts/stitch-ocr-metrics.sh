@@ -6,7 +6,7 @@ if command -v readlink >/dev/null 2>&1; then
   SCRIPT_PATH="$(readlink -f "$SCRIPT_PATH")"
 fi
 ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-# shellcheck source=../deploy/dotenv-helpers.sh
+# shellcheck source=deploy/dotenv-helpers.sh
 source "$ROOT/deploy/dotenv-helpers.sh"
 load_dotenv "${OCR_METRICS_ENV_FILE:-$ROOT/.env}"
 
