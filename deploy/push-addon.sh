@@ -35,17 +35,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --lang)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
-        exit 2
-      fi
-      CLI_LANG="$2"
-      shift
-      ;;
-    --lang=*)
-      CLI_LANG="${1#--lang=}"
-      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+    --lang|--lang=*)
+      LANG_SHIFT=0
+      i18n_parse_lang_opt CLI_LANG LANG_SHIFT "$@" || exit $?
+      shift "$LANG_SHIFT"
+      continue
       ;;
     --help|-h) SHOW_HELP=1 ;;
     *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
@@ -74,13 +68,7 @@ while [[ "$DOCS_URL" == */ ]]; do
 done
 
 HOST=""
-if [ -n "${OCR_HOST:-}" ]; then
-  HOST="$OCR_HOST"
-elif [ -n "${OCR_HOST_FILE:-}" ]; then
-  HOST_FILE="$(expand_tilde "$OCR_HOST_FILE")"
-  [ -f "$HOST_FILE" ] || { echo "missing host file: $HOST_FILE" >&2; exit 2; }
-  HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
-fi
+resolve_env_or_required_file HOST "${OCR_HOST:-}" "${OCR_HOST_FILE:-}" "host" || exit $?
 
 SCRIPT_ID=""
 if [ -n "${CLASP_SCRIPT_ID:-}" ]; then
@@ -98,14 +86,12 @@ if [ -z "$HOST" ] || [ -z "$SCRIPT_ID" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$HOST" ]; then
       read -r -p "$(i18n_msg push_prompt_host)" HOST
-      HOST="${HOST#"${HOST%%[![:space:]]*}"}"
-      HOST="${HOST%"${HOST##*[![:space:]]}"}"
+      HOST="$(trim_whitespace "$HOST")"
       [ -n "$HOST" ] && PROMPTED_PAIRS+=(OCR_HOST "$HOST")
     fi
     if [ -z "$SCRIPT_ID" ]; then
       read -r -p "$(i18n_msg push_prompt_script_id)" SCRIPT_ID
-      SCRIPT_ID="${SCRIPT_ID#"${SCRIPT_ID%%[![:space:]]*}"}"
-      SCRIPT_ID="${SCRIPT_ID%"${SCRIPT_ID##*[![:space:]]}"}"
+      SCRIPT_ID="$(trim_whitespace "$SCRIPT_ID")"
       [ -n "$SCRIPT_ID" ] && PROMPTED_PAIRS+=(CLASP_SCRIPT_ID "$SCRIPT_ID")
     fi
     if [ "${#PROMPTED_PAIRS[@]}" -gt 0 ]; then

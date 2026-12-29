@@ -5,9 +5,60 @@
 expand_tilde() {
   case "$1" in
     '~') printf '%s\n' "$HOME" ;;
-    \~/*) printf '%s\n' "$HOME/${1#~/}" ;;
+    \~/*) printf '%s\n' "$HOME/${1#\~/}" ;;
     *) printf '%s\n' "$1" ;;
   esac
+}
+
+trim_whitespace() {
+  local _val="${1:-}"
+  _val="${_val#"${_val%%[![:space:]]*}"}"
+  _val="${_val%"${_val##*[![:space:]]}"}"
+  printf '%s' "$_val"
+}
+
+# Resolve a value from an environment variable or a required override file.
+# Args: <out_var> <env_val> <file_path> <file_label> [resolved_file_var]
+# Returns 2 with "missing <file_label> file: <path>" on stderr if the file is absent.
+resolve_env_or_required_file() {
+  local _out_var="$1" _env_val="$2" _file_path="$3" _label="$4" _resolved_var="${5:-}"
+  local _resolved="" _val=""
+  if [ -n "$_env_val" ]; then
+    _val="$_env_val"
+  elif [ -n "$_file_path" ]; then
+    _resolved="$(expand_tilde "$_file_path")"
+    if [ ! -f "$_resolved" ]; then
+      echo "missing $_label file: $_resolved" >&2
+      return 2
+    fi
+    _val="$(tr -d '[:space:]' < "$_resolved")"
+  fi
+  printf -v "$_out_var" '%s' "$_val"
+  if [ -n "$_resolved_var" ]; then
+    printf -v "$_resolved_var" '%s' "$_resolved"
+  fi
+}
+
+# Resolve a value from an environment variable, an optional override file, or a default.
+# Args: <out_var> <env_val> <file_path> [fallback_file] [default_val]
+resolve_env_or_optional_file() {
+  local _out_var="$1" _env_val="$2" _file_path="$3" _fallback_file="${4:-}" _default_val="${5:-}"
+  local _resolved="" _val=""
+  if [ -n "$_env_val" ]; then
+    _val="$_env_val"
+  else
+    if [ -n "$_file_path" ]; then
+      _resolved="$(expand_tilde "$_file_path")"
+    elif [ -n "$_fallback_file" ]; then
+      _resolved="$(expand_tilde "$_fallback_file")"
+    fi
+    if [ -n "$_resolved" ] && [ -f "$_resolved" ]; then
+      _val="$(tr -d '[:space:]' < "$_resolved")"
+    else
+      _val="$_default_val"
+    fi
+  fi
+  printf -v "$_out_var" '%s' "$_val"
 }
 
 _parse_dotenv_line() {

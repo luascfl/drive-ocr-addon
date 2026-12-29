@@ -25,17 +25,11 @@ i18n_init ""
 CLI_LANG=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --lang)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
-        exit 2
-      fi
-      CLI_LANG="$2"
-      shift
-      ;;
-    --lang=*)
-      CLI_LANG="${1#--lang=}"
-      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+    --lang|--lang=*)
+      LANG_SHIFT=0
+      i18n_parse_lang_opt CLI_LANG LANG_SHIFT "$@" || exit $?
+      shift "$LANG_SHIFT"
+      continue
       ;;
     *)
       printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2

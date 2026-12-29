@@ -77,6 +77,43 @@ i18n_init() {
   return 0
 }
 
+# Parse --lang <value> or --lang=<value> from CLI arguments.
+# Args: <lang_var> <shift_var> <arg1> [arg2 ...]
+# Sets <lang_var> to the parsed language and <shift_var> to the number of arguments consumed (1 or 2).
+# Returns:
+#   0 -> matched and parsed a non-empty language value
+#   1 -> arg1 is not --lang or --lang=*
+#   2 -> missing or empty value (localized error printed to stderr)
+i18n_parse_lang_opt() {
+  local _lang_var="$1" _shift_var="$2"
+  shift 2
+  printf -v "$_shift_var" '%s' 0
+  case "${1:-}" in
+    --lang)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        return 2
+      fi
+      printf -v "$_lang_var" '%s' "$2"
+      printf -v "$_shift_var" '%s' 2
+      return 0
+      ;;
+    --lang=*)
+      local _val="${1#--lang=}"
+      if [ -z "$_val" ]; then
+        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
+        return 2
+      fi
+      printf -v "$_lang_var" '%s' "$_val"
+      printf -v "$_shift_var" '%s' 1
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 _i18n_lookup() {
   local lang="$1"
   local key="$2"

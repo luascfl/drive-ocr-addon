@@ -44,17 +44,11 @@ while [ "$#" -gt 0 ]; do
     --wait)
       [ "$#" -ge 2 ] || { echo "--wait needs a number of seconds" >&2; exit 2; }
       WAIT_SECONDS="$2"; shift ;;
-    --lang)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        printf '%s\n' "$(i18n_msg err_lang_missing)" >&2
-        exit 2
-      fi
-      CLI_LANG="$2"
-      shift
-      ;;
-    --lang=*)
-      CLI_LANG="${1#--lang=}"
-      [ -n "$CLI_LANG" ] || { printf '%s\n' "$(i18n_msg err_lang_missing)" >&2; exit 2; }
+    --lang|--lang=*)
+      LANG_SHIFT=0
+      i18n_parse_lang_opt CLI_LANG LANG_SHIFT "$@" || exit $?
+      shift "$LANG_SHIFT"
+      continue
       ;;
     --help|-h) SHOW_HELP=1 ;;
     *) printf '%s\n' "$(i18n_msg err_unknown_option "$1")" >&2; usage >&2; exit 2 ;;
@@ -81,23 +75,10 @@ i18n_init "$CLI_LANG" || exit $?
 
 IP=""
 IP_FILE=""
-if [ -n "${OCR_PUBLIC_IP:-}" ]; then
-  IP="$OCR_PUBLIC_IP"
-elif [ -n "${OCR_IP_FILE:-}" ]; then
-  IP_FILE="$(expand_tilde "$OCR_IP_FILE")"
-  [ -f "$IP_FILE" ] || { echo "missing IP file: $IP_FILE" >&2; exit 2; }
-  IP="$(tr -d '[:space:]' < "$IP_FILE")"
-fi
+resolve_env_or_required_file IP "${OCR_PUBLIC_IP:-}" "${OCR_IP_FILE:-}" "IP" IP_FILE || exit $?
 
 HOST=""
-HOST_FILE=""
-if [ -n "${OCR_HOST:-}" ]; then
-  HOST="$OCR_HOST"
-elif [ -n "${OCR_HOST_FILE:-}" ]; then
-  HOST_FILE="$(expand_tilde "$OCR_HOST_FILE")"
-  [ -f "$HOST_FILE" ] || { echo "missing host file: $HOST_FILE" >&2; exit 2; }
-  HOST="$(tr -d '[:space:]' < "$HOST_FILE")"
-fi
+resolve_env_or_required_file HOST "${OCR_HOST:-}" "${OCR_HOST_FILE:-}" "host" || exit $?
 
 SSH_KEY=""
 if [ -n "${OCR_SSH_KEY:-}" ]; then
@@ -111,8 +92,7 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
   if [ -t 0 ] && [ -t 1 ]; then
     if [ -z "$IP" ]; then
       read -r -p "$(i18n_msg update_prompt_ip)" IP
-      IP="${IP#"${IP%%[![:space:]]*}"}"
-      IP="${IP%"${IP##*[![:space:]]}"}"
+      IP="$(trim_whitespace "$IP")"
       [ -n "$IP" ] && PROMPTED_PAIRS+=(OCR_PUBLIC_IP "$IP")
     fi
     if [ -z "$HOST" ]; then
@@ -124,8 +104,7 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       else
         read -r -p "$(i18n_msg update_prompt_host)" HOST
       fi
-      HOST="${HOST#"${HOST%%[![:space:]]*}"}"
-      HOST="${HOST%"${HOST##*[![:space:]]}"}"
+      HOST="$(trim_whitespace "$HOST")"
       [ -n "$HOST" ] && PROMPTED_PAIRS+=(OCR_HOST "$HOST")
     fi
     if [ -z "$SSH_KEY" ]; then
@@ -135,8 +114,7 @@ if [ -z "$IP" ] || [ -z "$HOST" ] || [ -z "$SSH_KEY" ]; then
       fi
       read -r -p "$(i18n_msg update_prompt_ssh_key "$DEFAULT_KEY")" RAW_SSH_KEY
       RAW_SSH_KEY="${RAW_SSH_KEY:-$DEFAULT_KEY}"
-      RAW_SSH_KEY="${RAW_SSH_KEY#"${RAW_SSH_KEY%%[![:space:]]*}"}"
-      RAW_SSH_KEY="${RAW_SSH_KEY%"${RAW_SSH_KEY##*[![:space:]]}"}"
+      RAW_SSH_KEY="$(trim_whitespace "$RAW_SSH_KEY")"
       SSH_KEY="$(expand_tilde "$RAW_SSH_KEY")"
       [ -n "$SSH_KEY" ] && PROMPTED_PAIRS+=(OCR_SSH_KEY "$SSH_KEY")
     fi
@@ -196,39 +174,22 @@ LOCAL_SHA256="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(p
 case "$IP" in *[!0-9.]*|*.*.*.*.*|.*|*.) echo "invalid server IP: $IP" >&2; exit 2 ;; esac
 case "$HOST" in ''|*'/'*|*' '* ) echo "invalid server host: $HOST" >&2; exit 2 ;; esac
 
-SSH_HOST_FILE=""
-if [ -n "${OCR_SSH_HOST_FILE:-}" ]; then
-  SSH_HOST_FILE="$(expand_tilde "$OCR_SSH_HOST_FILE")"
-elif [ -n "$IP_FILE" ]; then
-  SSH_HOST_FILE="$(dirname "$IP_FILE")/ocr_ssh_host"
+IP_DIR=""
+if [ -n "$IP_FILE" ]; then
+  IP_DIR="$(dirname "$IP_FILE")"
 fi
 
-if [ -n "${OCR_SSH_HOST:-}" ]; then
-  SSH_HOST="$OCR_SSH_HOST"
-elif [ -n "$SSH_HOST_FILE" ] && [ -f "$SSH_HOST_FILE" ]; then
-  SSH_HOST="$(tr -d '[:space:]' < "$SSH_HOST_FILE")"
-else
-  SSH_HOST="$IP"
-fi
+SSH_HOST=""
+resolve_env_or_optional_file SSH_HOST "${OCR_SSH_HOST:-}" "${OCR_SSH_HOST_FILE:-}" \
+  "${IP_DIR:+$IP_DIR/ocr_ssh_host}" "$IP"
 if ! [[ "$SSH_HOST" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo "invalid SSH target host: $SSH_HOST" >&2
   exit 2
 fi
 
-SSH_JUMP_FILE=""
-if [ -n "${OCR_SSH_JUMP_FILE:-}" ]; then
-  SSH_JUMP_FILE="$(expand_tilde "$OCR_SSH_JUMP_FILE")"
-elif [ -n "$IP_FILE" ]; then
-  SSH_JUMP_FILE="$(dirname "$IP_FILE")/ocr_ssh_jump"
-fi
-
-if [ -n "${OCR_SSH_JUMP:-}" ]; then
-  SSH_JUMP="$OCR_SSH_JUMP"
-elif [ -n "$SSH_JUMP_FILE" ] && [ -f "$SSH_JUMP_FILE" ]; then
-  SSH_JUMP="$(tr -d '[:space:]' < "$SSH_JUMP_FILE")"
-else
-  SSH_JUMP=""
-fi
+SSH_JUMP=""
+resolve_env_or_optional_file SSH_JUMP "${OCR_SSH_JUMP:-}" "${OCR_SSH_JUMP_FILE:-}" \
+  "${IP_DIR:+$IP_DIR/ocr_ssh_jump}" ""
 if [ -n "$SSH_JUMP" ] && ! [[ "$SSH_JUMP" =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+(:[0-9]+)?$ ]]; then
   echo "invalid SSH jump host: $SSH_JUMP" >&2
   exit 2
