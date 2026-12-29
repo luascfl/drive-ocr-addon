@@ -396,10 +396,11 @@ class JobFlow(_ServerHarnessTestCase):
         st = self.wait(self.submit(t, "ARQUIVO_0011", action="flatten")[1]["jobId"], t, 90)
         self.assertEqual((st["status"], st["action"], st["mode"]), ("done", "flatten", "full"), st)
         _auth, meta, _pdf = FakeGoogle.uploads[-1]
-        self.assertEqual(meta["name"], "Relatorio (flatten).pdf")
+        self.assertEqual(meta["name"], "Relatorio (searchable).pdf")
         self.assertEqual(meta["parents"], ["PASTA_ORIGINAL_1"])
         self.assertEqual(FakeGoogle.files["ARQUIVO_0011"]["data"], self.pdf_bytes)  # the original is untouched
         self.assertTrue(st["result_id"].startswith("created_"))
+        self.assertEqual(st["result_name"], "Relatorio (searchable).pdf")
 
     @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
     def test_flatten_redoes_ocr_on_a_pdf_that_already_has_text_while_replace_refuses_it(self):
@@ -957,6 +958,50 @@ class JobFlow(_ServerHarnessTestCase):
         self.assertIn("committee", text)  # OCR only reads this if the page was upright
         self.assertIn("infrastructure", text)
 
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_flatten_turns_a_sideways_scan_upright_before_ocr(self):
+        sideways = self._sideways_pdf()
+        st, out = self._run_pdf(sideways, "ARQUIVO_FLAT_ROT_01", action="flatten")
+        self.assertEqual((st["mode"], st["rotated"], st["split"], st["upgraded"]), ("full", 270, 0, 0), st)
+        self.assertEqual(st["result_name"], "Relatorio (searchable).pdf")
+        self.assertEqual(FakeGoogle.files["ARQUIVO_FLAT_ROT_01"]["data"], sideways)  # original untouched
+        text = subprocess.run(["pdftotext", out, "-"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("committee", text)  # OCR only reads this if the page was rotated upright
+        self.assertIn("infrastructure", text)
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_flatten_splits_a_double_page_scan_after_ocr(self):
+        if not __import__("importlib").util.find_spec("pypdf"):
+            self.skipTest("pypdf missing")
+        spread = self._spread_pdf()
+        st, out = self._run_pdf(spread, "ARQUIVO_FLAT_SPLIT_01", action="flatten")
+        self.assertEqual((st["mode"], st["split"], st["pages"], st["rotated"], st["upgraded"]), ("full", 1, 2, 0, 0), st)
+        self.assertEqual(st["result_name"], "Relatorio (searchable).pdf")
+        self.assertEqual(FakeGoogle.files["ARQUIVO_FLAT_SPLIT_01"]["data"], spread)  # original untouched
+        self.assertEqual(S.page_count(out), 2)
+        page = lambda n: subprocess.run(["pdftotext", "-f", str(n), "-l", str(n), out, "-"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("alpha", page(1))
+        self.assertNotIn("juliet", page(1))
+        self.assertIn("juliet", page(2))
+        self.assertNotIn("alpha", page(2))
+
+    @unittest.skipUnless(shutil.which("qpdf"), "qpdf missing")
+    def test_flatten_falls_back_when_spread_split_fails(self):
+        spread = self._spread_pdf()
+        orig_rewrite = S.rewrite_pages
+
+        def boom(src, dst, cuts):
+            raise ValueError("corrupt page tree")
+
+        S.rewrite_pages = boom
+        try:
+            st, out = self._run_pdf(spread, "ARQUIVO_FLAT_SPLIT_ERR_01", action="flatten")
+        finally:
+            S.rewrite_pages = orig_rewrite
+        self.assertEqual((st["status"], st["mode"], st["split"], st["pages"]), ("done", "full", 0, 1), st)
+        self.assertEqual(S.page_count(out), 1)
+        self.assertIn("prep_error", [entry.get("ev") for entry in self.logs])
+
     def test_an_upright_page_is_left_alone(self):
         work = tempfile.mkdtemp(dir=self.tmp)
         info = {}
@@ -1074,7 +1119,7 @@ class JobFlow(_ServerHarnessTestCase):
         self.assertIn("laranja", out_text)
         self.assertIn("banana", out_text)
 
-        # 2) flatten on 6 pages with OCR_BATCH_SIZE=6 -> 0 pdftotext, 1 pdftoppm, 1 tesseract, 0 pdfunite (skipped)
+        # 2) flatten on 6 pages with OCR_BATCH_SIZE=6 -> 0 pdftotext, 1 OCR pdftoppm, 1 OCR tesseract, 0 pdfunite (skipped)
         calls.clear()
         S.run = spy_run
         S.OCR_BATCH_SIZE = 6
@@ -1084,9 +1129,11 @@ class JobFlow(_ServerHarnessTestCase):
             S.run = orig_run
             S.OCR_BATCH_SIZE = orig_batch
         self.assertEqual((st_f["mode"], st_f["pages"], st_f["skipped"]), ("full", 6, 0))
+        flt_ocr_pdftoppm = [c for c, _ in calls if c[0] == "pdftoppm" and c[c.index("-r") + 1] == str(S.DPI)]
+        flt_ocr_tess = [(c, e) for c, e in calls if c[0] == "tesseract" and "--psm" in c and c[c.index("--psm") + 1] != "0"]
         self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftotext"), 0)
-        self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdftoppm"), 1)
-        self.assertEqual(sum(1 for c, _ in calls if c[0] == "tesseract"), 1)
+        self.assertEqual(len(flt_ocr_pdftoppm), 1)
+        self.assertEqual(len(flt_ocr_tess), 1)
         self.assertEqual(sum(1 for c, _ in calls if c[0] == "pdfunite"), 0)
 
         # 3) partial-text 5-page PDF (page 3 searchable, pages 1-2 and 4-5 missing) -> 2 contiguous chunks
@@ -3719,9 +3766,13 @@ class BatchStatusAndProgressTests(_ServerHarnessTestCase):
         self.wait(jid, t)
         code, res = call(self.base, "POST", "/jobs/status", {"jobIds": [jid]}, token=t)
         self.assertEqual(code, 200)
-        dumped = json.dumps(res) + json.dumps(self.logs)
+        self.assertEqual(res["jobs"][jid]["result_name"], "SegredoConfidencial (searchable).pdf")
+        res_dumped = json.dumps(res)
+        logs_dumped = json.dumps(self.logs)
+        for secret in (t, "perm_carlos", "carlos"):
+            self.assertNotIn(secret, res_dumped)
         for secret in (t, "SegredoConfidencial", "perm_carlos", "carlos"):
-            self.assertNotIn(secret, dumped)
+            self.assertNotIn(secret, logs_dumped)
 
 
 class OcrLockAndRevertLaneTests(_ServerHarnessTestCase):
@@ -4697,14 +4748,15 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
                 "props": {},
             }
 
-        # Default (omitted uiLang) -> " (flatten).pdf"
+        # Default (omitted uiLang) -> " (searchable).pdf"
         c1, b1 = call(self.base, "POST", "/jobs", {"fileId": "FILE_FLAT_EN_1", "action": "flatten", "lang": "por+eng"}, token=ana)
         self.assertEqual(c1, 202)
         st1 = self._wait_job(b1["jobId"], ana)
         self.assertEqual(st1["status"], "done", st1)
-        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (flatten).pdf")
+        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (searchable).pdf")
+        self.assertEqual(st1["result_name"], "Relatorio (searchable).pdf")
 
-        # Explicit pt-BR -> " (achatado).pdf"
+        # Explicit pt-BR -> " (pesquisável).pdf"
         c2, b2 = call(
             self.base,
             "POST",
@@ -4715,7 +4767,8 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
         self.assertEqual(c2, 202)
         st2 = self._wait_job(b2["jobId"], ana)
         self.assertEqual(st2["status"], "done", st2)
-        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (achatado).pdf")
+        self.assertEqual(FakeGoogle.uploads[-1][1]["name"], "Relatorio (pesquisável).pdf")
+        self.assertEqual(st2["result_name"], "Relatorio (pesquisável).pdf")
 
         # Batch submission with explicit pt-BR, normalized variants, unknown locale, and None.
         # Keep each batch within QUEUE_MAX (default 5) so queuing cannot race with the worker.
@@ -4727,9 +4780,9 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
                     {"fileId": "FILE_FLAT_PT_1", "action": "flatten", "lang": "por+eng", "uiLang": "pt-br"},
                 ],
                 [
-                    "Relatorio (achatado).pdf",
-                    "Relatorio (achatado).pdf",
-                    "Relatorio (achatado).pdf",
+                    "Relatorio (pesquisável).pdf",
+                    "Relatorio (pesquisável).pdf",
+                    "Relatorio (pesquisável).pdf",
                 ],
             ),
             (
@@ -4739,9 +4792,9 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
                     {"fileId": "FILE_FLAT_FB_1", "action": "flatten", "lang": "por+eng", "uiLang": None},
                 ],
                 [
-                    "Relatorio (achatado).pdf",
-                    "Relatorio (flatten).pdf",
-                    "Relatorio (flatten).pdf",
+                    "Relatorio (pesquisável).pdf",
+                    "Relatorio (searchable).pdf",
+                    "Relatorio (searchable).pdf",
                 ],
             ),
         )
@@ -4754,20 +4807,23 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
                 token=ana,
             )
             self.assertEqual(c3, 200)
+            statuses = []
             for item in b3["results"]:
                 self.assertEqual(item["http"], 202, item)
                 st = self._wait_job(item["jobId"], ana)
                 self.assertEqual(st["status"], "done", st)
+                statuses.append(st)
             recent_names = [u[1]["name"] for u in FakeGoogle.uploads[-len(items):]]
             self.assertCountEqual(recent_names, expected_names)
+            self.assertCountEqual([st["result_name"] for st in statuses], expected_names)
 
         # Single /jobs with normalized variants and explicit None
         for ui_lang, expected_name in (
-            ("pt", "Relatorio (achatado).pdf"),
-            ("pt-br", "Relatorio (achatado).pdf"),
-            ("pt_BR", "Relatorio (achatado).pdf"),
-            ("fr", "Relatorio (flatten).pdf"),
-            (None, "Relatorio (flatten).pdf"),
+            ("pt", "Relatorio (pesquisável).pdf"),
+            ("pt-br", "Relatorio (pesquisável).pdf"),
+            ("pt_BR", "Relatorio (pesquisável).pdf"),
+            ("fr", "Relatorio (searchable).pdf"),
+            (None, "Relatorio (searchable).pdf"),
         ):
             c_var, b_var = call(
                 self.base,
@@ -4780,6 +4836,7 @@ class LocalizationAndErrorCodeTests(unittest.TestCase):
             st_var = self._wait_job(b_var["jobId"], ana)
             self.assertEqual(st_var["status"], "done", st_var)
             self.assertEqual(FakeGoogle.uploads[-1][1]["name"], expected_name)
+            self.assertEqual(st_var["result_name"], expected_name)
 
 
 class UiLangNormalizationTests(unittest.TestCase):

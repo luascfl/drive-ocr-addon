@@ -7549,6 +7549,68 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal('shortcutId' in fallback.sent[1].body, false);
 });
 
+test('cacheTerminalJob_, formatRecentJobHtml_, and buildStatusCard_ persist result_name and render flatten prep metadata', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+  const initialJobs = [
+    { jobId: 'j_flat_done', fileId: 'F1', title: 'Scan.pdf', action: 'flatten', startedAt: now - 30_000 },
+    { jobId: 'j_flat_ce', fileId: 'F2', title: 'Crop.pdf', action: 'flatten', startedAt: now - 20_000 },
+    { jobId: 'j_flat_legacy', fileId: 'F3', title: 'Legacy.pdf', action: 'flatten', status: 'done', pages: 2, run_s: 5, result_id: 'RES_OLD', finishedAt: now - 10_000 },
+  ];
+
+  const { ctx, propsStore } = createHarness({
+    Date: FakeDate,
+    ocrUrl: 'https://ocr.example.test',
+    initialProps: { OCR_JOBS: JSON.stringify(initialJobs) },
+    onFetch() {
+      return [200, {
+        jobs: {
+          j_flat_done: {
+            status: 'done',
+            action: 'flatten',
+            pages: 4,
+            rotated: 270,
+            split: 2,
+            upgraded: 1, // must remain hidden for flatten jobs
+            run_s: 14.2,
+            result_id: 'RES_FLAT_1',
+            result_name: 'Scan (searchable).pdf',
+          },
+          j_flat_ce: {
+            status: 'error',
+            action: 'flatten',
+            error: 'created_elsewhere',
+            result_id: 'RES_FLAT_CE',
+            result_name: 'Crop (searchable).pdf',
+          },
+        },
+      }];
+    },
+  });
+
+  const card = ctx.buildStatusCard_();
+  const saved = JSON.parse(propsStore.OCR_JOBS);
+  assert.equal(saved.find((j) => j.jobId === 'j_flat_done').result_name, 'Scan (searchable).pdf');
+  assert.equal(saved.find((j) => j.jobId === 'j_flat_ce').result_name, 'Crop (searchable).pdf');
+
+  const lines = allParagraphTexts(card);
+  const flatLine = lines.find((l) => l.includes('Scan.pdf'));
+  assert.ok(flatLine, 'expected Scan.pdf summary line');
+  assert.match(flatLine, /rotated 270\u00b0/);
+  assert.match(flatLine, /2 pages split/);
+  assert.doesNotMatch(flatLine, /improved/, 'upgraded metadata must stay restricted to replace jobs');
+
+  const openButtons = card.sections
+    .flatMap((s) => s.widgets)
+    .filter((w) => w.type === 'TextButton' && w.openLink);
+  const doneBtn = openButtons.find((b) => b.openLink.url.includes('RES_FLAT_1'));
+  const ceBtn = openButtons.find((b) => b.openLink.url.includes('RES_FLAT_CE'));
+  const legacyBtn = openButtons.find((b) => b.openLink.url.includes('RES_OLD'));
+  assert.ok(doneBtn && doneBtn.text.includes('Scan (searchable).pdf'), `expected result_name on done Open button, got: ${doneBtn && doneBtn.text}`);
+  assert.ok(ceBtn && ceBtn.text.includes('Crop (searchable).pdf'), `expected result_name on created_elsewhere Open button, got: ${ceBtn && ceBtn.text}`);
+  assert.ok(legacyBtn && legacyBtn.text.includes('Legacy.pdf'), `expected fallback title on legacy Open button, got: ${legacyBtn && legacyBtn.text}`);
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

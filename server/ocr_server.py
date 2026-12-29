@@ -9,8 +9,9 @@ Routes:
                   spread, then splits double-page spreads and REPLACES the file's content, after pinning the original
                   revision (keepForever) and recording it in the file's appProperties. action "revert": restores that
                   revision, only while the file still equals our result. action "flatten": ignores existing text,
-                  re-runs OCR on every page and writes a NEW "<name> (flatten).pdf" in the original's folder (it needs
-                  confirmed `parents`: a create call without them lands in the root of My Drive, measured in US-002).
+                  straightens sideways pages, re-runs OCR on every page, splits double-page spreads, and writes a NEW
+                  "<name> (searchable).pdf" in the original's folder (it needs confirmed `parents`: a create call
+                  without them lands in the root of My Drive, measured in US-002).
 - POST /jobs/batch same header; JSON {"items": [{"fileId", "action"?, "lang"?, "psm"?, "shortcutId"?}, ...]} (up to 10 items).
                   Validates the token once and atomically enforces instance queue limits, returning per-item results.
 - GET  /jobs/<id> same header; only the owner sees the job (another user gets 404): queued, running, done or error
@@ -107,8 +108,8 @@ BATCH_MAX = 10
 BATCH_STATUS_MAX = BATCH_MAX
 DEFAULT_UI_LANG = "en"
 FLATTEN_SUFFIXES = {
-    "en": " (flatten).pdf",
-    "pt-BR": " (achatado).pdf",
+    "en": " (searchable).pdf",
+    "pt-BR": " (pesquisável).pdf",
 }
 LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?(\+[a-z]{3}(_[A-Za-z]+)?)*$")
 SINGLE_LANG_RE = re.compile(r"^[a-z]{3}(_[A-Za-z]+)?$")
@@ -1173,8 +1174,8 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             raise PdfRejected("already_searchable", "PDF already has text on every page")
         raise PdfRejected("overlay_unavailable", "the text layer cannot be added to this PDF without re-encoding its pages")
     cuts = {}
-    if prep_info is not None and action == "replace":
-        # Prepare orientation and spread cuts first so already-searchable PDFs can still be straightened and split.
+    if prep_info is not None and action in ("replace", "flatten"):
+        # Prepare orientation and spread cuts first so already-searchable PDFs and searchable copies are straightened and split.
         if on_progress:
             on_progress(stage="preparing")
         prepared, cuts = prepare_pdf(src, work, pages, prep_info, src_sizes=src_sizes)
@@ -1347,7 +1348,8 @@ def _ocr_pdf(src, work, langs, dpi, psm=None, overlay=True, action="auto", prep_
             raise RuntimeError("qpdf merge failed")
 
     if not use_overlay:
-        return merged, pages, per_page, "full", 0
+        out, pages = _apply_spread_splits(merged, work, pages, cuts, prep_info)
+        return out, pages, per_page, "full", 0
     out = os.path.join(work, "out.pdf")
     # Page i of the text layer goes to page overlay_pages[i] of base_src. Split only after this overlay so its
     # coordinates and the scan are cropped together.
@@ -1733,8 +1735,9 @@ def process_job(job):
     It only runs when the text layer can be overlaid on the original, because the full mode re-encodes pages in
     grayscale and would degrade the original.
     action 'revert': restores the pinned original revision (see revert_job).
-    action 'flatten': ignores any text the PDF already has, rasterizes every page, runs OCR again and writes a NEW file
-    "<name> (flatten).pdf" next to the original, so an existing OCR can be compared with ours."""
+    action 'flatten': ignores any text the PDF already has, straightens sideways pages, rasterizes every page, runs OCR
+    again, splits double-page spreads, and writes a NEW file "<name> (searchable).pdf" next to the original, so an
+    existing OCR can be compared with ours."""
     token = job["_token"]
     action = job["action"]
     work = tempfile.mkdtemp(prefix="job_")
@@ -1779,6 +1782,7 @@ def process_job(job):
             job["ocr_s"] = ocr_elapsed
         _set_progress(job, stage="uploading")
         t_up = time.time()
+        result_name = None
         if action == "replace":
             fresh = drive_meta(job["_file_id"], token)
             if fresh.get("md5Checksum") != meta.get("md5Checksum"):
@@ -1813,17 +1817,21 @@ def process_job(job):
         else:
             base = re.sub(r"\.pdf$", "", meta.get("name") or "document", flags=re.IGNORECASE)
             suffix = FLATTEN_SUFFIXES.get(job.get("ui_lang"), FLATTEN_SUFFIXES[DEFAULT_UI_LANG])
-            created, size_out = drive_upload(base + suffix, parents, out, token)
+            result_name = base + suffix
+            created, size_out = drive_upload(result_name, parents, out, token)
             if created.get("parents") != parents:
                 with JOBS_LOCK:
                     if created.get("id"):
                         job["result_id"] = created["id"]
+                        job["result_name"] = result_name
                     job["upload_s"] = round(time.time() - t_up, 2)
                     job["bytes_out"] = size_out
                 raise JobError("created_elsewhere")
             result_id = created["id"]
         with JOBS_LOCK:
             job["result_id"] = result_id
+            if result_name is not None:
+                job["result_name"] = result_name
             job["upload_s"] = round(time.time() - t_up, 2)
             job["bytes_out"] = size_out
     finally:
@@ -1948,7 +1956,7 @@ def _public_state_locked(job, queued_positions=None):
     """Serializes public job state; caller must hold JOBS_LOCK."""
     keys = (
         "status", "error", "error_details", "action", "stage", "pages_done", "pages_total",
-        "pages", "skipped", "rotated", "split", "upgraded", "mode", "result_id", "shortcut_trashed",
+        "pages", "skipped", "rotated", "split", "upgraded", "mode", "result_id", "result_name", "shortcut_trashed",
         "bytes_in", "bytes_out", "download_s", "ocr_s", "upload_s",
     )
     out = {k: job[k] for k in keys if k in job}
