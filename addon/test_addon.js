@@ -5931,7 +5931,7 @@ test('Granting access to a shortcut whose target PDF is ungranted explains the s
     {
       uiLang: 'pt-BR',
       expectedNotice: /acesso ao atalho de TargetDoc\.pdf foi concedido.*acesso separado ao PDF de destino/i,
-      expectedButton: 'Conceder acesso ao próximo PDF (1 restantes)',
+      expectedButton: 'Conceder acesso ao próximo PDF (1 restante)',
     },
   ];
 
@@ -7547,6 +7547,76 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal(fallback.sent.length, 2);
   assert.equal(fallback.sent[0].body.shortcutId, 'SHORTCUT_ID_0001');
   assert.equal('shortcutId' in fallback.sent[1].body, false);
+});
+
+test('onOcrContinue button pluralizes remaining count on homepage and Drive cards in en and pt-BR', () => {
+  const cases = [
+    {
+      lang: 'en',
+      one: 'Grant access to next PDF (1 left)',
+      many: 'Grant access to next PDF (2 left)',
+    },
+    {
+      lang: 'pt-BR',
+      one: 'Conceder acesso ao pr\u00f3ximo PDF (1 restante)',
+      many: 'Conceder acesso ao pr\u00f3ximo PDF (2 restantes)',
+    },
+  ];
+
+  function findContinueButton(card) {
+    for (const section of card.sections || []) {
+      const btn = (section.widgets || []).find(
+        (w) => w.type === 'TextButton' && w.action && w.action.functionName === 'onOcrContinue',
+      );
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  for (const tc of cases) {
+    const h = createHarness({
+      initialProps: { OCR_UI_LANG: tc.lang },
+      onFetch(url, params) {
+        if (url.endsWith('/jobs/batch')) {
+          const body = JSON.parse(params.payload);
+          return [200, { results: body.items.map((it, idx) => ({ fileId: it.fileId, http: 202, jobId: 'jb_' + idx })) }];
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+    const sel = [
+      pdfItem('p1', 'Doc1.pdf', false),
+      pdfItem('p2', 'Doc2.pdf', false),
+      pdfItem('p3', 'Doc3.pdf', false),
+    ];
+
+    // Start with 3 unpermitted PDFs -> requests p1, queues p1, p2, p3
+    h.ctx.onOcrStart({ drive: { selectedItems: sel } });
+
+    // Grant p1 -> auto-starts p1, leaving 2 in remainingQueue
+    sel[0].addonHasFileScopePermission = true;
+    const driveMany = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+    const driveManyBtn = findContinueButton(driveMany);
+    assert.ok(driveManyBtn, `expected Drive card continue button (${tc.lang}, 2 left)`);
+    assert.equal(driveManyBtn.text, tc.many);
+
+    const homeMany = h.ctx.onHomepage()[0];
+    const homeManyBtn = findContinueButton(homeMany);
+    assert.ok(homeManyBtn, `expected homepage continue button (${tc.lang}, 2 left)`);
+    assert.equal(homeManyBtn.text, tc.many);
+
+    // Grant p2 -> auto-starts p2, leaving 1 in remainingQueue
+    sel[1].addonHasFileScopePermission = true;
+    const driveOne = h.ctx.onDriveItemsSelected({ drive: { selectedItems: sel } });
+    const driveOneBtn = findContinueButton(driveOne);
+    assert.ok(driveOneBtn, `expected Drive card continue button (${tc.lang}, 1 left)`);
+    assert.equal(driveOneBtn.text, tc.one);
+
+    const homeOne = h.ctx.onHomepage()[0];
+    const homeOneBtn = findContinueButton(homeOne);
+    assert.ok(homeOneBtn, `expected homepage continue button (${tc.lang}, 1 left)`);
+    assert.equal(homeOneBtn.text, tc.one);
+  }
 });
 
 let passed = 0;

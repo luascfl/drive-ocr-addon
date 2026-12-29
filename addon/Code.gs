@@ -202,7 +202,8 @@ var I18N = {
     trash_shortcut_helper: 'When OCR finishes on a PDF opened through a Google Drive shortcut, move the shortcut to the trash. The target PDF is not deleted.',
     trash_shortcut_enabled_notice: 'Shortcuts will be moved to trash after OCR finishes.',
     trash_shortcut_disabled_notice: 'Shortcuts will be kept after OCR finishes.',
-    btn_grant_next: 'Grant access to next PDF ({count} left)',
+    btn_grant_next_one: 'Grant access to next PDF ({n} left)',
+    btn_grant_next_other: 'Grant access to next PDF ({n} left)',
     btn_cancel: 'Cancel',
     home_intro: 'Select a scanned PDF in Drive and click Start OCR. The file is straightened if needed, double-page scans are split in half, and the file is replaced with a searchable version. You can revert it afterwards.',
     section_recent_activity: 'Recent activity',
@@ -476,7 +477,8 @@ var I18N = {
     trash_shortcut_helper: 'Quando o OCR terminar em um PDF aberto por um atalho do Google Drive, move o atalho para a lixeira. O PDF de destino n\u00e3o \u00e9 exclu\u00eddo.',
     trash_shortcut_enabled_notice: 'Atalhos ser\u00e3o movidos para a lixeira ap\u00f3s o OCR.',
     trash_shortcut_disabled_notice: 'Atalhos ser\u00e3o mantidos ap\u00f3s o OCR.',
-    btn_grant_next: 'Conceder acesso ao pr\u00f3ximo PDF ({count} restantes)',
+    btn_grant_next_one: 'Conceder acesso ao pr\u00f3ximo PDF ({n} restante)',
+    btn_grant_next_other: 'Conceder acesso ao pr\u00f3ximo PDF ({n} restantes)',
     btn_cancel: 'Cancelar',
     home_intro: 'Selecione um PDF digitalizado no Drive e clique em Iniciar OCR. O arquivo \u00e9 endireitado se necess\u00e1rio, p\u00e1ginas duplas s\u00e3o divididas ao meio e o arquivo \u00e9 substitu\u00eddo por uma vers\u00e3o pesquis\u00e1vel. Voc\u00ea pode reverter depois.',
     section_recent_activity: 'Atividade recente',
@@ -1495,7 +1497,7 @@ function buildHomepageCard_(notices, remainingQueue) {
     });
     if (remainingQueue.length > 0) {
       noticeSection.addWidget(CardService.newTextButton()
-        .setText(t_('btn_grant_next', { count: remainingQueue.length }))
+        .setText(plural_(remainingQueue.length, 'btn_grant_next_one', 'btn_grant_next_other'))
         .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
         .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
       noticeSection.addWidget(CardService.newTextButton()
@@ -3025,7 +3027,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
   if (remainingQueue.length > 0) {
     actionsSection.addWidget(CardService.newTextButton()
-      .setText(t_('btn_grant_next', { count: remainingQueue.length }))
+      .setText(plural_(remainingQueue.length, 'btn_grant_next_one', 'btn_grant_next_other'))
       .setTextButtonStyle(CardService.TextButtonStyle.FILLED)
       .setOnClickAction(CardService.newAction().setFunctionName('onOcrContinue')));
     actionsSection.addWidget(CardService.newTextButton()
