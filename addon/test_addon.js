@@ -7549,6 +7549,124 @@ test('startJob_ and startJobsBatch_ propagate shortcutId only when OCR_TRASH_SHO
   assert.equal('shortcutId' in fallback.sent[1].body, false);
 });
 
+test('runSelectionWave1Batch_ skips OAuth token for health-only wave, short-circuits 401 before job sync, and respects resolvedSelection', () => {
+  const now = 1_700_000_000_000;
+  const FakeDate = { now: () => now };
+
+  // 1. Health-only Wave-1 batch (direct helper + buildDriveCard_) issues 0 ScriptApp.getOAuthToken() calls
+  const hHealthOnly = createHarness({
+    forbidSerialDriveGet: true,
+    Date: FakeDate,
+    ocrUrl: 'https://ocr.example.test',
+    onHealth() {
+      return [200, { ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }];
+    },
+  });
+  const unpermittedItem = pdfItem('pdf_no_perm', 'Locked.pdf', false);
+  const healthWave = hHealthOnly.ctx.runSelectionWave1Batch_({
+    input: [unpermittedItem],
+    shortcutIndexes: [],
+    resolvedSelection: null,
+    ourResultIds: [],
+    syncPrep: null,
+    includeHealth: true,
+  });
+  assert.equal(healthWave.authFailed, false);
+  assert.equal(healthWave.token, null);
+  assert.equal(healthWave.statusEntry, null);
+  assert.ok(healthWave.healthEntry && !healthWave.healthEntry.error && healthWave.healthEntry.response);
+  assert.deepEqual(Object.keys(healthWave.ourResults), []);
+  assert.equal(hHealthOnly.stats.tokenCalls, 0, 'health-only runSelectionWave1Batch_ must not call ScriptApp.getOAuthToken()');
+
+  const hCardHealthOnly = createHarness({
+    forbidSerialDriveGet: true,
+    Date: FakeDate,
+    ocrUrl: 'https://ocr.example.test',
+    onHealth() {
+      return [200, { ok: true, languages: ['por', 'eng'], max_active_jobs: 2 }];
+    },
+  });
+  hCardHealthOnly.ctx.buildDriveCard_([unpermittedItem]);
+  assert.equal(hCardHealthOnly.stats.tokenCalls, 0, 'cold health buildDriveCard_ without shortcuts, missing results, or active jobs must call getOAuthToken 0 times');
+
+  // 2. Wave-1 shortcut 401 with an active job must short-circuit before applySyncActiveJobsResponse_ and leave OCR_JOBS untouched
+  const shortcutItem = {
+    id: 'sc_401',
+    title: 'Expired.pdf',
+    mimeType: 'application/vnd.google-apps.shortcut',
+    addonHasFileScopePermission: true,
+  };
+  const initialJobsJson = JSON.stringify([
+    { jobId: 'job_keep_1', fileId: 'pdf_other', title: 'Other.pdf', action: 'replace', startedAt: now - 5000 },
+  ]);
+
+  function createAuthFailHarness() {
+    return createHarness({
+      forbidSerialDriveGet: true,
+      Date: FakeDate,
+      ocrUrl: 'https://ocr.example.test',
+      initialProps: { OCR_JOBS: initialJobsJson },
+      onDriveFetch() { return [401, { error: 'unauthorized' }]; },
+      onHealth() { return [200, { ok: true, languages: ['por', 'eng'] }]; },
+      onFetch(url) {
+        if (url.endsWith('/jobs/status')) {
+          return [200, { jobs: { job_keep_1: { status: 'done', action: 'replace', pages: 1, run_s: 1.0 } } }];
+        }
+        throw new Error('Unexpected URL: ' + url);
+      },
+    });
+  }
+
+  const hCard401 = createAuthFailHarness();
+  const reauthCard = hCard401.ctx.buildDriveCard_([shortcutItem]);
+  assert.equal(reauthCard.header.title, hCard401.ctx.t_('reauth_title'));
+  assert.equal(hCard401.propsStore.OCR_JOBS, initialJobsJson, 'buildDriveCard_ must not mutate OCR_JOBS on shortcut 401');
+
+  const hAction401 = createAuthFailHarness();
+  const reauthResp = hAction401.ctx.onOcrStart({ drive: { selectedItems: [shortcutItem] } });
+  assert.equal(reauthResp.navigation.op, 'pushCard');
+  assert.equal(reauthResp.navigation.card.header.title, hAction401.ctx.t_('reauth_title'));
+  assert.equal(hAction401.propsStore.OCR_JOBS, initialJobsJson, 'runAction_ must not mutate OCR_JOBS on shortcut 401');
+
+  // 3. Pre-resolved selection skips shortcut lookups while still batching our:*, status, and health in 1 wave
+  const hResolved = createHarness({
+    forbidSerialDriveGet: true,
+    Date: FakeDate,
+    ocrUrl: 'https://ocr.example.test',
+    driveFiles: {
+      pdf_1: { md5Checksum: 'm1', appProperties: { ocrPrevRev: 'r1', ocrMd5: 'm1' } },
+    },
+    onHealth() { return [200, { ok: true, languages: ['por', 'eng'] }]; },
+    onFetch(url) {
+      if (url.endsWith('/jobs/status')) {
+        return [200, { jobs: { job_r1: { status: 'running', stage: 'ocr', pages_done: 1, pages_total: 2, run_s: 3 } } }];
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  });
+  const preResolved = {
+    items: [pdfItem('pdf_1', 'One.pdf', true)],
+    prefetchedOurResults: {},
+    aliasMap: {},
+    authFailed: false,
+  };
+  const resolvedWave = hResolved.ctx.runSelectionWave1Batch_({
+    input: [shortcutItem],
+    shortcutIndexes: [0],
+    resolvedSelection: preResolved,
+    ourResultIds: ['pdf_1'],
+    syncPrep: { jobs: [], activeIds: ['job_r1'], liveStates: {}, dirty: false },
+    includeHealth: true,
+  });
+  assert.equal(resolvedWave.authFailed, false);
+  assert.strictEqual(resolvedWave.resolved, preResolved);
+  assert.equal(resolvedWave.ourResults.pdf_1, true);
+  assert.ok(resolvedWave.statusEntry && resolvedWave.statusEntry.response);
+  assert.ok(resolvedWave.healthEntry && resolvedWave.healthEntry.response);
+  assert.equal(hResolved.stats.fetchAllCalls, 1);
+  assert.deepEqual(hResolved.stats.fetchAllBatchSizes, [3], 'must skip sc:0 and batch only our:0 + status + health');
+});
+
 let passed = 0;
 for (const t of tests) {
   try {

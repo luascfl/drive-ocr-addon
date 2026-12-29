@@ -2011,6 +2011,69 @@ function resolveSelectedItems_(rawItems) {
   return finishResolveSelectedItems_(input, shortcutIndexes, wave1Res, token);
 }
 
+/** Runs the Wave-1 HTTP batch for selected Drive items (shortcuts, metadata, status, optional health) and unpacks results. */
+function runSelectionWave1Batch_(options) {
+  var opts = options || {};
+  var input = opts.input || [];
+  var hasResolvedSelection = !!(opts.resolvedSelection && typeof opts.resolvedSelection === 'object');
+  if (hasResolvedSelection && opts.resolvedSelection.authFailed) {
+    return { authFailed: true, resolved: opts.resolvedSelection, token: null };
+  }
+  var shortcutIndexes = hasResolvedSelection ? [] : (opts.shortcutIndexes || []);
+  var ourResultIds = opts.ourResultIds || [];
+  var syncPrep = opts.syncPrep || null;
+  var willPollStatus = !!(syncPrep && syncPrep.activeIds && syncPrep.activeIds.length > 0);
+  var includeHealth = !!opts.includeHealth;
+
+  var wave1Batch = [];
+  var token = (shortcutIndexes.length || ourResultIds.length || willPollStatus) ? ScriptApp.getOAuthToken() : null;
+  for (var si = 0; si < shortcutIndexes.length; si++) {
+    wave1Batch.push({ key: 'sc:' + si, host: 'drive', request: buildDriveShortcutReq_(input[shortcutIndexes[si]].id, token) });
+  }
+  for (var oi = 0; oi < ourResultIds.length; oi++) {
+    wave1Batch.push({ key: 'our:' + oi, host: 'drive', request: buildDriveOurResultReq_(ourResultIds[oi], token) });
+  }
+  if (willPollStatus) {
+    wave1Batch.push({ key: 'status', host: 'ocr', request: buildJobsStatusReq_(syncPrep.activeIds, token) });
+  }
+  if (includeHealth) {
+    wave1Batch.push({ key: 'health', host: 'ocr', request: buildHealthReq_() });
+  }
+
+  var wave1Results = wave1Batch.length ? executeRequestBatch_(wave1Batch) : {};
+
+  var resolved = hasResolvedSelection ? opts.resolvedSelection : null;
+  if (!hasResolvedSelection) {
+    if (shortcutIndexes.length) {
+      var scWave1ByPos = shortcutIndexes.map(function (_, pos) {
+        var entryRes = wave1Results['sc:' + pos];
+        return (entryRes && !entryRes.error) ? entryRes.response : null;
+      });
+      resolved = finishResolveSelectedItems_(input, shortcutIndexes, scWave1ByPos, token);
+      if (resolved.authFailed) {
+        return { authFailed: true, resolved: resolved, token: token };
+      }
+    } else {
+      resolved = finalizeResolvedSelection_(input, {}, {});
+    }
+  }
+
+  var ourResults = {};
+  for (var mo = 0; mo < ourResultIds.length; mo++) {
+    var ourEntryRes = wave1Results['our:' + mo];
+    ourResults[ourResultIds[mo]] = (ourEntryRes && !ourEntryRes.error) ? parseOurResultResponse_(ourEntryRes.response) : false;
+  }
+
+  return {
+    authFailed: false,
+    token: token,
+    resolved: resolved,
+    ourResults: ourResults,
+    statusEntry: willPollStatus ? (wave1Results.status || null) : null,
+    healthEntry: includeHealth ? (wave1Results.health || null) : null
+  };
+}
+
 /** Processes recovery Wave 1 responses and runs Wave 2 target lookups for any recovery shortcuts. */
 function finishRecoveryBatchFromWave1_(results, wave1Items, wave1ResultsByPos, authToken) {
   var wave2Lookups = [];
@@ -2763,70 +2826,20 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   });
 
   var cachedHealth = readCachedServerHealth_();
-  var needHealth = !cachedHealth;
-  var wave1Batch = [];
-  var token = null;
-  if (shortcutIndexes.length || missingIds.length || willPollStatus) {
-    token = ScriptApp.getOAuthToken();
-  }
-  for (var si = 0; si < shortcutIndexes.length; si++) {
-    wave1Batch.push({
-      key: 'sc:' + si,
-      host: 'drive',
-      request: buildDriveShortcutReq_(input[shortcutIndexes[si]].id, token)
-    });
-  }
-  for (var mi = 0; mi < missingIds.length; mi++) {
-    wave1Batch.push({
-      key: 'our:' + mi,
-      host: 'drive',
-      request: buildDriveOurResultReq_(missingIds[mi], token)
-    });
-  }
-  if (willPollStatus) {
-    wave1Batch.push({
-      key: 'status',
-      host: 'ocr',
-      request: buildJobsStatusReq_(syncPrep.activeIds, token)
-    });
-  }
-  if (needHealth) {
-    wave1Batch.push({
-      key: 'health',
-      host: 'ocr',
-      request: buildHealthReq_()
-    });
-  }
-
-  var wave1Results = wave1Batch.length ? executeRequestBatch_(wave1Batch) : {};
-
-  if (!hasResolvedSelection) {
-    if (shortcutIndexes.length) {
-      var scWave1ByPos = shortcutIndexes.map(function (_, pos) {
-        var entryRes = wave1Results['sc:' + pos];
-        return (entryRes && !entryRes.error) ? entryRes.response : null;
-      });
-      resolved = finishResolveSelectedItems_(input, shortcutIndexes, scWave1ByPos, token);
-      if (resolved.authFailed) {
-        return buildReauthCard_();
-      }
-      if (resolved.prefetchedOurResults) {
-        Object.keys(resolved.prefetchedOurResults).forEach(function (id) {
-          ourResults[id] = resolved.prefetchedOurResults[id];
-        });
-      }
-    } else {
-      resolved = finalizeResolvedSelection_(input, {}, {});
-    }
-  }
-
-  for (var mo = 0; mo < missingIds.length; mo++) {
-    var ourEntryRes = wave1Results['our:' + mo];
-    ourResults[missingIds[mo]] = (ourEntryRes && !ourEntryRes.error) ? parseOurResultResponse_(ourEntryRes.response) : false;
-  }
+  var wave1 = runSelectionWave1Batch_({
+    input: input,
+    shortcutIndexes: shortcutIndexes,
+    resolvedSelection: resolved,
+    ourResultIds: missingIds,
+    syncPrep: syncPrep,
+    includeHealth: !cachedHealth
+  });
+  if (wave1.authFailed) return buildReauthCard_();
+  resolved = wave1.resolved;
+  var token = wave1.token;
 
   if (syncPrep) {
-    var sync = applySyncActiveJobsResponse_(syncPrep, willPollStatus ? wave1Results.status : null, token);
+    var sync = applySyncActiveJobsResponse_(syncPrep, wave1.statusEntry, token);
     jobs = sync.jobs;
     syncBanner = sync.banner;
     syncUnreachable = sync.unreachable;
@@ -2834,7 +2847,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   }
 
   var serverHealth = cachedHealth || parseServerHealthResponse_(
-    (wave1Results.health && !wave1Results.health.error) ? wave1Results.health.response : null
+    (wave1.healthEntry && !wave1.healthEntry.error) ? wave1.healthEntry.response : null
   );
 
   var items = resolved.items;
@@ -2845,7 +2858,7 @@ function buildDriveCard_(allItems, startedMessages, startedIds, remainingQueue, 
   var activeJobCount = countActiveJobs_(jobs);
 
   ourResults = resolveOurResults_(items, activeFiles, {
-    prefetched: [ourResults],
+    prefetched: [ourResults, hasResolvedSelection ? null : resolved.prefetchedOurResults, wave1.ourResults],
     startedIds: startedIds,
     syncUnreachable: syncUnreachable,
     token: token
@@ -3164,67 +3177,34 @@ function runAction_(e, action) {
     });
   }
 
-  var wave1Batch = [];
-  var token = null;
-  if (shortcutIndexes.length || permittedIds.length || willPollStatus) {
-    token = ScriptApp.getOAuthToken();
-  }
-  for (var si = 0; si < shortcutIndexes.length; si++) {
-    wave1Batch.push({
-      key: 'sc:' + si,
-      host: 'drive',
-      request: buildDriveShortcutReq_(input[shortcutIndexes[si]].id, token)
-    });
-  }
-  for (var pi = 0; pi < permittedIds.length; pi++) {
-    wave1Batch.push({
-      key: 'our:' + pi,
-      host: 'drive',
-      request: buildDriveOurResultReq_(permittedIds[pi], token)
-    });
-  }
-  if (willPollStatus) {
-    wave1Batch.push({
-      key: 'status',
-      host: 'ocr',
-      request: buildJobsStatusReq_(syncPrep.activeIds, token)
-    });
-  }
-  var wave1Results = wave1Batch.length ? executeRequestBatch_(wave1Batch) : {};
-
-  var resolved;
-  if (shortcutIndexes.length) {
-    var scWave1ByPos = shortcutIndexes.map(function (_, pos) {
-      var entryRes = wave1Results['sc:' + pos];
-      return (entryRes && !entryRes.error) ? entryRes.response : null;
-    });
-    resolved = finishResolveSelectedItems_(input, shortcutIndexes, scWave1ByPos, token);
-  } else {
-    resolved = finalizeResolvedSelection_(input, {}, {});
-  }
-  if (resolved.authFailed) {
+  var wave1 = runSelectionWave1Batch_({
+    input: input,
+    shortcutIndexes: shortcutIndexes,
+    resolvedSelection: null,
+    ourResultIds: permittedIds,
+    syncPrep: syncPrep,
+    includeHealth: false
+  });
+  if (wave1.authFailed) {
     return CardService.newActionResponseBuilder()
       .setNavigation(CardService.newNavigation().pushCard(buildReauthCard_()))
       .build();
   }
+  var resolved = wave1.resolved;
+  var token = wave1.token;
   var items = resolved.items;
 
   var initialSync = null;
   if (syncPrep) {
-    initialSync = applySyncActiveJobsResponse_(syncPrep, willPollStatus ? wave1Results.status : null, token);
+    initialSync = applySyncActiveJobsResponse_(syncPrep, wave1.statusEntry, token);
     jobs = initialSync.jobs;
     activeFiles = activeFileActions_(jobs);
   }
 
   var counts = { started: 0, queued: 0, skipped: 0, failed: 0, lastError: '', staleLanguage: false };
   var needAccessEntries = [];
-  var wave1OurResults = {};
-  for (var po = 0; po < permittedIds.length; po++) {
-    var ourRes = wave1Results['our:' + po];
-    wave1OurResults[permittedIds[po]] = (ourRes && !ourRes.error) ? parseOurResultResponse_(ourRes.response) : false;
-  }
   var ourResults = resolveOurResults_(items, activeFiles, {
-    prefetched: [resolved.prefetchedOurResults, wave1OurResults],
+    prefetched: [resolved.prefetchedOurResults, wave1.ourResults],
     shouldFetch: needOurResults,
     token: token
   });
