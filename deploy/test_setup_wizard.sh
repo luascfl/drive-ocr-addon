@@ -712,4 +712,222 @@ HELPER_ENV="$TMP/helper_edge_cases.env"
   done
 )
 
-printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, idempotent re-run, en/pt-BR i18n, and dotenv-helpers passed\n'
+# 13. .env OCR_UI_LANG localization, precedence, and child script propagation
+DOTENV_LANG_FILE="$TMP/dotenv_lang.env"
+cat > "$DOTENV_LANG_FILE" <<'EOF'
+OCR_UI_LANG=pt-BR
+OCR_HOST=dotenv-lang.example.com
+EOF
+chmod 600 "$DOTENV_LANG_FILE"
+
+# .env OCR_UI_LANG=pt-BR overrides LC_ALL=C and LANG=C
+OUT_DOTENV_PT="$(env -u OCR_UI_LANG LC_ALL=C LANG=C DEPLOY_ENV_FILE="$DOTENV_LANG_FILE" bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Assistente interativo' <<< "$OUT_DOTENV_PT"
+
+# Env OCR_UI_LANG=en overrides .env OCR_UI_LANG=pt-BR
+OUT_ENV_OVERRIDES_DOTENV="$(env OCR_UI_LANG=en LC_ALL=C LANG=C DEPLOY_ENV_FILE="$DOTENV_LANG_FILE" bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_ENV_OVERRIDES_DOTENV"
+
+# CLI --lang en overrides .env OCR_UI_LANG=pt-BR
+OUT_CLI_OVERRIDES_DOTENV="$(env -u OCR_UI_LANG LC_ALL=C LANG=C DEPLOY_ENV_FILE="$DOTENV_LANG_FILE" bash "$MINI/deploy/init-self-host.sh" --lang en --help)"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_CLI_OVERRIDES_DOTENV"
+
+# Missing or unreadable DEPLOY_ENV_FILE skips reading OCR_UI_LANG without error
+OUT_MISSING_DOTENV="$(env -u OCR_UI_LANG -u LC_ALL LANG=C DEPLOY_ENV_FILE="$TMP/nonexistent.env" bash "$MINI/deploy/init-self-host.sh" --help)"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_MISSING_DOTENV"
+
+UNREADABLE_ENV="$TMP/unreadable.env"
+printf 'OCR_UI_LANG=pt-BR\n' > "$UNREADABLE_ENV"
+chmod 000 "$UNREADABLE_ENV"
+OUT_UNREADABLE_DOTENV="$(env -u OCR_UI_LANG -u LC_ALL LANG=C DEPLOY_ENV_FILE="$UNREADABLE_ENV" bash "$MINI/deploy/init-self-host.sh" --help)"
+chmod 600 "$UNREADABLE_ENV"
+grep -Fq 'Interactive, idempotent setup wizard' <<< "$OUT_UNREADABLE_DOTENV"
+
+# Full non-interactive wizard run with .env OCR_UI_LANG=pt-BR localizes output and propagates to setup.sh and push-addon.sh
+DOTENV_CHILD_LANG_LOG="$TMP/dotenv_child_lang.log"
+cat > "$TMP/wrap_setup_dotenv.sh" <<EOF
+#!/usr/bin/env bash
+printf 'setup:%s\n' "\${OCR_UI_LANG:-}" >> "$DOTENV_CHILD_LANG_LOG"
+exec bash "$MINI/deploy/setup.sh" "\$@"
+EOF
+cat > "$TMP/wrap_push_dotenv.sh" <<EOF
+#!/usr/bin/env bash
+printf 'push:%s\n' "\${OCR_UI_LANG:-}" >> "$DOTENV_CHILD_LANG_LOG"
+exec bash "$MINI/deploy/push-addon.sh" "\$@"
+EOF
+chmod +x "$TMP/wrap_setup_dotenv.sh" "$TMP/wrap_push_dotenv.sh"
+
+DOTENV_ETC="$TMP/dotenv_etc/env"
+DOTENV_HOST_FILE="$CACHE_DIR/dotenv_ocr_host"
+DOTENV_IP_FILE="$CACHE_DIR/dotenv_ocr_ip"
+DOTENV_CLASP="$TMP/dotenv_clasp.json"
+
+DOTENV_RUN_OUT="$(
+  env -u OCR_UI_LANG LC_ALL=C LANG=C \
+    PATH="$BIN:$PATH" \
+    CAPTURE_DIR="$CAPTURE" \
+    SETUP_SCRIPT="$TMP/wrap_setup_dotenv.sh" \
+    PUSH_ADDON_SCRIPT="$TMP/wrap_push_dotenv.sh" \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    OCR_ALLOWED_AUD="666-fff.apps.googleusercontent.com" \
+    CLASP_SCRIPT_ID="SCRIPT_DOTENV_PT" \
+    OCR_ENV_FILE="$DOTENV_ETC" \
+    DEPLOY_ENV_FILE="$DOTENV_LANG_FILE" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server_dotenv.py" \
+    OCR_SYSTEMD_UNIT="$SYSTEMD_DIR/ocr_dotenv.service" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_dotenv.conf" \
+    OCR_HOST_FILE="$DOTENV_HOST_FILE" \
+    OCR_IP_FILE="$DOTENV_IP_FILE" \
+    CLASP_CONFIG_FILE="$DOTENV_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --non-interactive </dev/null
+)"
+grep -Fq 'Assistente de Configuração Própria' <<< "$DOTENV_RUN_OUT"
+grep -Fq '=== Plano de Configuração ===' <<< "$DOTENV_RUN_OUT"
+grep -Fxq 'setup:pt-BR' "$DOTENV_CHILD_LANG_LOG"
+grep -Fxq 'push:pt-BR' "$DOTENV_CHILD_LANG_LOG"
+
+# 14. OCR_MAX_PAGES RAM auto-tuning and overrides in deploy/init-self-host.sh
+AUTO_ETC="$TMP/auto_etc/env"
+AUTO_ENV="$TMP/auto.env"
+AUTO_HOST_FILE="$CACHE_DIR/auto_ocr_host"
+AUTO_IP_FILE="$CACHE_DIR/auto_ocr_ip"
+AUTO_CLASP="$TMP/auto_clasp.json"
+AUTO_UNIT="$SYSTEMD_DIR/ocr_auto.service"
+
+# 14a. Dry-run shows OCR_MAX_PAGES=auto when unset
+AUTO_DRY_OUT="$(
+  env -u OCR_MAX_PAGES \
+    PATH="$BIN:$PATH" \
+    OCR_HOST="auto.example.com" \
+    OCR_ALLOWED_AUD="777-ggg.apps.googleusercontent.com" \
+    OCR_ENV_FILE="$AUTO_ETC" \
+    DEPLOY_ENV_FILE="$AUTO_ENV" \
+    OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+    OCR_HOST_FILE="$AUTO_HOST_FILE" \
+    OCR_IP_FILE="$AUTO_IP_FILE" \
+    CLASP_CONFIG_FILE="$AUTO_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --non-interactive --dry-run --skip-addon </dev/null
+)"
+grep -Fq 'OCR_MAX_PAGES=auto' <<< "$AUTO_DRY_OUT"
+
+# 14b. Non-interactive auto-tuning on a 2 GB+ simulated VM (SETUP_HOST_RAM_MB=3900 -> 100)
+env -u OCR_MAX_PAGES \
+  PATH="$BIN:$PATH" \
+  SETUP_SKIP_ROOT_CHECK=1 \
+  SETUP_SKIP_PACKAGES=1 \
+  SETUP_SKIP_SWAP=1 \
+  SETUP_SKIP_CADDY=1 \
+  SETUP_SKIP_FIREWALL=1 \
+  SETUP_SKIP_SYSTEMD=1 \
+  SETUP_HOST_CPUS=2 \
+  SETUP_HOST_RAM_MB=3900 \
+  OCR_HOST="auto.example.com" \
+  OCR_ALLOWED_AUD="777-ggg.apps.googleusercontent.com" \
+  OCR_ENV_FILE="$AUTO_ETC" \
+  DEPLOY_ENV_FILE="$AUTO_ENV" \
+  OCR_BIN_DEST="$USR_BIN/ocr_server_auto.py" \
+  OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+  OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_auto.conf" \
+  OCR_HOST_FILE="$AUTO_HOST_FILE" \
+  OCR_IP_FILE="$AUTO_IP_FILE" \
+  CLASP_CONFIG_FILE="$AUTO_CLASP" \
+  bash "$MINI/deploy/init-self-host.sh" --non-interactive --skip-addon </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=100' "$AUTO_UNIT"
+
+# 14c. Explicit OCR_MAX_PAGES override takes precedence over RAM auto-tuning
+env \
+  PATH="$BIN:$PATH" \
+  SETUP_SKIP_ROOT_CHECK=1 \
+  SETUP_SKIP_PACKAGES=1 \
+  SETUP_SKIP_SWAP=1 \
+  SETUP_SKIP_CADDY=1 \
+  SETUP_SKIP_FIREWALL=1 \
+  SETUP_SKIP_SYSTEMD=1 \
+  SETUP_HOST_CPUS=2 \
+  SETUP_HOST_RAM_MB=3900 \
+  OCR_MAX_PAGES=120 \
+  OCR_HOST="auto.example.com" \
+  OCR_ALLOWED_AUD="777-ggg.apps.googleusercontent.com" \
+  OCR_ENV_FILE="$AUTO_ETC" \
+  DEPLOY_ENV_FILE="$AUTO_ENV" \
+  OCR_BIN_DEST="$USR_BIN/ocr_server_auto.py" \
+  OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+  OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_auto.conf" \
+  OCR_HOST_FILE="$AUTO_HOST_FILE" \
+  OCR_IP_FILE="$AUTO_IP_FILE" \
+  CLASP_CONFIG_FILE="$AUTO_CLASP" \
+  bash "$MINI/deploy/init-self-host.sh" --non-interactive --skip-addon </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=120' "$AUTO_UNIT"
+
+# 14d. Non-interactive OCR_MAX_PAGES=auto clears override and re-enables RAM auto-tuning
+env \
+  PATH="$BIN:$PATH" \
+  SETUP_SKIP_ROOT_CHECK=1 \
+  SETUP_SKIP_PACKAGES=1 \
+  SETUP_SKIP_SWAP=1 \
+  SETUP_SKIP_CADDY=1 \
+  SETUP_SKIP_FIREWALL=1 \
+  SETUP_SKIP_SYSTEMD=1 \
+  SETUP_HOST_CPUS=2 \
+  SETUP_HOST_RAM_MB=3900 \
+  OCR_MAX_PAGES=auto \
+  OCR_HOST="auto.example.com" \
+  OCR_ALLOWED_AUD="777-ggg.apps.googleusercontent.com" \
+  OCR_ENV_FILE="$AUTO_ETC" \
+  DEPLOY_ENV_FILE="$AUTO_ENV" \
+  OCR_BIN_DEST="$USR_BIN/ocr_server_auto.py" \
+  OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+  OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_auto.conf" \
+  OCR_HOST_FILE="$AUTO_HOST_FILE" \
+  OCR_IP_FILE="$AUTO_IP_FILE" \
+  CLASP_CONFIG_FILE="$AUTO_CLASP" \
+  bash "$MINI/deploy/init-self-host.sh" --non-interactive --skip-addon </dev/null >/dev/null
+grep -Fxq 'Environment=OCR_MAX_PAGES=100' "$AUTO_UNIT"
+
+# 14e. Non-interactive invalid OCR_MAX_PAGES fails with exit 2
+BAD_MP_RC=0
+env \
+  OCR_MAX_PAGES=0 \
+  OCR_HOST="auto.example.com" \
+  OCR_ALLOWED_AUD="777-ggg.apps.googleusercontent.com" \
+  OCR_ENV_FILE="$AUTO_ETC" \
+  DEPLOY_ENV_FILE="$AUTO_ENV" \
+  OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+  OCR_HOST_FILE="$AUTO_HOST_FILE" \
+  OCR_IP_FILE="$AUTO_IP_FILE" \
+  CLASP_CONFIG_FILE="$AUTO_CLASP" \
+  bash "$MINI/deploy/init-self-host.sh" --non-interactive --dry-run --skip-addon </dev/null >/dev/null 2>&1 || BAD_MP_RC=$?
+[ "$BAD_MP_RC" -eq 2 ]
+
+# 14f. Interactive 'auto' overrides parent-shell OCR_MAX_PAGES=45 without leaking into deploy/setup.sh
+AUTO_PTY_OUT="$(run_pty 20 "\nauto-pty.example.com\n0\nauto\nn\n888-hhh.apps.googleusercontent.com\ny" -- \
+  env \
+    PATH="$BIN:$PATH" \
+    SETUP_SKIP_ROOT_CHECK=1 \
+    SETUP_SKIP_PACKAGES=1 \
+    SETUP_SKIP_SWAP=1 \
+    SETUP_SKIP_CADDY=1 \
+    SETUP_SKIP_FIREWALL=1 \
+    SETUP_SKIP_SYSTEMD=1 \
+    SETUP_HOST_CPUS=2 \
+    SETUP_HOST_RAM_MB=3900 \
+    OCR_MAX_PAGES=45 \
+    OCR_ENV_FILE="$AUTO_ETC" \
+    DEPLOY_ENV_FILE="$AUTO_ENV" \
+    OCR_BIN_DEST="$USR_BIN/ocr_server_auto.py" \
+    OCR_SYSTEMD_UNIT="$AUTO_UNIT" \
+    OCR_JOURNALD_CONF="$JOURNALD_DIR/retention_auto.conf" \
+    OCR_HOST_FILE="$AUTO_HOST_FILE" \
+    OCR_IP_FILE="$AUTO_IP_FILE" \
+    CLASP_CONFIG_FILE="$AUTO_CLASP" \
+    bash "$MINI/deploy/init-self-host.sh" --skip-addon)"
+grep -Fq "Invalid OCR_MAX_PAGES: '0'. Enter 'auto' or a positive integer" <<< "$AUTO_PTY_OUT"
+grep -Fq 'OCR_MAX_PAGES=auto' <<< "$AUTO_PTY_OUT"
+grep -Fxq 'Environment=OCR_MAX_PAGES=100' "$AUTO_UNIT"
+
+printf 'setup wizard contract: setup.sh non-interactive/PTY, --extract-aud, validation, dry-run, .env handoff, bootstrap OAuth, idempotent re-run, en/pt-BR i18n, .env OCR_UI_LANG, RAM auto-tuning, and dotenv-helpers passed\n'
