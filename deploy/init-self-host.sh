@@ -73,6 +73,13 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ -z "${OCR_UI_LANG:-}" ] && [ -f "$DEPLOY_ENV_FILE" ] && [ -r "$DEPLOY_ENV_FILE" ]; then
+  DOTENV_UI_LANG="$(read_dotenv_value "$DEPLOY_ENV_FILE" OCR_UI_LANG)"
+  if [ -n "$DOTENV_UI_LANG" ]; then
+    OCR_UI_LANG="$DOTENV_UI_LANG"
+  fi
+fi
+
 i18n_init "$CLI_LANG" || exit $?
 
 if [ "$SHOW_HELP" = 1 ]; then
@@ -293,7 +300,7 @@ echo
 # 3. Collect and validate inputs
 PUBLIC_IP="${OCR_PUBLIC_IP:-$EXISTING_IP}"
 HOST="${OCR_HOST:-$EXISTING_HOST}"
-MAX_PAGES="${OCR_MAX_PAGES:-${EXISTING_MAX_PAGES:-60}}"
+MAX_PAGES="${OCR_MAX_PAGES:-$EXISTING_MAX_PAGES}"
 ALLOWED_AUD="${OCR_ALLOWED_AUD:-$EXISTING_AUD}"
 SCRIPT_ID="${CLASP_SCRIPT_ID:-$EXISTING_SCRIPT_ID}"
 
@@ -322,12 +329,21 @@ if [ "$NON_INTERACTIVE" = 0 ]; then
 
   if [ "$SKIP_SERVER" = 0 ]; then
     printf '%s\n' "$(i18n_msg init_max_pages_note)"
+    if [[ "$MAX_PAGES" =~ ^[Aa][Uu][Tt][Oo]$ ]]; then
+      MAX_PAGES=""
+    fi
+    DEFAULT_MAX_PAGES="${MAX_PAGES:-auto}"
     while :; do
-      MAX_PAGES="$(prompt_line "$(i18n_msg init_prompt_max_pages)" "$MAX_PAGES")" || exit 1
-      if validate_max_pages "$MAX_PAGES"; then
+      INPUT_MAX_PAGES="$(prompt_line "$(i18n_msg init_prompt_max_pages)" "$DEFAULT_MAX_PAGES")" || exit 1
+      if [ -z "$INPUT_MAX_PAGES" ] || [[ "$INPUT_MAX_PAGES" =~ ^[Aa][Uu][Tt][Oo]$ ]]; then
+        MAX_PAGES=""
         break
       fi
-      printf '%s\n' "$(i18n_msg init_err_max_pages "$MAX_PAGES")" >&2
+      if validate_max_pages "$INPUT_MAX_PAGES"; then
+        MAX_PAGES="$INPUT_MAX_PAGES"
+        break
+      fi
+      printf '%s\n' "$(i18n_msg init_err_max_pages "$INPUT_MAX_PAGES")" >&2
     done
   fi
   echo
@@ -405,7 +421,10 @@ else
     exit 2
   fi
   if [ "$SKIP_SERVER" = 0 ]; then
-    if ! validate_max_pages "$MAX_PAGES"; then
+    if [[ "$MAX_PAGES" =~ ^[Aa][Uu][Tt][Oo]$ ]]; then
+      MAX_PAGES=""
+    fi
+    if [ -n "$MAX_PAGES" ] && ! validate_max_pages "$MAX_PAGES"; then
       echo "invalid OCR_MAX_PAGES: '$MAX_PAGES'" >&2
       exit 2
     fi
@@ -425,7 +444,7 @@ printf '%s\n' "$(i18n_msg init_plan_title)"
 printf '%s\n' "$(i18n_msg init_plan_host "$HOST" "$HOST")"
 [ -n "$PUBLIC_IP" ] && printf '%s\n' "$(i18n_msg init_plan_ip "$PUBLIC_IP")"
 if [ "$SKIP_SERVER" = 0 ]; then
-  printf '%s\n' "$(i18n_msg init_plan_server_run "$SETUP_SCRIPT" "$MAX_PAGES" "$ALLOWED_AUD")"
+  printf '%s\n' "$(i18n_msg init_plan_server_run "$SETUP_SCRIPT" "${MAX_PAGES:-auto}" "$ALLOWED_AUD")"
   if [ "$EXISTING_TOKEN_PRESENT" = 1 ] || [ "$EXISTING_ENV_UNREADABLE" = 1 ]; then
     printf '%s\n' "$(i18n_msg init_plan_token_preserve "$OCR_ENV_FILE")"
   else
@@ -523,10 +542,14 @@ if [ "$SKIP_SERVER" = 0 ]; then
     "OCR_UI_LANG=$I18N_LANG"
     "OCR_ALLOWED_AUD=$ALLOWED_AUD"
     "OCR_HOST=$HOST"
-    "OCR_MAX_PAGES=$MAX_PAGES"
     "OCR_ENV_FILE=$OCR_ENV_FILE"
     "OCR_SYSTEMD_UNIT=$OCR_SYSTEMD_UNIT"
   )
+  if [ -n "$MAX_PAGES" ]; then
+    SETUP_ENV+=("OCR_MAX_PAGES=$MAX_PAGES")
+  else
+    unset OCR_MAX_PAGES
+  fi
   [ -n "${OCR_BIN_DEST:-}" ] && SETUP_ENV+=("OCR_BIN_DEST=$OCR_BIN_DEST")
   [ -n "${OCR_JOURNALD_CONF:-}" ] && SETUP_ENV+=("OCR_JOURNALD_CONF=$OCR_JOURNALD_CONF")
   [ -n "${SETUP_SKIP_SYSTEMD:-}" ] && SETUP_ENV+=("SETUP_SKIP_SYSTEMD=$SETUP_SKIP_SYSTEMD")

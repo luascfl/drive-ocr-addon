@@ -203,11 +203,11 @@ Variáveis de ambiente:
     en:init_max_pages_note) _I18N_TMPL='   Note: deploy/setup.sh auto-tunes OCR_MAX_PAGES from host RAM/CPU (60 on 1 GB OCI VMs; server/ocr_server.py defaults to 100).' ;;
     pt-BR:init_max_pages_note) _I18N_TMPL='   Nota: deploy/setup.sh ajusta OCR_MAX_PAGES automaticamente conforme RAM/CPU do host (60 em VMs OCI de 1 GB; server/ocr_server.py usa 100).' ;;
 
-    en:init_prompt_max_pages) _I18N_TMPL='Max pages per PDF (OCR_MAX_PAGES)' ;;
-    pt-BR:init_prompt_max_pages) _I18N_TMPL='Máximo de páginas por PDF (OCR_MAX_PAGES)' ;;
+    en:init_prompt_max_pages) _I18N_TMPL="Max pages per PDF (OCR_MAX_PAGES, or 'auto')" ;;
+    pt-BR:init_prompt_max_pages) _I18N_TMPL="Máximo de páginas por PDF (OCR_MAX_PAGES, ou 'auto')" ;;
 
-    en:init_err_max_pages) _I18N_TMPL="   Invalid OCR_MAX_PAGES: '%s'. Enter a positive integer (for example, 60)." ;;
-    pt-BR:init_err_max_pages) _I18N_TMPL="   OCR_MAX_PAGES inválido: '%s'. Informe um número inteiro positivo (por exemplo, 60)." ;;
+    en:init_err_max_pages) _I18N_TMPL="   Invalid OCR_MAX_PAGES: '%s'. Enter 'auto' or a positive integer (for example, 60)." ;;
+    pt-BR:init_err_max_pages) _I18N_TMPL="   OCR_MAX_PAGES inválido: '%s'. Informe 'auto' ou um número inteiro positivo (por exemplo, 60)." ;;
 
     en:init_step4) _I18N_TMPL='4. OAuth client ID (OCR_ALLOWED_AUD)' ;;
     pt-BR:init_step4) _I18N_TMPL='4. ID do cliente OAuth (OCR_ALLOWED_AUD)' ;;

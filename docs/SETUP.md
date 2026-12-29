@@ -38,6 +38,7 @@ Useful flags:
 ./deploy/init-self-host.sh --skip-addon         # provision/update server only
 ./deploy/init-self-host.sh --non-interactive    # use environment variables and existing defaults
 ./deploy/init-self-host.sh --extract-aud FILE   # extract OCR_ALLOWED_AUD candidates from logs (or '-' for stdin)
+./deploy/init-self-host.sh --lang pt-BR         # set UI language (en or pt-BR; or set OCR_UI_LANG in env or .env)
 ```
 
 ---
