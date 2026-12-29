@@ -1419,7 +1419,7 @@ def valid_revision_id(revision):
 
 
 def drive_meta(file_id, token):
-    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties,shortcutDetails&supportsAllDrives=true"
+    url = f"{DRIVE_API}/files/{quote(file_id, safe='')}?fields=id,name,parents,size,mimeType,md5Checksum,headRevisionId,appProperties,shortcutDetails,capabilities(canEdit)&supportsAllDrives=true"
     with _drive(url, token) as r:
         return json.loads(r.read())
 
@@ -1747,9 +1747,14 @@ def process_job(job):
         meta_size = int(meta.get("size", 0) or 0)
         if meta_size > MAX_BYTES:
             raise JobError("too_large", details=_size_details(meta_size))
+        caps = meta.get("capabilities")
+        if action in ("replace", "revert") and isinstance(caps, dict) and caps.get("canEdit") is False:
+            raise JobError("drive_forbidden")
         if action == "revert":
             revert_job(job, meta, token, work)
             return
+        if action == "replace" and not valid_revision_id(meta.get("headRevisionId")):
+            raise JobError("revision_unavailable")
         parents = meta.get("parents")
         if action == "flatten" and not parents:
             raise JobError("no_parents")  # a new file without `parents` would land in the root of My Drive
@@ -1790,7 +1795,9 @@ def process_job(job):
                 # pin the original revision so Revert still works after Drive's ~30-day purge of old versions
                 drive_revision_pin(job["_file_id"], prev_rev, token, True)
             except JobError as e:
-                raise JobError("revision_unavailable") from e  # never replace what cannot be restored
+                if e.code in ("drive_not_found", "drive_error"):
+                    raise JobError("revision_unavailable") from e  # never replace what cannot be restored
+                raise
             new_md5 = _file_md5(out)
             props = {"ocrPrevRev": prev_rev, "ocrMd5": new_md5, "ocrAt": time.strftime("%Y-%m-%d")}
             try:
